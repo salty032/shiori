@@ -6,10 +6,16 @@ const getAppMetrics = vi.fn(() => [{ cpu: { percentCPUUsage: 10 } }, { cpu: { pe
 vi.mock('electron', () => ({ app: { getAppMetrics: () => getAppMetrics() } }))
 // 1 回読むごとに、1 コアあたり使った時間 30・空き 70 ずつ進む（＝ 30%）。
 let tick = 0
-vi.mock('os', () => ({ default: { cpus: () => {
-  tick++
-  return [0, 1].map(() => ({ times: { user: 30 * tick, nice: 0, sys: 0, idle: 70 * tick, irq: 0 } }))
-} } }))
+vi.mock('os', () => ({ default: {
+  cpus: () => {
+    tick++
+    return [0, 1].map(() => ({ times: { user: 30 * tick, nice: 0, sys: 0, idle: 70 * tick, irq: 0 } }))
+  },
+  freemem: () => 2 * 1024 ** 3,
+  totalmem: () => 16 * 1024 ** 3,
+} }))
+const snapshotProcessCpu = vi.fn(() => null)
+vi.mock('./process-cpu', () => ({ snapshotProcessCpu: () => snapshotProcessCpu(), topProcessCpu: () => [] }))
 
 import { startLoadSampling, stopLoadSampling } from './load-sampler'
 
@@ -32,6 +38,7 @@ describe('load-sampler', () => {
     vi.advanceTimersByTime(5000)
     stopLoadSampling()
     expect(getAppMetrics).not.toHaveBeenCalled()
+    expect(snapshotProcessCpu).not.toHaveBeenCalled()
     expect(log).not.toHaveBeenCalled()
   })
 
@@ -42,6 +49,6 @@ describe('load-sampler', () => {
     vi.advanceTimersByTime(3000)
     stopLoadSampling()
     expect(log).toHaveBeenCalledTimes(1)
-    expect(String(log.mock.calls[0][0])).toMatch(/^\[capture-load\] system cpu avg 30% max 30% .*shiori processes avg 15% max 15%.*3 samples$/)
+    expect(String(log.mock.calls[0][0])).toMatch(/^\[capture-load\] system cpu avg 30% max 30% .*shiori processes avg 15% max 15%.*free memory min 2.0 of 16.0 GB.*3 samples$/)
   })
 })
