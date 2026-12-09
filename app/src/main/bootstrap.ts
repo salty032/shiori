@@ -233,13 +233,13 @@ export function bootstrap(): void {
       const timecodeAge = Date.now() - getLastTimecodeAt()
       const hasCaptureTimecode = latest !== null || timecodeAge <= CAPTURE_FALLBACK_TIMECODE_MAX_AGE_MS
       if (!tc || !hasCaptureTimecode || !canCaptureVideo()) {
-        sendWatchingNotice('warning', t('notice.captureTargetNotFound'))
+        sendWatchingNotice('warning', t('notice.captureTargetNotFound'), { transient: true })
         throw new SilentCaptureAbort('No active browser video target')
       }
       // ブラウザが別のウィンドウに隠れていても拡張は返事をするので、そのまま撮ると上のウィンドウが写る
       // （ホットキーの誤作動で起きていた）。調べられないとき（null）は今までどおり撮る。
       if (isBrowserVideoCovered() === true) {
-        sendWatchingNotice('warning', t('notice.captureCovered'))
+        sendWatchingNotice('warning', t('notice.captureCovered'), { transient: true })
         throw new SilentCaptureAbort('Browser video is covered by another window')
       }
       return tc

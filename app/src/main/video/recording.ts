@@ -319,13 +319,13 @@ export async function startRecording(): Promise<void> {
     const CLIP_TIMECODE_MAX_AGE_MS = 1500
     if (!target && Date.now() - getLastTimecodeAt() > CLIP_TIMECODE_MAX_AGE_MS) {
       console.warn('[clip] stale timecode after target timeout, aborting recording')
-      sendWatchingNotice('warning', t('notice.videoNotDetected'))
+      sendWatchingNotice('warning', t('notice.videoNotDetected'), { transient: true })
       return
     }
 
     if (!canCaptureVideo()) {
       console.warn('[clip] canCaptureVideo false', { hasTarget: !!target, videoRect: target?.videoRect ?? null })
-      sendWatchingNotice('warning', t('notice.videoNotDetected'))
+      sendWatchingNotice('warning', t('notice.videoNotDetected'), { transient: true })
       return
     }
     // **録画を始める前に保存先へ届くか見る。** 録画はファイルを書くのが最後なので、

@@ -39,8 +39,14 @@ export function sendAppFailureNotice(level: 'warning' | 'error', message: string
  * （ウィンドウを隠していても、次に開いたときに見える）。
  * 古い拡張は返事をしないので、拡張を更新するまではアプリにも出る（黙って消えるよりよい）。
  */
-export function sendWatchingNotice(level: 'warning' | 'error', message: string): void {
-  if (!hasExtensionClient()) { sendAppFailureNotice(level, message); return }
+export function sendWatchingNotice(level: 'warning' | 'error', message: string, opts: { transient?: boolean } = {}): void {
+  // transient: 撮らずに終わっただけで何も失っていない知らせ（対象が見つからない・動画が隠れている）。
+  // ブラウザに出せなかったとき、アプリには数秒で消える知らせで出す。閉じるまで残すと、関係ない場面での
+  // ホットキーの押し間違いのたびにアプリに居座った（2026-12-09 本人の指摘）。保存の失敗など本当に困ることは残す。
+  const fallback = opts.transient
+    ? (): void => sendToRenderer(CH.appNotice, { level, message })
+    : (): void => sendAppFailureNotice(level, message)
+  if (!hasExtensionClient()) { fallback(); return }
   const id = randomUUID()
   let settled = false
   const off = onExtensionMessage((msg) => {
@@ -53,7 +59,7 @@ export function sendWatchingNotice(level: 'warning' | 'error', message: string):
     if (settled) return
     settled = true
     off()
-    sendAppFailureNotice(level, message)
+    fallback()
   }, NOTICE_SHOWN_TIMEOUT_MS)
   broadcastMessage({ type: 'notice', level, message, id })
 }

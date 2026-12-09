@@ -60,6 +60,20 @@ describe('sendWatchingNotice', () => {
   })
 })
 
+describe('sendWatchingNotice（撮らずに終わっただけの知らせ）', () => {
+  // 関係ない場面でホットキーを押し間違えるたびに、閉じるまで残る知らせがアプリに居座っていた。
+  it('ブラウザに出せなければ、アプリには自動で消える知らせとして出す', () => {
+    sendWatchingNotice('warning', '対象が見つかりません', { transient: true })
+    vi.advanceTimersByTime(5000)
+    expect(sendToRenderer).toHaveBeenCalledWith(CH.appNotice, { level: 'warning', message: '対象が見つかりません' })
+  })
+  it('拡張が繋がっていないときも、自動で消える知らせ', () => {
+    connected = false
+    sendWatchingNotice('warning', '対象が見つかりません', { transient: true })
+    expect(sendToRenderer).toHaveBeenCalledWith(CH.appNotice, { level: 'warning', message: '対象が見つかりません' })
+  })
+})
+
 describe('sendAppFailureNotice', () => {
   it('アプリにだけ、閉じるまで残る知らせとして出す', () => {
     sendAppFailureNotice('error', 'ホットキーを登録できませんでした')
