@@ -12,6 +12,7 @@ import { startFrameFeed, stopFrameFeed, waitForSteadyFrames } from './frame-feed
 import { setTrayRecording } from '../system/tray'
 import { getLastTimecode, getLastTimecodeAt, setLastTimecode } from '../browser/timecode'
 import { waitForPreferredReply } from '../browser/timecode-request'
+import { startLoadSampling, stopLoadSampling } from '../system/load-sampler'
 import { sendWatchingNotice } from '../browser/browser-notice'
 import type { PrepareData, StartData } from '../../shared/recorder-api'
 import { t } from '../system/i18n'
@@ -364,6 +365,8 @@ export async function startRecording(): Promise<void> {
     // pre-capture より先に始める。content.js は pre-capture を受けた時点でコマ通知を
     // 出し始めるため、こちらの受け口が後だと最初の数コマを取りこぼす。
     startFrameFeed()
+    // 録画中の CPU の重さ（目印のある PC だけ。load-sampler.ts）。
+    startLoadSampling()
     // 録画中はプレーヤー UI を隠したままにする。content.js は「post-capture が届かないまま
     // UI が固着する」のを防ぐ強制復元タイマーを持っており、その既定値（8秒）はスクショ
     // 前提の長さなので、録画では途中で UI が戻ってしまう。録画の長さ＋停止処理のぶんを
@@ -571,7 +574,7 @@ export function finishRecordingState(): void {
   // 待ち中に異常終了した場合に取り残さない（次の録画が「取り消し済み」で始まらないよう）。
   awaitingStart = false
   startCanceled = false
-  if (wasRecording) stopFrameFeed()
+  if (wasRecording) { stopFrameFeed(); stopLoadSampling() }
   // 預けた画面ソースを解放する。残しておくと、次の録画が何らかの理由で
   // setPendingDisplaySource を通らずに始まったとき、前回の（別ディスプレイかもしれない）
   // 画面をそのまま撮ってしまう。

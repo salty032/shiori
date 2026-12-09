@@ -58,6 +58,7 @@ vi.mock('electron', () => ({
   screen: { getDisplayNearestPoint: vi.fn(() => ({ id: 1, displayFrequency: 60 })) }
 }))
 
+vi.mock('../system/load-sampler', () => ({ startLoadSampling: vi.fn(), stopLoadSampling: vi.fn() }))
 vi.mock('../capture/capture', () => ({
   canCaptureVideo: vi.fn(() => true),
   getBrowserWindowRect: vi.fn(() => ({ left: 0, top: 0, width: 800, height: 600 })),
