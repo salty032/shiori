@@ -116,6 +116,110 @@ pub fn physical_to_dip_rect(displays: &[DisplayInfo], rect: PhysicalRect) -> Dip
     }
 }
 
+/// Computes DIP bounding boxes from raw physical monitor rects and DPI scale factors
+/// matching Chromium's `ScreenWin` multi-monitor layout (primary monitor anchored at (0,0),
+/// adjacent monitors placed along shared physical edges so mixed-DPI setups never overlap).
+pub fn build_display_infos(raw: &[(PhysicalRect, f64)]) -> Vec<DisplayInfo> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let primary_idx = raw
+        .iter()
+        .position(|(r, _)| r.x == 0 && r.y == 0)
+        .unwrap_or(0);
+    let primary_scale = raw[primary_idx].1.max(1.0);
+
+    let mut placed: Vec<Option<DisplayInfo>> = vec![None; raw.len()];
+    let (pr, ps) = raw[primary_idx];
+    placed[primary_idx] = Some(DisplayInfo {
+        physical: pr,
+        dip: DipRect {
+            x: (pr.x as f64) / ps,
+            y: (pr.y as f64) / ps,
+            width: (pr.width as f64) / ps,
+            height: (pr.height as f64) / ps,
+        },
+        scale_factor: ps,
+    });
+
+    // Iteratively place remaining monitors relative to any already-placed neighbor sharing a physical edge
+    for _ in 0..raw.len() {
+        let mut progress = false;
+        for i in 0..raw.len() {
+            if placed[i].is_some() {
+                continue;
+            }
+            let (phys, scale) = raw[i];
+            let scale = scale.max(1.0);
+            let dip_w = (phys.width as f64) / scale;
+            let dip_h = (phys.height as f64) / scale;
+
+            let mut found_origin: Option<(f64, f64)> = None;
+            for neighbor in placed.iter().flatten() {
+                let np = neighbor.physical;
+                let nd = neighbor.dip;
+                let ns = neighbor.scale_factor;
+                // Right of neighbor
+                if phys.x == np.x + np.width {
+                    found_origin = Some((nd.x + nd.width, nd.y + (phys.y - np.y) as f64 / ns));
+                    break;
+                }
+                // Left of neighbor
+                if phys.x + phys.width == np.x {
+                    found_origin = Some((nd.x - dip_w, nd.y + (phys.y - np.y) as f64 / ns));
+                    break;
+                }
+                // Below neighbor
+                if phys.y == np.y + np.height {
+                    found_origin = Some((nd.x + (phys.x - np.x) as f64 / ns, nd.y + nd.height));
+                    break;
+                }
+                // Above neighbor
+                if phys.y + phys.height == np.y {
+                    found_origin = Some((nd.x + (phys.x - np.x) as f64 / ns, nd.y - dip_h));
+                    break;
+                }
+            }
+            if let Some((dx, dy)) = found_origin {
+                placed[i] = Some(DisplayInfo {
+                    physical: phys,
+                    dip: DipRect {
+                        x: dx,
+                        y: dy,
+                        width: dip_w,
+                        height: dip_h,
+                    },
+                    scale_factor: scale,
+                });
+                progress = true;
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+
+    // Fallback for any disconnected/unplaced monitor: scale origin by primary_scale
+    for i in 0..raw.len() {
+        if placed[i].is_none() {
+            let (phys, scale) = raw[i];
+            let scale = scale.max(1.0);
+            placed[i] = Some(DisplayInfo {
+                physical: phys,
+                dip: DipRect {
+                    x: (phys.x as f64) / primary_scale,
+                    y: (phys.y as f64) / primary_scale,
+                    width: (phys.width as f64) / scale,
+                    height: (phys.height as f64) / scale,
+                },
+                scale_factor: scale,
+            });
+        }
+    }
+
+    placed.into_iter().flatten().collect()
+}
+
 #[cfg(windows)]
 pub fn enumerate_displays() -> Vec<DisplayInfo> {
     use windows::Win32::Foundation::{LPARAM, RECT};
@@ -131,7 +235,7 @@ pub fn enumerate_displays() -> Vec<DisplayInfo> {
         _rc: *mut RECT,
         data: LPARAM,
     ) -> BOOL {
-        let out = &mut *(data.0 as *mut Vec<DisplayInfo>);
+        let out = &mut *(data.0 as *mut Vec<(PhysicalRect, f64)>);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -147,29 +251,17 @@ pub fn enumerate_displays() -> Vec<DisplayInfo> {
                 width: (mi.rcMonitor.right - mi.rcMonitor.left).max(1),
                 height: (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1),
             };
-            // Primary monitor origin is (0,0); Windows Chromium/Electron reports virtual DIP
-            // coordinates scaled relative to each monitor's DPI.
-            let dip = DipRect {
-                x: (phys.x as f64) / scale,
-                y: (phys.y as f64) / scale,
-                width: (phys.width as f64) / scale,
-                height: (phys.height as f64) / scale,
-            };
-            out.push(DisplayInfo {
-                physical: phys,
-                dip,
-                scale_factor: scale,
-            });
+            out.push((phys, scale));
         }
         BOOL(1)
     }
 
-    let mut displays: Vec<DisplayInfo> = Vec::new();
+    let mut raw: Vec<(PhysicalRect, f64)> = Vec::new();
     unsafe {
-        let ptr = (&mut displays as *mut Vec<DisplayInfo>) as isize;
+        let ptr = (&mut raw as *mut Vec<(PhysicalRect, f64)>) as isize;
         let _ = EnumDisplayMonitors(None, None, Some(callback), LPARAM(ptr));
     }
-    displays
+    build_display_infos(&raw)
 }
 
 #[cfg(not(windows))]
@@ -341,5 +433,19 @@ mod tests {
         assert_eq!(pts[0], (600.0, 300.0));
         assert_eq!(pts[1], (200.0, 100.0));
         assert_eq!(pts[4], (1000.0, 500.0));
+    }
+
+    #[test]
+    fn mixed_dpi_dual_monitor_places_secondary_without_overlap() {
+        let displays = build_display_infos(&[
+            (PhysicalRect { x: 0, y: 0, width: 1920, height: 1080 }, 1.0),
+            (PhysicalRect { x: 1920, y: 0, width: 3840, height: 2160 }, 2.0),
+        ]);
+        assert_eq!(displays.len(), 2);
+        assert_eq!(displays[0].dip.x, 0.0);
+        assert_eq!(displays[0].dip.width, 1920.0);
+        assert_eq!(displays[1].dip.x, 1920.0);
+        assert_eq!(displays[1].dip.width, 1920.0);
+        assert_eq!(displays[1].dip.height, 1080.0);
     }
 }

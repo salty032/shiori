@@ -324,6 +324,14 @@ pub enum SettingsLoadProblem {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
+pub struct PendingNotice {
+    pub level: String,
+    pub message: String,
+    pub sticky: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
 pub struct BootInfo {
     pub app_version: String,
     pub http_port: u16,
@@ -336,4 +344,5 @@ pub struct BootInfo {
     pub settings: Settings,
     pub settings_load_problem: Option<SettingsLoadProblem>,
     pub db_backup_failed: bool,
+    pub pending_notices: Vec<PendingNotice>,
 }

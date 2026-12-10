@@ -23,7 +23,8 @@ use crate::system::hotkeys::HotkeyRegistry;
 use crate::system::paths::{resolve_ffmpeg_path, AppPaths};
 use crate::system::settings::SettingsStore;
 use crate::system::tray::create_tray;
-use crate::system::window::{attach_close_handler, is_quitting};
+use crate::system::window::{attach_close_handler, emit_or_queue_notice, is_quitting};
+use crate::types::Lang;
 
 pub fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new().commands(collect_commands![
@@ -107,7 +108,15 @@ pub fn run() {
             builder.mount_events(app)?;
 
             // Start WebSocket server & extension bridge
-            hub.start();
+            let app_ws = app.handle().clone();
+            let ws_lang = initial_settings.language;
+            hub.start(move || {
+                let msg = match ws_lang {
+                    Lang::Ja => "ブラウザ拡張との接続ポートを確保できませんでした。別の Shiori が起動していないか確認してください。",
+                    Lang::En => "Could not bind any WebSocket port for the browser extension. Check if another Shiori instance is running.",
+                };
+                emit_or_queue_notice(&app_ws, "error", msg, true);
+            });
             bridge.start_listener(app.handle().clone());
 
             // Create system tray & attach window close-to-tray / low-memory WebView teardown
@@ -121,6 +130,7 @@ pub fn run() {
             // Register global capture hotkey (e.g. Alt+S)
             if let Err(err) = hotkeys.register_capture(app.handle(), &initial_settings.capture_hotkey) {
                 eprintln!("[hotkey] {err}");
+                emit_or_queue_notice(app.handle(), "error", &err, true);
             }
 
             // Background maintenance (delayed so initial library render stays snappy)

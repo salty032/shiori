@@ -91,6 +91,7 @@ export type BootInfo_Deserialize = {
 	settings: Settings_Deserialize,
 	settingsLoadProblem?: SettingsLoadProblem | null,
 	dbBackupFailed: boolean,
+	pendingNotices: PendingNotice[],
 };
 
 export type BootInfo_Serialize = {
@@ -105,6 +106,7 @@ export type BootInfo_Serialize = {
 	settings: Settings_Serialize,
 	settingsLoadProblem: SettingsLoadProblem | null,
 	dbBackupFailed: boolean,
+	pendingNotices: PendingNotice[],
 };
 
 export type CaptureResize = "source" | "fhd" | "hd" | "screen";
@@ -285,6 +287,12 @@ export type ImageTagsEntry = {
 export type Lang = "ja" | "en";
 
 export type MediaType = "image" | "video";
+
+export type PendingNotice = {
+	level: string,
+	message: string,
+	sticky: boolean,
+};
 
 export type RepairThumbsResult = {
 	repaired: number,

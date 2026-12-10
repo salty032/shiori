@@ -274,6 +274,10 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
         message: 'データベースの日次バックアップに失敗しました。空き容量や権限を確認してください。',
       })
     }
+    for (const p of boot.pendingNotices) {
+      const level = p.level === 'error' || p.level === 'warning' ? p.level : 'info'
+      notice.emit({ level, message: p.message, sticky: p.sticky })
+    }
     if (boot.isDevIsolated) {
       const cloneNote = boot.clonedFromProd ? '（本番DBから初回スナップショット作成）' : ''
       notice.emit({

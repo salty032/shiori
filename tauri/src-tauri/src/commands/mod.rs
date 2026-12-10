@@ -15,6 +15,7 @@ use crate::system::hotkeys::HotkeyRegistry;
 use crate::system::settings::SettingsStore;
 use crate::system::storage::collect_storage_info;
 use crate::system::tray::rebuild_tray_menu;
+use crate::system::window::{drain_pending_notices, emit_or_queue_notice};
 use crate::types::{
     BootInfo, ClipFrames, DeleteImageOutcome, DragResult, ImageListRequest, ImageQuery, ImageRow,
     ImageTag, ImageTagSource, ImageTagsEntry, JsInt, RepairThumbsResult, Settings, SettingsPatch,
@@ -49,6 +50,7 @@ pub fn boot_info(state: State<'_, AppState>) -> Result<BootInfo, String> {
         settings: state.settings.get(),
         settings_load_problem: state.settings.load_problem(),
         db_backup_failed: state.db.backup_failed_on_init,
+        pending_notices: drain_pending_notices(),
     })
 }
 
@@ -304,7 +306,8 @@ pub fn set_capture_hotkey(
     let Some(normalized) = normalize_capture_hotkey(&hotkey) else {
         return Ok(false);
     };
-    if state.hotkeys.change_capture(&app, &normalized).is_err() {
+    if let Err(err) = state.hotkeys.change_capture(&app, &normalized) {
+        emit_or_queue_notice(&app, "error", &err, false);
         return Ok(false);
     }
     let ok = state.settings.set_capture_hotkey(&normalized)?;

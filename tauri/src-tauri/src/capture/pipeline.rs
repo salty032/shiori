@@ -178,12 +178,14 @@ impl CaptureCoordinator {
                 .unwrap_or(false);
 
         if tc_opt.is_none() || !has_fresh_tc || !can_capture {
-            bridge.send_browser_notice(
+            bridge.send_watching_notice(
+                &app,
                 "warning",
                 match lang {
                     Lang::Ja => "撮影できる動画が見つかりませんでした",
                     Lang::En => "No active video target found to capture",
                 },
+                true,
             );
             return;
         }
@@ -196,12 +198,14 @@ impl CaptureCoordinator {
         let center_x = browser_win.left + browser_win.width / 2.0;
         let center_y = browser_win.top + browser_win.height / 2.0;
         let Some(&display) = display_at_point(&displays, center_x, center_y) else {
-            bridge.send_browser_notice(
+            bridge.send_watching_notice(
+                &app,
                 "error",
                 match lang {
                     Lang::Ja => "モニター情報を取得できませんでした",
                     Lang::En => "Could not resolve target display",
                 },
+                false,
             );
             return;
         };
@@ -227,12 +231,14 @@ impl CaptureCoordinator {
                 height: browser_win.height,
             };
             if is_video_covered(&displays, video_dip, browser_dip) == Some(true) {
-                bridge.send_browser_notice(
+                bridge.send_watching_notice(
+                    &app,
                     "warning",
                     match lang {
                         Lang::Ja => "動画の上に別のウィンドウが重なっているため中止しました",
                         Lang::En => "Capture aborted: another window is covering the video",
                     },
+                    true,
                 );
                 return;
             }
@@ -241,12 +247,14 @@ impl CaptureCoordinator {
         // 3. Check custom capture root reachability before capturing
         if let Some(ref custom_root) = settings.capture_root {
             if !PathBuf::from(custom_root).is_dir() {
-                bridge.send_browser_notice(
+                bridge.send_watching_notice(
+                    &app,
                     "error",
                     match lang {
                         Lang::Ja => "保存先フォルダが見つかりません",
                         Lang::En => "Capture folder is not reachable",
                     },
+                    false,
                 );
                 return;
             }
@@ -259,12 +267,14 @@ impl CaptureCoordinator {
         {
             Ok(Ok(bmp)) => bmp,
             _ => {
-                bridge.send_browser_notice(
+                bridge.send_watching_notice(
+                    &app,
                     "error",
                     match lang {
                         Lang::Ja => "画面のキャプチャに失敗しました",
                         Lang::En => "Failed to capture screen",
                     },
+                    false,
                 );
                 return;
             }
@@ -280,12 +290,14 @@ impl CaptureCoordinator {
             captured.height,
             display,
         ) else {
-            bridge.send_browser_notice(
+            bridge.send_watching_notice(
+                &app,
                 "error",
                 match lang {
                     Lang::Ja => "動画の切り出し領域が不正です",
                     Lang::En => "Invalid video crop region",
                 },
+                false,
             );
             return;
         };
@@ -299,6 +311,7 @@ impl CaptureCoordinator {
         let db_clone = db.clone();
         let coord_clone = self.clone();
         let bridge_clone = bridge.clone();
+        let app_clone = app.clone();
         let notify_saved = settings.capture_notify;
 
         let save_res = tauri::async_runtime::spawn_blocking(move || -> Result<(i64, PathBuf), String> {
@@ -319,12 +332,14 @@ impl CaptureCoordinator {
                     })
                     .unwrap_or(false);
                 if should_warn {
-                    bridge_clone.send_browser_notice(
+                    bridge_clone.send_watching_notice(
+                        &app_clone,
                         "warning",
                         match lang {
                             Lang::Ja => "画面が真っ黒に撮影されました。ブラウザのハードウェアアクセラレーションをオフにしてください。",
                             Lang::En => "Captured image appears black. Please disable hardware acceleration in your browser.",
                         },
+                        false,
                     );
                 }
             }
@@ -408,12 +423,14 @@ impl CaptureCoordinator {
             }
             Ok(Err(err)) => {
                 eprintln!("[capture] save failed: {err}");
-                bridge.send_browser_notice(
+                bridge.send_watching_notice(
+                    &app,
                     "error",
                     match lang {
                         Lang::Ja => "キャプチャの保存に失敗しました",
                         Lang::En => "Failed to save capture",
                     },
+                    false,
                 );
             }
             Err(err) => {

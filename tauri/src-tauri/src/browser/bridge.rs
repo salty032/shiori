@@ -3,12 +3,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::browser::extension_updater::compare_versions;
 use crate::browser::ws_server::{
     AppToExtensionMessage, ExtensionMessage, TimecodeMessage, VideoRect, VideoSize, WsHub,
 };
+use crate::system::window::emit_or_queue_notice;
+
+const NOTICE_SHOWN_TIMEOUT_MS: u64 = 1500;
 
 pub const UNFOCUSED_GRACE_MS: u64 = 100;
 const FOCUSED_PREFERENCE_WINDOW_MS: u64 = 30_000;
@@ -207,6 +210,84 @@ impl ExtensionBridge {
             message: message.into(),
             pending: None,
             id: None,
+        });
+    }
+
+    /// Sends a warning/error notice to the active browser tab and waits up to 1500ms for
+    /// `notice-shown`. If the extension is disconnected or did not display it (e.g. non-streaming
+    /// tab), falls back to showing the notice inside the Shiori app window (sticky unless
+    /// `transient == true`), matching `app/src/main/browser/browser-notice.ts`.
+    pub fn send_watching_notice(
+        &self,
+        app: &AppHandle,
+        level: &'static str,
+        message: impl Into<String>,
+        transient: bool,
+    ) {
+        let msg_text = message.into();
+        let fallback = |app_h: &AppHandle, lvl: &str, text: &str, is_transient: bool| {
+            if is_transient {
+                if app_h.get_webview_window("main").is_some() {
+                    let _ = app_h.emit(
+                        "shiori://app-notice",
+                        crate::types::PendingNotice {
+                            level: lvl.to_string(),
+                            message: text.to_string(),
+                            sticky: false,
+                        },
+                    );
+                }
+            } else {
+                emit_or_queue_notice(app_h, lvl, text, true);
+            }
+        };
+
+        if !self.hub.has_clients() {
+            fallback(app, level, &msg_text, transient);
+            return;
+        }
+
+        let notice_id = uuid::Uuid::new_v4().to_string();
+        let mut rx = self.hub.subscribe();
+        self.hub.broadcast(&AppToExtensionMessage::Notice {
+            level,
+            message: msg_text.clone(),
+            pending: None,
+            id: Some(notice_id.clone()),
+        });
+
+        let app_clone = app.clone();
+        let lvl = level.to_string();
+        tauri::async_runtime::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(NOTICE_SHOWN_TIMEOUT_MS);
+            loop {
+                match tokio::time::timeout_at(deadline, rx.recv()).await {
+                    Ok(Ok(ExtensionMessage::NoticeShown { request_id }))
+                        if request_id == notice_id =>
+                    {
+                        return;
+                    }
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => {
+                        if transient {
+                            if app_clone.get_webview_window("main").is_some() {
+                                let _ = app_clone.emit(
+                                    "shiori://app-notice",
+                                    crate::types::PendingNotice {
+                                        level: lvl,
+                                        message: msg_text,
+                                        sticky: false,
+                                    },
+                                );
+                            }
+                        } else {
+                            emit_or_queue_notice(&app_clone, &lvl, &msg_text, true);
+                        }
+                        return;
+                    }
+                }
+            }
         });
     }
 

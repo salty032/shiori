@@ -1,10 +1,13 @@
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 use crate::commands::AppState;
+use crate::types::PendingNotice;
 
 static IS_QUITTING: AtomicBool = AtomicBool::new(false);
+static PENDING_NOTICES: Mutex<Vec<PendingNotice>> = Mutex::new(Vec::new());
 
 pub fn mark_quitting() {
     IS_QUITTING.store(true, Ordering::SeqCst);
@@ -12,6 +15,46 @@ pub fn mark_quitting() {
 
 pub fn is_quitting() -> bool {
     IS_QUITTING.load(Ordering::SeqCst)
+}
+
+/// Emits a notice immediately if the main window exists, otherwise queues it (when sticky)
+/// so it is delivered as soon as the window opens and calls `boot_info`.
+pub fn emit_or_queue_notice(app: &AppHandle, level: &str, message: &str, sticky: bool) {
+    let notice = PendingNotice {
+        level: level.to_string(),
+        message: message.to_string(),
+        sticky,
+    };
+    if app.get_webview_window("main").is_some() {
+        let _ = app.emit("shiori://app-notice", notice.clone());
+        if sticky {
+            // Also keep a brief queue slot only if renderer hasn't drained boot_info yet
+            // (boot_info drains & marks renderer ready).
+            if !RENDERER_READY.load(Ordering::SeqCst) {
+                if let Ok(mut q) = PENDING_NOTICES.lock() {
+                    q.push(notice);
+                }
+            }
+        }
+    } else if sticky {
+        if let Ok(mut q) = PENDING_NOTICES.lock() {
+            q.push(notice);
+        }
+    }
+}
+
+static RENDERER_READY: AtomicBool = AtomicBool::new(false);
+
+pub fn drain_pending_notices() -> Vec<PendingNotice> {
+    RENDERER_READY.store(true, Ordering::SeqCst);
+    PENDING_NOTICES
+        .lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default()
+}
+
+pub fn mark_renderer_closed() {
+    RENDERER_READY.store(false, Ordering::SeqCst);
 }
 
 /// Attaches the close-to-tray / low-memory WebView teardown handler to the main window.
@@ -35,10 +78,14 @@ pub fn attach_close_handler(win: &WebviewWindow, app: AppHandle) {
                 .map(|s| s.settings.get().low_memory_mode)
                 .unwrap_or(false);
             if low_mem {
+                mark_renderer_closed();
                 return;
             }
             api.prevent_close();
             let _ = win_clone.hide();
+        }
+        WindowEvent::Destroyed => {
+            mark_renderer_closed();
         }
         _ => {}
     });

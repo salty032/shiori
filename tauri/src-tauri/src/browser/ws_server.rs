@@ -194,6 +194,13 @@ impl WsHub {
         }
     }
 
+    pub fn has_clients(&self) -> bool {
+        self.clients
+            .lock()
+            .map(|m| !m.is_empty())
+            .unwrap_or(false)
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<ExtensionMessage> {
         self.incoming_tx.subscribe()
     }
@@ -219,7 +226,7 @@ impl WsHub {
         map.retain(|_, tx| tx.send(json.clone()).is_ok());
     }
 
-    pub fn start(&self) {
+    pub fn start(&self, on_all_ports_busy: impl FnOnce() + Send + 'static) {
         let hub = self.clone();
         tauri::async_runtime::spawn(async move {
             let mut bound: Option<(TcpListener, u16)> = None;
@@ -236,6 +243,7 @@ impl WsHub {
             }
             let Some((listener, port)) = bound else {
                 eprintln!("[WS] failed to bind any candidate port ({WS_PORTS:?})");
+                on_all_ports_busy();
                 return;
             };
             hub.active_port.store(port, Ordering::Relaxed);
