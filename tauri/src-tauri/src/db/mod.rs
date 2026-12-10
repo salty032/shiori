@@ -5,7 +5,6 @@ pub mod timesheet;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use rusqlite::types::Value;
@@ -19,6 +18,12 @@ use crate::types::{
     ClipFrames, FiniteF64, ImageListRequest, ImageQuery, ImageRow, ImageSource, ImageTag,
     ImageTagSource, ImageTagsEntry, JsInt, MediaType, SortOrder, TagMode, TagWithCount,
 };
+use crate::video::ffmpeg::{get_frame_signatures, get_video_frame_pts};
+use crate::video::frames::{
+    apply_anime_gap_estimates, build_clip_frames, count_frame_table, decode_frames, encode_frames,
+    find_clip_gaps, FrameCounts, FrameVerify, StoredFrame,
+};
+use crate::video::recorder::FramesVerifiedEvent;
 
 const FTS_MIN_CHARS: usize = 3;
 const MAX_MEMO_CHARS: usize = 5000;
@@ -356,6 +361,148 @@ impl ShioriDb {
         Ok(conn.last_insert_rowid())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_video_clip(
+        &self,
+        filepath: &str,
+        captured_at: i64,
+        title: Option<&str>,
+        current_time: Option<f64>,
+        url: Option<&str>,
+        width: Option<i32>,
+        height: Option<i32>,
+        duration: Option<f64>,
+        fps: Option<f64>,
+        thumb_path: Option<&str>,
+    ) -> Result<i64, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let host = url.and_then(url_host);
+        let search_text = build_search_text(title, None);
+        conn.execute(
+            "INSERT INTO images (filepath, captured_at, original_captured_at, title, current_time, url, width, height, memo, media_type, duration, fps, thumb_path, host, source, search_text)
+             VALUES (?, ?, NULL, ?, ?, ?, ?, ?, NULL, 'video', ?, ?, ?, ?, 'capture', ?)",
+            params![
+                filepath,
+                captured_at,
+                title,
+                current_time,
+                url,
+                width,
+                height,
+                duration,
+                fps,
+                thumb_path,
+                host,
+                search_text
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn save_video_frames_and_counts(
+        &self,
+        image_id: i64,
+        frames: &[StoredFrame],
+        counts: FrameCounts,
+        ambiguous: Option<i32>,
+    ) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let encoded = encode_frames(frames);
+        tx.execute(
+            "INSERT OR REPLACE INTO video_frames (image_id, data) VALUES (?, ?)",
+            params![image_id, encoded],
+        )
+        .map_err(|e| e.to_string())?;
+
+        if let Some(amb) = ambiguous {
+            tx.execute(
+                "UPDATE images
+                 SET uncaptured_frames = ?,
+                     ambiguous_frames = ?,
+                     source_frames = ?,
+                     unreported_frames = ?,
+                     misaligned_frames = ?,
+                     anime_missing_frames = ?
+                 WHERE id = ?",
+                params![
+                    counts.uncaptured,
+                    amb,
+                    counts.source_frames,
+                    counts.unreported,
+                    counts.misaligned,
+                    counts.anime_missing,
+                    image_id
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            tx.execute(
+                "UPDATE images
+                 SET uncaptured_frames = ?,
+                     source_frames = ?,
+                     unreported_frames = ?,
+                     misaligned_frames = ?,
+                     anime_missing_frames = ?
+                 WHERE id = ?",
+                params![
+                    counts.uncaptured,
+                    counts.source_frames,
+                    counts.unreported,
+                    counts.misaligned,
+                    counts.anime_missing,
+                    image_id
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn mark_video_frames_unusable(
+        &self,
+        image_id: i64,
+        reason: &str,
+        raw_frames: &[StoredFrame],
+    ) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let frames_val: serde_json::Value =
+            serde_json::from_str(&encode_frames(raw_frames)).unwrap_or(serde_json::Value::Array(vec![]));
+        let wrapped = serde_json::json!({
+            "unusable": reason,
+            "frames": frames_val,
+        })
+        .to_string();
+        tx.execute(
+            "INSERT OR REPLACE INTO video_frames (image_id, data) VALUES (?, ?)",
+            params![image_id, wrapped],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE images
+             SET uncaptured_frames = NULL,
+                 ambiguous_frames = NULL,
+                 source_frames = NULL,
+                 unreported_frames = NULL,
+                 misaligned_frames = NULL,
+                 anime_missing_frames = NULL
+             WHERE id = ?",
+            params![image_id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn invalidate_clip_frames_cache(&self, image_id: i64) {
+        if let Ok(mut cache) = self.clip_frames_cache.lock() {
+            cache.remove(&image_id);
+        }
+    }
+
     pub fn list_images_missing_thumb(&self) -> Result<Vec<(i64, String, Option<String>)>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
@@ -618,10 +765,10 @@ impl ShioriDb {
         image_id: i64,
         ffmpeg_path: &Path,
         allowed_bases: &[PathBuf],
-    ) -> ClipFrames {
+    ) -> (ClipFrames, Option<FramesVerifiedEvent>) {
         if let Ok(cache) = self.clip_frames_cache.lock() {
             if let Some(hit) = cache.get(&image_id) {
-                return hit.clone();
+                return (hit.clone(), None);
             }
         }
 
@@ -634,31 +781,120 @@ impl ShioriDb {
         };
 
         let Some(video_path) = self.resolve_media_path(image_id, "media", allowed_bases) else {
-            return empty;
+            return (empty, None);
         };
         if !ffmpeg_path.exists() {
-            return empty;
+            return (empty, None);
         }
 
-        let pts = extract_video_frame_pts(ffmpeg_path, &video_path);
-        if pts.is_empty() {
-            return empty;
-        }
-
-        let table_json: Option<String> = self.conn.lock().ok().and_then(|c| {
-            c.query_row(
-                "SELECT data FROM video_frames WHERE image_id = ?",
-                [image_id],
-                |r| r.get::<_, String>(0),
-            )
+        let (table_json, stored_ambiguous): (Option<String>, Option<i32>) = self
+            .conn
+            .lock()
             .ok()
-        });
+            .map(|c| {
+                let tj = c
+                    .query_row(
+                        "SELECT data FROM video_frames WHERE image_id = ?",
+                        [image_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok();
+                let amb = c
+                    .query_row(
+                        "SELECT ambiguous_frames FROM images WHERE id = ?",
+                        [image_id],
+                        |r| r.get::<_, Option<i32>>(0),
+                    )
+                    .ok()
+                    .flatten();
+                (tj, amb)
+            })
+            .unwrap_or((None, None));
 
-        let result = build_clip_frames(&pts, table_json.as_deref());
+        let mut table = table_json.as_deref().and_then(decode_frames);
+        let mut verified_event: Option<FramesVerifiedEvent> = None;
+        let needs_anime_gap_est = table
+            .as_deref()
+            .map(|t| find_clip_gaps(t).iter().any(|g| g.anime_missing.is_none()))
+            .unwrap_or(false);
+
+        let pts = if needs_anime_gap_est {
+            if let Ok(decoded) = get_frame_signatures(ffmpeg_path, &video_path) {
+                if let Some(ref existing) = table {
+                    let (updated, changed) =
+                        apply_anime_gap_estimates(existing, &decoded.signatures, &decoded.pts);
+                    if changed {
+                        let counts = count_frame_table(&updated);
+                        if self
+                            .save_video_frames_and_counts(image_id, &updated, counts, None)
+                            .is_ok()
+                        {
+                            verified_event = Some(FramesVerifiedEvent {
+                                id: image_id,
+                                uncaptured_frames: Some(counts.uncaptured),
+                                ambiguous_frames: stored_ambiguous,
+                                source_frames: Some(counts.source_frames),
+                                unreported_frames: Some(counts.unreported),
+                                misaligned_frames: Some(counts.misaligned),
+                                anime_missing_frames: Some(counts.anime_missing),
+                            });
+                        }
+                        table = Some(updated);
+                    }
+                }
+                decoded.pts
+            } else {
+                get_video_frame_pts(ffmpeg_path, &video_path)
+            }
+        } else {
+            get_video_frame_pts(ffmpeg_path, &video_path)
+        };
+
+        if pts.is_empty() {
+            return (empty, verified_event);
+        }
+
+        let result = build_clip_frames(&pts, table.as_deref());
+
+        // Mirror Electron ipc-video.ts syncFrameCountsToUsable: if the saved frame table has
+        // out-of-range trailing rows, trim and sync counts so the detail panel matches the viewer.
+        if let Some(ref existing) = table {
+            if result.source_based {
+                let usable: Vec<StoredFrame> = existing
+                    .iter()
+                    .filter(|f| f.frame_index < pts.len())
+                    .cloned()
+                    .collect();
+                if !usable.is_empty() && usable.len() < existing.len() {
+                    let counts = count_frame_table(&usable);
+                    let next_amb = stored_ambiguous.map(|_| {
+                        usable
+                            .iter()
+                            .filter(|f| !f.captured && f.verified != FrameVerify::Same)
+                            .count() as i32
+                    });
+                    if self
+                        .save_video_frames_and_counts(image_id, &usable, counts, next_amb)
+                        .is_ok()
+                    {
+                        verified_event = Some(FramesVerifiedEvent {
+                            id: image_id,
+                            uncaptured_frames: Some(counts.uncaptured),
+                            ambiguous_frames: next_amb,
+                            source_frames: Some(counts.source_frames),
+                            unreported_frames: Some(counts.unreported),
+                            misaligned_frames: Some(counts.misaligned),
+                            anime_missing_frames: Some(counts.anime_missing),
+                        });
+                    }
+                }
+            }
+        }
+
         if let Ok(mut cache) = self.clip_frames_cache.lock() {
             cache.insert(image_id, result.clone());
         }
-        result
+        (result, verified_event)
     }
 }
 
@@ -710,116 +946,6 @@ fn row_to_image(r: &Row<'_>) -> rusqlite::Result<ImageRow> {
         thumb_path: r.get(19)?,
         source: parse_image_source(source),
     })
-}
-
-fn extract_video_frame_pts(ffmpeg: &Path, video_path: &Path) -> Vec<f64> {
-    let output = match Command::new(ffmpeg)
-        .args([
-            "-hide_banner",
-            "-i",
-            &video_path.to_string_lossy(),
-            "-vf",
-            "showinfo",
-            "-an",
-            "-f",
-            "null",
-            "-",
-        ])
-        .output()
-    {
-        Ok(o) => o,
-        Err(_) => return Vec::new(),
-    };
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let mut pts = Vec::new();
-    for line in stderr.lines() {
-        if let Some(pos) = line.find("pts_time:") {
-            let rest = &line[pos + 9..];
-            let token = rest.split_whitespace().next().unwrap_or("");
-            if let Ok(v) = token.parse::<f64>() {
-                if v.is_finite() {
-                    pts.push(v);
-                }
-            }
-        }
-    }
-    pts
-}
-
-fn file_frame_dur(pts: &[f64], i: usize) -> f64 {
-    if i + 1 < pts.len() {
-        pts[i + 1] - pts[i]
-    } else if i > 0 {
-        pts[i] - pts[i - 1]
-    } else {
-        0.0
-    }
-}
-
-fn build_clip_frames(pts: &[f64], table_json: Option<&str>) -> ClipFrames {
-    let fallback = || ClipFrames {
-        pts: pts.iter().copied().map(FiniteF64::from).collect(),
-        dur: (0..pts.len())
-            .map(|i| FiniteF64::from(file_frame_dur(pts, i)))
-            .collect(),
-        source_based: false,
-        quality: Vec::new(),
-        gaps: Vec::new(),
-    };
-
-    let Some(raw) = table_json else {
-        return fallback();
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return fallback();
-    };
-    let Some(arr) = val.as_array() else {
-        return fallback();
-    };
-
-    let mut out_pts = Vec::new();
-    let mut out_dur = Vec::new();
-    let mut out_quality = Vec::new();
-
-    for item in arr {
-        let Some(row) = item.as_array() else {
-            return fallback();
-        };
-        if row.len() < 3 {
-            return fallback();
-        }
-        let Some(frame_idx) = row[1].as_u64().map(|n| n as usize) else {
-            continue;
-        };
-        if frame_idx >= pts.len() {
-            continue;
-        }
-        let captured = row[2].as_i64().unwrap_or(0) == 1;
-        let misaligned = row.len() >= 5 && row[4].as_i64().unwrap_or(0) == 1;
-        let q = if misaligned {
-            4
-        } else if captured {
-            0
-        } else {
-            1
-        };
-        out_pts.push(FiniteF64::from(pts[frame_idx]));
-        out_dur.push(FiniteF64::from(file_frame_dur(pts, frame_idx)));
-        out_quality.push(q);
-    }
-
-    if out_pts.is_empty() {
-        return fallback();
-    }
-
-    ClipFrames {
-        pts: out_pts,
-        dur: out_dur,
-        source_based: true,
-        quality: out_quality,
-        gaps: Vec::new(),
-    }
 }
 
 #[cfg(test)]

@@ -112,6 +112,15 @@ pub enum AppToExtensionMessage {
         #[serde(skip_serializing_if = "Option::is_none")]
         immediate: Option<bool>,
     },
+    #[serde(rename = "clip-arming")]
+    ClipArming {
+        label: String,
+    },
+    #[serde(rename = "clip-armed")]
+    ClipArmed {
+        #[serde(rename = "requestId")]
+        request_id: String,
+    },
     #[serde(rename = "request-timecode")]
     RequestTimecode {
         #[serde(rename = "requestId")]

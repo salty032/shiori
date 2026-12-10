@@ -20,6 +20,7 @@ use crate::win32::display::{
     capture_display_gdi, display_at_point, enumerate_displays, is_video_covered, DipRect,
     DisplayInfo,
 };
+use crate::win32::wgc::capture_display_wgc;
 
 const CAPTURE_TIMECODE_TIMEOUT_MS: u64 = 900;
 const CAPTURE_FALLBACK_MAX_AGE_MS: u64 = 1500;
@@ -197,7 +198,7 @@ impl CaptureCoordinator {
         let displays = enumerate_displays();
         let center_x = browser_win.left + browser_win.width / 2.0;
         let center_y = browser_win.top + browser_win.height / 2.0;
-        let Some(&display) = display_at_point(&displays, center_x, center_y) else {
+        let Some(display) = display_at_point(&displays, center_x, center_y).cloned() else {
             bridge.send_watching_notice(
                 &app,
                 "error",
@@ -216,7 +217,7 @@ impl CaptureCoordinator {
             browser_fs,
             display.dip.width.round().max(1.0) as u32,
             display.dip.height.round().max(1.0) as u32,
-            display,
+            display.clone(),
         ) {
             let video_dip = DipRect {
                 x: display.dip.x + f64::from(dip_crop.x),
@@ -260,10 +261,35 @@ impl CaptureCoordinator {
             }
         }
 
-        // 4. BitBlt capture (~15-20ms) and immediately restore browser player UI
+        // 4. BitBlt capture (~15-20ms) with automatic WGC fallback if BitBlt fails or looks black
         let phys = display.physical;
-        let captured = match tauri::async_runtime::spawn_blocking(move || capture_display_gdi(phys))
-            .await
+        let dev_name = display.device_name.clone();
+        let display_for_check = display.clone();
+        let captured = match tauri::async_runtime::spawn_blocking(move || {
+            let gdi = capture_display_gdi(phys).ok();
+            let gdi_looks_black = gdi.as_ref().is_some_and(|bmp| {
+                compute_video_crop(
+                    browser_win,
+                    video_rect,
+                    browser_fs,
+                    bmp.width,
+                    bmp.height,
+                    display_for_check.clone(),
+                )
+                .is_some_and(|c| {
+                    let sub = crop_bgra(&bmp.bgra, bmp.width, c);
+                    is_likely_black_frame(&sub, c.w, c.h)
+                })
+            });
+            if let Some(bmp) = gdi {
+                if !gdi_looks_black {
+                    return Ok(bmp);
+                }
+                eprintln!("[capture] GDI looked black, falling back to WGC");
+            }
+            capture_display_wgc(&dev_name)
+        })
+        .await
         {
             Ok(Ok(bmp)) => bmp,
             _ => {
@@ -667,6 +693,7 @@ mod tests {
             physical: PhysicalRect { x: 0, y: 0, width: 3840, height: 2160 },
             dip: DipRect { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 },
             scale_factor: 2.0,
+            device_name: "\\\\.\\DISPLAY1".to_string(),
         };
         let win = BrowserWindowRect {
             left: 0.0, top: 0.0, width: 1920.0, height: 1080.0,

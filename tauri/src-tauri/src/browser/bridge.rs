@@ -205,10 +205,19 @@ impl ExtensionBridge {
     }
 
     pub fn send_browser_notice(&self, level: &'static str, message: impl Into<String>) {
+        self.send_browser_notice_pending(level, message, false);
+    }
+
+    pub fn send_browser_notice_pending(
+        &self,
+        level: &'static str,
+        message: impl Into<String>,
+        pending: bool,
+    ) {
         self.hub.broadcast(&AppToExtensionMessage::Notice {
             level,
             message: message.into(),
-            pending: None,
+            pending: if pending { Some(true) } else { None },
             id: None,
         });
     }

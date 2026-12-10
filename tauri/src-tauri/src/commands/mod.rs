@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
 
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 
 use crate::browser::bridge::ExtensionBridge;
 use crate::browser::extension_updater::installed_extension_path;
@@ -21,6 +21,7 @@ use crate::types::{
     ImageTag, ImageTagSource, ImageTagsEntry, JsInt, RepairThumbsResult, Settings, SettingsPatch,
     StorageInfo, TagWithCount,
 };
+use crate::video::recorder::VideoRecorder;
 use crate::win32::drag::{open_external_url, run_win32_file_drag, stage_drag_files};
 
 const MAX_BULK_IDS: usize = 1000;
@@ -32,6 +33,7 @@ pub struct AppState {
     pub ffmpeg_path: PathBuf,
     pub bridge: ExtensionBridge,
     pub capture: CaptureCoordinator,
+    pub recorder: VideoRecorder,
     pub hotkeys: HotkeyRegistry,
 }
 
@@ -318,8 +320,19 @@ pub fn set_capture_hotkey(
 }
 
 #[tauri::command]
-pub fn set_clip_hotkey(state: State<'_, AppState>, hotkey: String) -> Result<bool, String> {
-    state.settings.set_clip_hotkey(&hotkey)
+pub fn set_clip_hotkey(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    hotkey: String,
+) -> Result<bool, String> {
+    let Some(normalized) = normalize_capture_hotkey(&hotkey) else {
+        return Ok(false);
+    };
+    if let Err(err) = state.hotkeys.change_clip(&app, &normalized) {
+        emit_or_queue_notice(&app, "error", &err, false);
+        return Ok(false);
+    }
+    state.settings.set_clip_hotkey(&normalized)
 }
 
 #[tauri::command]
@@ -369,15 +382,21 @@ pub async fn get_storage_info(state: State<'_, AppState>) -> Result<StorageInfo,
 
 #[tauri::command]
 pub async fn get_clip_frames(
+    app: AppHandle,
     state: State<'_, AppState>,
     image_id: JsInt,
 ) -> Result<ClipFrames, String> {
     let db = state.db.clone();
     let ffmpeg = state.ffmpeg_path.clone();
     let bases = db.paths.allowed_media_bases(&state.settings.get());
-    tauri::async_runtime::spawn_blocking(move || db.get_clip_frames(image_id.0, &ffmpeg, &bases))
-        .await
-        .map_err(|e| format!("Failed to extract clip frames: {e}"))
+    let (frames, verified_event) =
+        tauri::async_runtime::spawn_blocking(move || db.get_clip_frames(image_id.0, &ffmpeg, &bases))
+            .await
+            .map_err(|e| format!("Failed to extract clip frames: {e}"))?;
+    if let Some(ev) = verified_event {
+        let _ = app.emit("shiori://frames-verified", ev);
+    }
+    Ok(frames)
 }
 
 #[tauri::command]

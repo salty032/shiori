@@ -1,6 +1,6 @@
 import { listen } from '@tauri-apps/api/event'
 import { commands, type BootInfo_Serialize, type SettingsPatch } from './bindings'
-import type { ShioriApi } from '../../app/src/shared/api'
+import type { FramesVerified, ShioriApi } from '../../app/src/shared/api'
 import type { FrameQuality, VideoApi } from '../../app/src/shared/api.video'
 import type {
   AppNotice,
@@ -71,6 +71,7 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
   const onCapture = tauriEventChannel<CaptureData>('shiori://capture')
   const onExtensionTimecode = tauriEventChannel<ExtensionTimecode>('shiori://extension-timecode')
   const onOpenSettingsRaw = tauriEventChannel<unknown>('shiori://open-settings')
+  const onFramesVerified = tauriEventChannel<FramesVerified>('shiori://frames-verified')
 
   function pendingMilestoneNotice(action: string, milestone: string): void {
     notice.emit({
@@ -249,7 +250,7 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
     onTaggerRetagProgress: noop.on,
     onTaggerRetagDone: noop.on,
     onUpdateDownloaded: noop.on,
-    onFramesVerified: noop.on,
+    onFramesVerified,
   }
 
   window.api = api

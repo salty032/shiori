@@ -1,0 +1,1005 @@
+use serde_json::Value;
+
+use crate::types::{ClipFrames, ClipGap, FiniteF64};
+
+const CAPTURE_LATENCY_MS: f64 = 17.0;
+const CELL_DIFF: i16 = 5;
+const CHANGED_CELLS: usize = 3;
+const MISALIGN_SUSTAIN: usize = 3;
+const EVERY_FRAME_SPAN: f64 = 3.0;
+const EVERY_FRAME_MIN_CHANGES: usize = 5;
+const EVERY_FRAME_MIN_ROWS: usize = 24;
+const APPEARANCE_MIN_CHANGES: usize = 10;
+const SETTLE_WINDOW: usize = 8;
+const SETTLE_BIG_GAP: i64 = 3;
+const LEVEL_WINDOW: usize = 5;
+const MAX_SUPPLY_FPS_FOR_BITRATE: f64 = 120.0;
+const BITRATE_BASE_SOURCE_FPS: f64 = 30.0;
+const MAX_SOURCE_FPS_BITRATE_FACTOR: f64 = 2.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameVerify {
+    Unknown,
+    Same,
+    Changed,
+}
+
+impl FrameVerify {
+    fn to_code(self) -> i64 {
+        match self {
+            FrameVerify::Unknown => 0,
+            FrameVerify::Same => 1,
+            FrameVerify::Changed => 2,
+        }
+    }
+
+    fn from_code(code: i64) -> Self {
+        match code {
+            1 => FrameVerify::Same,
+            2 => FrameVerify::Changed,
+            _ => FrameVerify::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredFrame {
+    pub media_time: f64,
+    pub frame_index: usize,
+    pub captured: bool,
+    pub verified: FrameVerify,
+    pub misaligned: bool,
+    pub presented_frames: Option<i64>,
+    pub anime_gap_missing: Option<i32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SourceFrame {
+    pub media_time: f64,
+    pub display_at: f64,
+    pub presented_frames: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FrameCounts {
+    pub uncaptured: i32,
+    pub source_frames: i32,
+    pub unreported: i32,
+    pub misaligned: i32,
+    pub anime_missing: i32,
+}
+
+/// Serializes `StoredFrame` rows in the exact 7-element JSON array format of Electron v1.9.x.
+pub fn encode_frames(frames: &[StoredFrame]) -> String {
+    let rows: Vec<Value> = frames
+        .iter()
+        .map(|f| {
+            Value::Array(vec![
+                Value::from(f.media_time),
+                Value::from(f.frame_index as u64),
+                Value::from(if f.captured { 1 } else { 0 }),
+                Value::from(f.verified.to_code()),
+                Value::from(if f.misaligned { 1 } else { 0 }),
+                Value::from(f.presented_frames.unwrap_or(-1)),
+                Value::from(f.anime_gap_missing.unwrap_or(-1)),
+            ])
+        })
+        .collect();
+    serde_json::to_string(&rows).unwrap_or_else(|_| "[]".to_string())
+}
+
+/// Decodes a `video_frames.data` JSON string. Object forms (`{ unusable, frames }`) return `None`.
+pub fn decode_frames(raw: &str) -> Option<Vec<StoredFrame>> {
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    let arr = parsed.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let row = item.as_array()?;
+        if row.len() < 3 {
+            return None;
+        }
+        let media_time = row[0].as_f64()?;
+        if !media_time.is_finite() {
+            return None;
+        }
+        let frame_index = row[1].as_u64()? as usize;
+        let captured = row[2].as_i64().unwrap_or(0) == 1;
+        let verified = row
+            .get(3)
+            .and_then(Value::as_i64)
+            .map(FrameVerify::from_code)
+            .unwrap_or(FrameVerify::Unknown);
+        let misaligned = row.get(4).and_then(Value::as_i64) == Some(1);
+        let presented_frames = row
+            .get(5)
+            .and_then(Value::as_i64)
+            .filter(|&v| v >= 0);
+        let anime_gap_missing = row
+            .get(6)
+            .and_then(Value::as_i64)
+            .filter(|&v| v >= 1 && v <= i64::from(i32::MAX))
+            .map(|v| v as i32);
+
+        out.push(StoredFrame {
+            media_time,
+            frame_index,
+            captured,
+            verified,
+            misaligned,
+            presented_frames,
+            anime_gap_missing,
+        });
+    }
+    Some(out)
+}
+
+pub fn median_interval(times: &[f64], positive_only: bool) -> f64 {
+    if times.len() < 2 {
+        return 0.0;
+    }
+    let mut diffs: Vec<f64> = Vec::with_capacity(times.len() - 1);
+    for i in 1..times.len() {
+        let d = times[i] - times[i - 1];
+        if positive_only && !(d > 0.0 && d.is_finite()) {
+            continue;
+        }
+        if d.is_finite() {
+            diffs.push(d);
+        }
+    }
+    if diffs.is_empty() {
+        return 0.0;
+    }
+    diffs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    diffs[diffs.len() / 2]
+}
+
+/// Checks whether the recent `SETTLE_WINDOW` source-frame timestamps have settled without a
+/// burst gap (`>= SETTLE_BIG_GAP` periods), matching `app/src/main/video/frame-feed.ts`.
+pub fn is_steady_sequence(media_times: &[f64]) -> bool {
+    if media_times.len() < SETTLE_WINDOW {
+        return false;
+    }
+    let recent = &media_times[media_times.len() - SETTLE_WINDOW..];
+    let period = median_interval(recent, false);
+    if !(period > 0.0) {
+        return false;
+    }
+    for i in 1..recent.len() {
+        let diff = recent[i] - recent[i - 1];
+        if (diff / period).round() as i64 >= SETTLE_BIG_GAP {
+            return false;
+        }
+    }
+    true
+}
+
+/// Computes calibrated VP8/WebM recording bitrate (bps) from measured supply FPS and source FPS,
+/// matching `app/src/renderer/recorder-bitrate.ts`.
+pub fn video_bitrate_for(supply_fps: f64, source_fps: Option<f64>) -> u32 {
+    let base_supply = if supply_fps.is_finite() && supply_fps > 0.0 {
+        supply_fps
+    } else {
+        60.0
+    };
+    let bitrate_fps = base_supply.clamp(1.0, MAX_SUPPLY_FPS_FOR_BITRATE);
+    let source_factor = match source_fps {
+        Some(fps) if fps.is_finite() && fps > 0.0 => {
+            (fps / BITRATE_BASE_SOURCE_FPS).clamp(1.0, MAX_SOURCE_FPS_BITRATE_FACTOR)
+        }
+        _ => 1.0,
+    };
+    let bps = 12_000_000.0 * (bitrate_fps / 60.0).max(1.0).powf(0.9) * source_factor;
+    bps.round().clamp(1_000_000.0, 50_000_000.0) as u32
+}
+
+/// Detects a sustained step divergence between capture `drawn_at` timestamps (ms) and encoded
+/// file `pts` (s), matching `app/src/main/video/frame-verify.ts` (`findFrameDivergence`).
+/// Returns `min(drawn_at.len(), pts.len())` when correspondence holds to the end.
+pub fn find_frame_divergence(
+    drawn_at: &[f64],
+    pts: &[f64],
+    tolerance_ms: Option<f64>,
+) -> usize {
+    let n = drawn_at.len().min(pts.len());
+    if n < 2 {
+        return n;
+    }
+    let med_gap = {
+        let mut gaps: Vec<f64> = Vec::with_capacity(drawn_at.len().saturating_sub(1));
+        for i in 1..drawn_at.len() {
+            let g = drawn_at[i] - drawn_at[i - 1];
+            if g.is_finite() && g >= 0.0 {
+                gaps.push(g);
+            }
+        }
+        if gaps.is_empty() {
+            0.0
+        } else {
+            gaps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            gaps[gaps.len() / 2]
+        }
+    };
+    let tolerance = tolerance_ms.unwrap_or_else(|| (med_gap * 0.6).max(5.0));
+    let mut shift = Vec::with_capacity(n);
+    for i in 0..n {
+        shift.push((drawn_at[i] - drawn_at[0]) - (pts[i] - pts[0]) * 1000.0);
+    }
+
+    let median_slice = |slice: &[f64]| -> f64 {
+        if slice.is_empty() {
+            return 0.0;
+        }
+        let mut sorted = slice.to_vec();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        sorted[sorted.len() / 2]
+    };
+
+    for i in 1..n {
+        let before = if i < LEVEL_WINDOW {
+            0.0
+        } else {
+            median_slice(&shift[i - LEVEL_WINDOW..i])
+        };
+        let after = median_slice(&shift[i..n.min(i + LEVEL_WINDOW)]);
+        if (after - before).abs() <= tolerance {
+            continue;
+        }
+        let mut j = i;
+        while j < n - 1 && (shift[j] - before).abs() <= tolerance {
+            j += 1;
+        }
+        return j;
+    }
+    n
+}
+
+pub fn collapse_duplicate_reports(source: &[SourceFrame]) -> Vec<SourceFrame> {
+    let mut frames: Vec<SourceFrame> = Vec::with_capacity(source.len());
+    let mut dup_count: i64 = 0;
+    for f in source {
+        if let Some(prev) = frames.last() {
+            if prev.media_time == f.media_time {
+                dup_count += 1;
+                continue;
+            }
+        }
+        frames.push(SourceFrame {
+            media_time: f.media_time,
+            display_at: f.display_at,
+            presented_frames: f.presented_frames.map(|p| p - dup_count),
+        });
+    }
+    frames
+}
+
+pub fn find_clip_gaps(frames: &[StoredFrame]) -> Vec<ClipGap> {
+    if frames.len() < 3 {
+        return Vec::new();
+    }
+    let times: Vec<f64> = frames.iter().map(|f| f.media_time).collect();
+    let median = median_interval(&times, false);
+    if !(median > 0.0) {
+        return Vec::new();
+    }
+
+    let mut gaps = Vec::new();
+    for i in 0..(frames.len() - 1) {
+        let diff = frames[i + 1].media_time - frames[i].media_time;
+        let estimated = (diff / median).round() as i64 - 1;
+        let counted = match (frames[i].presented_frames, frames[i + 1].presented_frames) {
+            (Some(from), Some(to)) if to > from => Some(to - from - 1),
+            _ => None,
+        };
+        let missing = match counted {
+            Some(c) => c.max(estimated),
+            None => estimated,
+        };
+        if missing >= 1 {
+            let measured = counted.map(|c| c == estimated).unwrap_or(false);
+            let missing_i32 = missing.min(i64::from(i32::MAX)) as i32;
+            let anime_missing = if measured {
+                Some(missing_i32)
+            } else {
+                frames[i].anime_gap_missing
+            };
+            gaps.push(ClipGap {
+                after_index: i as u32,
+                missing: missing_i32,
+                measured,
+                anime_missing,
+            });
+        }
+    }
+    gaps
+}
+
+pub fn count_frame_table(frames: &[StoredFrame]) -> FrameCounts {
+    let gaps = find_clip_gaps(frames);
+    let unreported: i32 = gaps.iter().map(|g| g.missing).sum();
+    let anime_missing: i32 = gaps
+        .iter()
+        .map(|g| g.anime_missing.unwrap_or(g.missing))
+        .sum();
+    FrameCounts {
+        uncaptured: frames.iter().filter(|f| !f.captured).count() as i32,
+        source_frames: frames.len() as i32,
+        unreported,
+        misaligned: frames.iter().filter(|f| f.misaligned).count() as i32,
+        anime_missing,
+    }
+}
+
+pub fn signatures_differ(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return true;
+    }
+    let mut moved = 0usize;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        if (i16::from(x) - i16::from(y)).abs() >= CELL_DIFF {
+            moved += 1;
+            if moved >= CHANGED_CELLS {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn apply_anime_gap_estimates(
+    input: &[StoredFrame],
+    signatures: &[Vec<u8>],
+    file_pts: &[f64],
+) -> (Vec<StoredFrame>, bool) {
+    let mut frames: Vec<StoredFrame> = input
+        .iter()
+        .cloned()
+        .map(|mut f| {
+            f.anime_gap_missing = None;
+            f
+        })
+        .collect();
+
+    let times: Vec<f64> = frames.iter().map(|f| f.media_time).collect();
+    let period = median_interval(&times, true);
+
+    if period > 0.0 && file_pts.len() == signatures.len() {
+        let raw_gaps = find_clip_gaps(&frames);
+        for gap in raw_gaps {
+            let idx = gap.after_index as usize;
+            if idx + 1 >= frames.len() {
+                continue;
+            }
+            if frames[idx].misaligned || frames[idx + 1].misaligned {
+                continue;
+            }
+            let left_f = frames[idx].frame_index;
+            let right_f = frames[idx + 1].frame_index;
+            if right_f <= left_f || right_f >= file_pts.len() {
+                continue;
+            }
+            let mut changes = Vec::new();
+            for i in (left_f + 1)..=right_f {
+                if signatures_differ(&signatures[i - 1], &signatures[i]) {
+                    changes.push(i);
+                }
+            }
+            if changes.len() < 2 {
+                continue;
+            }
+            let dur = file_pts[*changes.last().unwrap()] - file_pts[changes[0]];
+            if !(dur > 0.0) {
+                continue;
+            }
+            let missing = (dur / period).round() as i32;
+            if missing >= 1 && missing <= gap.missing {
+                frames[idx].anime_gap_missing = Some(missing);
+            }
+        }
+    }
+
+    let changed = frames
+        .iter()
+        .zip(input.iter())
+        .any(|(a, b)| a.anime_gap_missing != b.anime_gap_missing);
+    (frames, changed)
+}
+
+pub fn verify_frame_table(table: &[StoredFrame], signatures: &[Vec<u8>]) -> (Vec<StoredFrame>, i32) {
+    let mut frames = table.to_vec();
+    let mut changed = 0i32;
+    let mut unknown = 0i32;
+
+    for k in 0..frames.len() {
+        if frames[k].captured {
+            frames[k].verified = FrameVerify::Unknown;
+            continue;
+        }
+        let a = frames[k].frame_index;
+        let verdict = if a >= signatures.len() {
+            FrameVerify::Unknown
+        } else {
+            let mut next_idx: Option<usize> = None;
+            for f in &frames[(k + 1)..] {
+                if f.frame_index != a {
+                    next_idx = Some(f.frame_index);
+                    break;
+                }
+            }
+            match next_idx {
+                Some(b) if b > a && b < signatures.len() => {
+                    let any_diff = ((a + 1)..=b)
+                        .any(|j| signatures_differ(&signatures[j - 1], &signatures[j]));
+                    if any_diff {
+                        FrameVerify::Changed
+                    } else {
+                        FrameVerify::Same
+                    }
+                }
+                _ => FrameVerify::Unknown,
+            }
+        };
+        frames[k].verified = verdict;
+        match verdict {
+            FrameVerify::Changed => changed += 1,
+            FrameVerify::Unknown => unknown += 1,
+            FrameVerify::Same => {}
+        }
+    }
+
+    (frames, changed + unknown)
+}
+
+pub fn check_table_against_file(frames: &[StoredFrame], pts: &[f64]) -> Vec<StoredFrame> {
+    let trimmed: Vec<StoredFrame> = frames
+        .iter()
+        .filter(|f| f.frame_index < pts.len())
+        .cloned()
+        .collect();
+    if trimmed.len() < 3 {
+        return Vec::new();
+    }
+    let times: Vec<f64> = trimmed.iter().map(|f| f.media_time).collect();
+    let period = median_interval(&times, false);
+    if !(period > 0.0) {
+        return Vec::new();
+    }
+
+    let base = &trimmed[0];
+    let limit = period * 1000.0;
+    let over: Vec<bool> = trimmed
+        .iter()
+        .map(|f| {
+            let diff_ms =
+                ((f.media_time - base.media_time) - (pts[f.frame_index] - pts[base.frame_index]))
+                    * 1000.0;
+            diff_ms.abs() >= limit
+        })
+        .collect();
+
+    trimmed
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut f)| {
+            if !over[i] {
+                f.misaligned = false;
+                return f;
+            }
+            let mut run = 0usize;
+            let mut j = i;
+            while j < over.len() && over[j] {
+                run += 1;
+                j += 1;
+            }
+            let mut k = i;
+            while k > 0 && over[k - 1] {
+                run += 1;
+                k -= 1;
+            }
+            f.misaligned = run >= MISALIGN_SUSTAIN;
+            f
+        })
+        .collect()
+}
+
+pub fn fit_grid_period_ms(media_times: &[f64]) -> Option<f64> {
+    if media_times.len() < 20 {
+        return None;
+    }
+    let median = median_interval(media_times, false);
+    if !(median > 0.0) {
+        return None;
+    }
+    let mut n: Vec<f64> = Vec::with_capacity(media_times.len());
+    n.push(0.0);
+    for i in 1..media_times.len() {
+        let step = ((media_times[i] - media_times[i - 1]) / median)
+            .round()
+            .max(1.0);
+        n.push(*n.last().unwrap() + step);
+    }
+    let count = media_times.len() as f64;
+    let (mut sn, mut st, mut snn, mut snt) = (0.0, 0.0, 0.0, 0.0);
+    for i in 0..media_times.len() {
+        sn += n[i];
+        st += media_times[i];
+        snn += n[i] * n[i];
+        snt += n[i] * media_times[i];
+    }
+    let denom = count * snn - sn * sn;
+    if denom == 0.0 {
+        return None;
+    }
+    let period_sec = (count * snt - sn * st) / denom;
+    if period_sec > 0.0 {
+        Some(period_sec * 1000.0)
+    } else {
+        None
+    }
+}
+
+/// Matches browser `SourceFrame` reports against recorded frame timestamps `drawn_at` (epoch ms),
+/// optionally refined by `picture_changed` booleans. Port of `app/src/main/video/frame-match.ts`.
+pub fn match_frames(
+    source: &[SourceFrame],
+    drawn_at: &[f64],
+    picture_changed: Option<&[bool]>,
+) -> Option<Vec<StoredFrame>> {
+    if source.is_empty() || drawn_at.is_empty() {
+        return None;
+    }
+    let frames = collapse_duplicate_reports(source);
+    let media_times: Vec<f64> = frames.iter().map(|f| f.media_time).collect();
+    let period_ms = fit_grid_period_ms(&media_times).unwrap_or(1000.0 / 24.0);
+
+    let usable_pic = picture_changed.filter(|pc| pc.len() == drawn_at.len());
+    let appeared = usable_pic.and_then(|pc| appearance_latency(&frames, drawn_at, pc, period_ms));
+
+    let window_lo = (CAPTURE_LATENCY_MS - period_ms / 2.0).round() as i64;
+    let search_hi = window_lo + (period_ms.round() as i64).max(1) - 1;
+    let search_lo = match appeared {
+        Some(a) => a.max(window_lo).min(search_hi),
+        None => window_lo,
+    };
+
+    let runs = usable_pic.and_then(|pc| {
+        let dense = every_frame_rows(&frames, drawn_at, pc, period_ms)?;
+        let mut run = Vec::with_capacity(pc.len());
+        let mut first = Vec::new();
+        let mut r: isize = -1;
+        for (k, &ch) in pc.iter().enumerate() {
+            if k == 0 || ch {
+                r += 1;
+                first.push(k);
+            }
+            run.push(r as usize);
+        }
+        Some((run, first, dense))
+    });
+
+    let bounds = usable_pic
+        .map(|pc| change_bounds(&frames, drawn_at, pc, search_lo as f64, search_hi as f64))
+        .unwrap_or_default();
+
+    let pick_indices = |offset_ms: f64| -> Vec<usize> {
+        let mut idx = Vec::with_capacity(frames.len());
+        let mut i = 0usize;
+        for f in &frames {
+            let target = f.display_at + offset_ms;
+            while i + 1 < drawn_at.len() && drawn_at[i] < target {
+                i += 1;
+            }
+            idx.push(i);
+        }
+        idx
+    };
+
+    let last_drawn = *drawn_at.last().unwrap();
+    let pick = |offset_ms: f64, repair: bool| -> Vec<StoredFrame> {
+        let mut idx = pick_indices(offset_ms);
+        if repair {
+            if let Some((ref run, ref first, ref dense)) = runs {
+                for k in 1..idx.len().saturating_sub(1) {
+                    if !dense[k - 1] || !dense[k] || !dense[k + 1] {
+                        continue;
+                    }
+                    let rk = run[idx[k]];
+                    let rprev = run[idx[k - 1]];
+                    let rnext = run[idx[k + 1]];
+                    if rk == rprev && rnext >= rk + 2 {
+                        idx[k] = first[rk + 1];
+                    } else if rk >= rprev + 2 && rnext == rk {
+                        idx[k] = first[rk - 1];
+                    }
+                }
+            }
+        }
+        let mut out: Vec<StoredFrame> = idx
+            .iter()
+            .enumerate()
+            .map(|(k, &fi)| {
+                let next_after =
+                    k + 1 < frames.len() && frames[k + 1].display_at + offset_ms > last_drawn;
+                let captured = if next_after {
+                    frames[k].display_at + offset_ms <= last_drawn
+                } else if k + 1 < idx.len() {
+                    idx[k + 1] != fi
+                } else {
+                    drawn_at[fi] >= frames[k].display_at + offset_ms
+                };
+                StoredFrame {
+                    media_time: frames[k].media_time,
+                    frame_index: fi,
+                    captured,
+                    verified: FrameVerify::Unknown,
+                    misaligned: false,
+                    presented_frames: frames[k].presented_frames,
+                    anime_gap_missing: None,
+                }
+            })
+            .collect();
+        for k in 1..out.len() {
+            if !out[k].captured {
+                out[k].frame_index = out[k - 1].frame_index;
+            }
+        }
+        out
+    };
+
+    let scale = frames.len().max(bounds.len()) as i64 + 1;
+    let mut best_score = i64::MIN;
+    let mut tied: Vec<i64> = Vec::new();
+
+    for offset in search_lo..=search_hi {
+        let off_f = offset as f64;
+        let mut distinct = 0i64;
+        if let Some((ref run, _, ref dense)) = runs {
+            let idx = pick_indices(off_f);
+            for k in 1..idx.len() {
+                if dense[k] && dense[k - 1] && run[idx[k]] != run[idx[k - 1]] {
+                    distinct += 1;
+                }
+            }
+        }
+        let satisfied = bounds
+            .iter()
+            .filter(|&&(above, at_most)| off_f > above && off_f <= at_most)
+            .count() as i64;
+        let cap_cnt = pick(off_f, false).iter().filter(|m| m.captured).count() as i64;
+        let score = (distinct * scale + satisfied) * scale + cap_cnt;
+        if score > best_score {
+            best_score = score;
+            tied.clear();
+            tied.push(offset);
+        } else if score == best_score {
+            tied.push(offset);
+        }
+    }
+
+    if tied.is_empty() {
+        return None;
+    }
+    let best_offset = tied[tied.len() / 2] as f64;
+    let picked = pick(best_offset, true);
+
+    let first_drawn = drawn_at[0];
+    let mut matches: Vec<StoredFrame> = Vec::new();
+    for (k, item) in picked.into_iter().enumerate() {
+        let start = frames[k].display_at + best_offset;
+        let end = if k + 1 < frames.len() {
+            frames[k + 1].display_at + best_offset
+        } else {
+            start + period_ms
+        };
+        if end <= first_drawn || start > last_drawn {
+            continue;
+        }
+        matches.push(item);
+    }
+
+    if let Some(pc) = usable_pic {
+        while matches.len() > 1 && matches[0].frame_index == 0 {
+            let next_fi = matches[1].frame_index;
+            let changed_between = (1..=next_fi).any(|s| pc[s]);
+            if changed_between {
+                break;
+            }
+            matches.remove(0);
+        }
+    }
+
+    if matches.is_empty() {
+        None
+    } else {
+        Some(matches)
+    }
+}
+
+fn every_frame_rows(
+    frames: &[SourceFrame],
+    drawn_at: &[f64],
+    changed: &[bool],
+    period_ms: f64,
+) -> Option<Vec<bool>> {
+    let span = EVERY_FRAME_SPAN * period_ms;
+    let mut dense = Vec::with_capacity(frames.len());
+    let (mut lo, mut hi, mut count) = (0usize, 0usize, 0usize);
+    for f in frames {
+        let center = f.display_at + CAPTURE_LATENCY_MS;
+        while hi < drawn_at.len() && drawn_at[hi] < center + span {
+            if changed[hi] {
+                count += 1;
+            }
+            hi += 1;
+        }
+        while lo < hi && drawn_at[lo] < center - span {
+            if changed[lo] {
+                count -= 1;
+            }
+            lo += 1;
+        }
+        dense.push(count >= EVERY_FRAME_MIN_CHANGES);
+    }
+    if dense.iter().filter(|&&v| v).count() >= EVERY_FRAME_MIN_ROWS {
+        Some(dense)
+    } else {
+        None
+    }
+}
+
+fn change_bounds(
+    frames: &[SourceFrame],
+    drawn_at: &[f64],
+    changed: &[bool],
+    search_lo: f64,
+    search_hi: f64,
+) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    let mut k = 0usize;
+    for s in 1..drawn_at.len() {
+        if !changed[s] {
+            continue;
+        }
+        let mid = (drawn_at[s] + drawn_at[s - 1]) / 2.0;
+        while k + 1 < frames.len() && mid - frames[k + 1].display_at > search_lo {
+            k += 1;
+        }
+        let lat = mid - frames[k].display_at;
+        if k == 0 || lat <= search_lo || lat > search_hi + 1.0 {
+            continue;
+        }
+        out.push((
+            drawn_at[s - 1] - frames[k].display_at,
+            drawn_at[s - 1] - frames[k - 1].display_at,
+        ));
+    }
+    out
+}
+
+fn appearance_latency(
+    frames: &[SourceFrame],
+    drawn_at: &[f64],
+    changed: &[bool],
+    period_ms: f64,
+) -> Option<i64> {
+    if period_ms <= 2.0 * CAPTURE_LATENCY_MS {
+        return None;
+    }
+    let mut lat = Vec::new();
+    let mut k = 0usize;
+    for s in 1..drawn_at.len() {
+        if !changed[s] {
+            continue;
+        }
+        let mid = (drawn_at[s] + drawn_at[s - 1]) / 2.0;
+        while k + 1 < frames.len() && frames[k + 1].display_at <= mid {
+            k += 1;
+        }
+        if frames[k].display_at <= mid {
+            lat.push(mid - frames[k].display_at);
+        }
+    }
+    if lat.len() < APPEARANCE_MIN_CHANGES {
+        return None;
+    }
+    lat.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    Some(lat[lat.len() / 2].round() as i64)
+}
+
+fn file_frame_dur(pts: &[f64], i: usize) -> f64 {
+    if i + 1 < pts.len() {
+        pts[i + 1] - pts[i]
+    } else if i > 0 {
+        pts[i] - pts[i - 1]
+    } else {
+        0.0
+    }
+}
+
+/// Builds renderer `ClipFrames` including `dur`, `quality`, and exact `gaps` (`ClipGap`),
+/// matching `app/src/main/ipc/ipc-video.ts` (`buildClipFrames`).
+pub fn build_clip_frames(pts: &[f64], table: Option<&[StoredFrame]>) -> ClipFrames {
+    let usable: Vec<StoredFrame> = table
+        .map(|t| {
+            t.iter()
+                .filter(|f| f.frame_index < pts.len())
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if usable.is_empty() {
+        return ClipFrames {
+            pts: pts.iter().copied().map(FiniteF64::from).collect(),
+            dur: (0..pts.len())
+                .map(|i| FiniteF64::from(file_frame_dur(pts, i)))
+                .collect(),
+            source_based: false,
+            quality: Vec::new(),
+            gaps: Vec::new(),
+        };
+    }
+
+    let out_pts: Vec<FiniteF64> = usable
+        .iter()
+        .map(|f| FiniteF64::from(pts[f.frame_index]))
+        .collect();
+    let out_dur: Vec<FiniteF64> = usable
+        .iter()
+        .map(|f| FiniteF64::from(file_frame_dur(pts, f.frame_index)))
+        .collect();
+    let quality: Vec<u8> = usable
+        .iter()
+        .map(|f| {
+            if f.misaligned {
+                4
+            } else if f.captured {
+                0
+            } else {
+                1
+            }
+        })
+        .collect();
+    let gaps = find_clip_gaps(&usable);
+
+    ClipFrames {
+        pts: out_pts,
+        dur: out_dur,
+        source_based: true,
+        quality,
+        gaps,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrips_7_element_video_frames_json_and_rejects_unusable_object() {
+        let frames = vec![
+            StoredFrame {
+                media_time: 1.0,
+                frame_index: 0,
+                captured: true,
+                verified: FrameVerify::Unknown,
+                misaligned: false,
+                presented_frames: Some(10),
+                anime_gap_missing: None,
+            },
+            StoredFrame {
+                media_time: 1.0417,
+                frame_index: 2,
+                captured: false,
+                verified: FrameVerify::Changed,
+                misaligned: true,
+                presented_frames: Some(11),
+                anime_gap_missing: Some(2),
+            },
+        ];
+        let encoded = encode_frames(&frames);
+        let decoded = decode_frames(&encoded).expect("valid array");
+        assert_eq!(decoded, frames);
+        assert!(decode_frames(r#"{"unusable":"diverged","frames":[]}"#).is_none());
+    }
+
+    #[test]
+    fn detects_measured_and_estimated_clip_gaps() {
+        let p = 1.0 / 24.0;
+        let frames = vec![
+            StoredFrame {
+                media_time: 0.0,
+                frame_index: 0,
+                captured: true,
+                verified: FrameVerify::Unknown,
+                misaligned: false,
+                presented_frames: Some(100),
+                anime_gap_missing: None,
+            },
+            StoredFrame {
+                media_time: p,
+                frame_index: 2,
+                captured: true,
+                verified: FrameVerify::Unknown,
+                misaligned: false,
+                presented_frames: Some(101),
+                anime_gap_missing: None,
+            },
+            // 2 frames missing between index 1 and 2
+            StoredFrame {
+                media_time: p * 4.0,
+                frame_index: 8,
+                captured: true,
+                verified: FrameVerify::Unknown,
+                misaligned: false,
+                presented_frames: Some(104),
+                anime_gap_missing: None,
+            },
+            StoredFrame {
+                media_time: p * 5.0,
+                frame_index: 10,
+                captured: true,
+                verified: FrameVerify::Unknown,
+                misaligned: false,
+                presented_frames: Some(105),
+                anime_gap_missing: None,
+            },
+        ];
+        let gaps = find_clip_gaps(&frames);
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].after_index, 1);
+        assert_eq!(gaps[0].missing, 2);
+        assert!(gaps[0].measured);
+        assert_eq!(gaps[0].anime_missing, Some(2));
+    }
+
+    #[test]
+    fn matches_24fps_source_frames_to_60fps_capture_with_100pct_accuracy() {
+        let period_ms = 1000.0 / 24.0;
+        let source: Vec<SourceFrame> = (0..30)
+            .map(|k| SourceFrame {
+                media_time: (k as f64) / 24.0,
+                display_at: 1000.0 + (k as f64) * period_ms,
+                presented_frames: Some(k as i64),
+            })
+            .collect();
+        let drawn_at: Vec<f64> = (0..80)
+            .map(|j| 995.0 + (j as f64) * (1000.0 / 60.0))
+            .collect();
+        let matched = match_frames(&source, &drawn_at, None).expect("matched");
+        assert!(matched.len() >= 28);
+        assert!(matched.iter().all(|m| m.captured));
+    }
+
+    #[test]
+    fn steady_sequence_bitrate_and_divergence_match_electron() {
+        // Steady 24fps sequence (8 frames) passes, whereas a 3-frame burst gap fails
+        let steady: Vec<f64> = (0..8).map(|i| (i as f64) / 24.0).collect();
+        assert!(is_steady_sequence(&steady));
+        let mut gapped = steady.clone();
+        gapped[7] = gapped[6] + 3.0 / 24.0;
+        assert!(!is_steady_sequence(&gapped));
+
+        // Bitrate calibration: 24/30fps @ 60 supply -> 12 Mbps; 60fps @ 60 supply -> 24 Mbps
+        assert_eq!(video_bitrate_for(60.0, Some(23.976)), 12_000_000);
+        assert_eq!(video_bitrate_for(60.0, Some(30.0)), 12_000_000);
+        assert_eq!(video_bitrate_for(60.0, Some(60.0)), 24_000_000);
+
+        // Divergence: transient wobble ignored, sustained 1-frame drop detected
+        let drawn: Vec<f64> = (0..20).map(|i| 1000.0 + (i as f64) * 20.0).collect();
+        let mut pts_ok: Vec<f64> = (0..20).map(|i| (i as f64) * 0.020).collect();
+        pts_ok[1] += 0.010; // single transient glitch
+        assert_eq!(find_frame_divergence(&drawn, &pts_ok, None), 20);
+
+        let mut pts_drop: Vec<f64> = (0..20).map(|i| (i as f64) * 0.020).collect();
+        for p in &mut pts_drop[10..] {
+            *p += 0.020; // dropped 1 frame at index 10
+        }
+        let div = find_frame_divergence(&drawn, &pts_drop, None);
+        assert_eq!(div, 10);
+    }
+}

@@ -1,0 +1,1137 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use chrono::Local;
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::browser::bridge::{CaptureTimecode, ExtensionBridge};
+use crate::browser::ws_server::{AppToExtensionMessage, ExtensionMessage};
+use crate::capture::pipeline::{compute_video_crop, CaptureDoneEvent};
+use crate::capture::thumb::{extract_video_thumb, thumb_path_for};
+use crate::db::ShioriDb;
+use crate::system::settings::SettingsStore;
+use crate::system::tray::set_tray_recording;
+use crate::types::Lang;
+use crate::video::ffmpeg::{get_frame_signatures, mux_video_and_pcm_audio};
+use crate::video::frames::{
+    apply_anime_gap_estimates, check_table_against_file, count_frame_table,
+    find_frame_divergence, fit_grid_period_ms, is_steady_sequence, match_frames,
+    signatures_differ, verify_frame_table, video_bitrate_for, SourceFrame,
+};
+use crate::win32::display::{display_at_point, enumerate_displays, is_video_covered, DipRect};
+use crate::win32::wasapi::start_wasapi_loopback;
+use crate::win32::wgc::{run_wgc_recording, WgcCrop, WgcRecordingConfig};
+
+const RECORDING_TARGET_TIMEOUT_MS: u64 = 700;
+const RECORDING_FALLBACK_MAX_AGE_MS: u64 = 1500;
+const UI_HOLD_MARGIN_SEC: u64 = 10;
+const CLIP_SETTLE_TIMEOUT_MS: u64 = 2000;
+const SETTLE_POLL_MS: u64 = 50;
+const ARMED_CLEAR_TIMEOUT_MS: u64 = 200;
+const ARMED_CAPTURE_MARGIN_MS: f64 = 34.0;
+const MAX_SOURCE_FRAMES: usize = 8000;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct StartDoubts {
+    not_settled: bool,
+    arming_unconfirmed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FramesVerifiedEvent {
+    pub id: i64,
+    pub uncaptured_frames: Option<i32>,
+    pub ambiguous_frames: Option<i32>,
+    pub source_frames: Option<i32>,
+    pub unreported_frames: Option<i32>,
+    pub misaligned_frames: Option<i32>,
+    pub anime_missing_frames: Option<i32>,
+}
+
+enum RecordingState {
+    Idle,
+    Starting { cancel_requested: bool },
+    Recording { stop_flag: Arc<AtomicBool> },
+    Finalizing,
+}
+
+/// Single state machine owning the entire `Alt+D` recording lifecycle.
+#[derive(Clone)]
+pub struct VideoRecorder {
+    state: Arc<Mutex<RecordingState>>,
+    last_supply_fps: Arc<Mutex<Option<f64>>>,
+}
+
+impl Default for VideoRecorder {
+    fn default() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(RecordingState::Idle)),
+            last_supply_fps: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+impl VideoRecorder {
+    pub fn is_in_progress(&self) -> bool {
+        self.state
+            .lock()
+            .map(|g| !matches!(*g, RecordingState::Idle))
+            .unwrap_or(false)
+    }
+
+    pub fn stop_if_active(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            match &mut *guard {
+                RecordingState::Starting { cancel_requested } => *cancel_requested = true,
+                RecordingState::Recording { stop_flag } => stop_flag.store(true, Ordering::SeqCst),
+                RecordingState::Idle | RecordingState::Finalizing => {}
+            }
+        }
+    }
+
+    pub fn toggle_recording(
+        &self,
+        app: AppHandle,
+        db: ShioriDb,
+        settings: SettingsStore,
+        bridge: ExtensionBridge,
+        ffmpeg_path: PathBuf,
+    ) {
+        let should_start = {
+            let Ok(mut guard) = self.state.lock() else {
+                return;
+            };
+            match &mut *guard {
+                RecordingState::Idle => {
+                    // Do not start recording when Shiori itself is focused
+                    if let Some(win) = app.get_webview_window("main") {
+                        if win.is_focused().unwrap_or(false) {
+                            return;
+                        }
+                    }
+                    *guard = RecordingState::Starting {
+                        cancel_requested: false,
+                    };
+                    true
+                }
+                RecordingState::Starting { cancel_requested } => {
+                    *cancel_requested = true;
+                    false
+                }
+                RecordingState::Recording { stop_flag } => {
+                    stop_flag.store(true, Ordering::SeqCst);
+                    false
+                }
+                RecordingState::Finalizing => false,
+            }
+        };
+
+        if should_start {
+            let rec = self.clone();
+            tauri::async_runtime::spawn(async move {
+                rec.run_session(app, db, settings, bridge, ffmpeg_path)
+                    .await;
+            });
+        }
+    }
+
+    fn set_state(&self, next: RecordingState) {
+        if let Ok(mut g) = self.state.lock() {
+            *g = next;
+        }
+    }
+
+    fn is_start_canceled(&self) -> bool {
+        self.state
+            .lock()
+            .map(|g| {
+                matches!(
+                    *g,
+                    RecordingState::Starting {
+                        cancel_requested: true
+                    }
+                )
+            })
+            .unwrap_or(false)
+    }
+
+    async fn run_session(
+        &self,
+        app: AppHandle,
+        db: ShioriDb,
+        settings_store: SettingsStore,
+        bridge: ExtensionBridge,
+        ffmpeg_path: PathBuf,
+    ) {
+        struct SessionCleanup {
+            state: Arc<Mutex<RecordingState>>,
+            app: AppHandle,
+            bridge: ExtensionBridge,
+            lang: Lang,
+            ui_hidden: bool,
+            released: bool,
+        }
+        impl SessionCleanup {
+            fn release_ui_and_tray(&mut self) {
+                if !self.released {
+                    self.released = true;
+                    if self.ui_hidden {
+                        self.bridge
+                            .hub()
+                            .broadcast(&AppToExtensionMessage::PostCapture {
+                                immediate: Some(true),
+                            });
+                    }
+                    self.bridge.set_suppress_target_updates(false);
+                    set_tray_recording(&self.app, false, self.lang);
+                }
+            }
+        }
+        impl Drop for SessionCleanup {
+            fn drop(&mut self) {
+                self.release_ui_and_tray();
+                if let Ok(mut g) = self.state.lock() {
+                    *g = RecordingState::Idle;
+                }
+            }
+        }
+
+        let settings = settings_store.get();
+        let lang = settings.language;
+        let max_seconds = settings.clip_max_seconds.clamp(5, 30) as u64;
+
+        let mut cleanup = SessionCleanup {
+            state: self.state.clone(),
+            app: app.clone(),
+            bridge: bridge.clone(),
+            lang,
+            ui_hidden: false,
+            released: false,
+        };
+
+        if !ffmpeg_path.is_file() {
+            bridge.send_watching_notice(
+                &app,
+                "error",
+                match lang {
+                    Lang::Ja => "ffmpeg.exe が見つからないため録画できません",
+                    Lang::En => "Cannot record: ffmpeg.exe was not found",
+                },
+                false,
+            );
+            return;
+        }
+
+        if let Some(ref custom_root) = settings.capture_root {
+            if !PathBuf::from(custom_root).is_dir() {
+                bridge.send_watching_notice(
+                    &app,
+                    "error",
+                    match lang {
+                        Lang::Ja => "保存先フォルダが見つかりません",
+                        Lang::En => "Capture folder is not reachable",
+                    },
+                    false,
+                );
+                return;
+            }
+        }
+
+        // 1. Ask extension for active video target
+        let latest = request_recording_target(&bridge, RECORDING_TARGET_TIMEOUT_MS).await;
+        if self.is_start_canceled() {
+            return;
+        }
+        if let Some(ref msg) = latest {
+            bridge.set_last_timecode(CaptureTimecode {
+                title: msg.title.clone(),
+                current_time: msg.current_time,
+                url: msg.url.clone(),
+                video_size: msg.video_size,
+            });
+        }
+
+        let (tc_opt, tc_age, browser_win_opt, video_rect_opt, browser_fs) =
+            bridge.snapshot_target();
+        let has_fresh_tc = latest.is_some()
+            || tc_age
+                .map(|a| a <= Duration::from_millis(RECORDING_FALLBACK_MAX_AGE_MS))
+                .unwrap_or(false);
+        let can_capture = browser_win_opt.is_some()
+            && video_rect_opt
+                .map(|r| r.width > 10.0 && r.height > 10.0)
+                .unwrap_or(false);
+
+        if tc_opt.is_none() || !has_fresh_tc || !can_capture {
+            bridge.send_watching_notice(
+                &app,
+                "warning",
+                match lang {
+                    Lang::Ja => "録画できる動画が見つかりませんでした",
+                    Lang::En => "No active video target found to record",
+                },
+                true,
+            );
+            return;
+        }
+        let tc = tc_opt.unwrap();
+        let browser_win = browser_win_opt.unwrap();
+        let video_rect = video_rect_opt.unwrap();
+
+        let displays = enumerate_displays();
+        let center_x = browser_win.left + browser_win.width / 2.0;
+        let center_y = browser_win.top + browser_win.height / 2.0;
+        let Some(display) = display_at_point(&displays, center_x, center_y).cloned() else {
+            bridge.send_watching_notice(
+                &app,
+                "error",
+                match lang {
+                    Lang::Ja => "モニター情報を取得できませんでした",
+                    Lang::En => "Could not resolve target display",
+                },
+                false,
+            );
+            return;
+        };
+
+        // Occlusion check before starting recording
+        if let Some(dip_crop) = compute_video_crop(
+            browser_win,
+            video_rect,
+            browser_fs,
+            display.dip.width.round().max(1.0) as u32,
+            display.dip.height.round().max(1.0) as u32,
+            display.clone(),
+        ) {
+            let video_dip = DipRect {
+                x: display.dip.x + f64::from(dip_crop.x),
+                y: display.dip.y + f64::from(dip_crop.y),
+                width: f64::from(dip_crop.w),
+                height: f64::from(dip_crop.h),
+            };
+            let browser_dip = DipRect {
+                x: browser_win.left,
+                y: browser_win.top,
+                width: browser_win.width,
+                height: browser_win.height,
+            };
+            if is_video_covered(&displays, video_dip, browser_dip) == Some(true) {
+                bridge.send_watching_notice(
+                    &app,
+                    "warning",
+                    match lang {
+                        Lang::Ja => "動画の上に別のウィンドウが重なっているため録画を中止しました",
+                        Lang::En => "Recording aborted: another window is covering the video",
+                    },
+                    true,
+                );
+                return;
+            }
+        }
+
+        let Some(phys_crop) = compute_video_crop(
+            browser_win,
+            video_rect,
+            browser_fs,
+            display.physical.width as u32,
+            display.physical.height as u32,
+            display.clone(),
+        ) else {
+            bridge.send_watching_notice(
+                &app,
+                "error",
+                match lang {
+                    Lang::Ja => "動画の切り出し領域が不正です",
+                    Lang::En => "Invalid video crop region",
+                },
+                false,
+            );
+            return;
+        };
+
+        // 2. Hide player UI, lock target updates, start collecting source frames BEFORE pre-capture
+        bridge.set_suppress_target_updates(true);
+
+        let mut frame_rx = bridge.hub().subscribe();
+        let collected_frames = Arc::new(Mutex::new(Vec::<SourceFrame>::new()));
+        let report_gaps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let frames_collector_stop = Arc::new(AtomicBool::new(false));
+        let frames_buf = collected_frames.clone();
+        let gaps_counter = report_gaps.clone();
+        let collector_stop = frames_collector_stop.clone();
+        let collector_task = tauri::async_runtime::spawn(async move {
+            let mut cap_logged = false;
+            loop {
+                if collector_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                match tokio::time::timeout(Duration::from_millis(50), frame_rx.recv()).await {
+                    Ok(Ok(ExtensionMessage::FrameGap)) => {
+                        gaps_counter.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(Ok(ExtensionMessage::Frame {
+                        media_time,
+                        display_at,
+                        presented_frames,
+                        ..
+                    })) => {
+                        if let Ok(mut list) = frames_buf.lock() {
+                            if list.len() >= MAX_SOURCE_FRAMES {
+                                if !cap_logged {
+                                    cap_logged = true;
+                                    eprintln!("[frame-feed] source frame reports hit the cap ({MAX_SOURCE_FRAMES})");
+                                }
+                                continue;
+                            }
+                            list.push(SourceFrame {
+                                media_time,
+                                display_at,
+                                presented_frames: presented_frames.map(|v| v.round() as i64),
+                            });
+                        }
+                    }
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                    Err(_) => continue,
+                }
+            }
+        });
+
+        cleanup.ui_hidden = true;
+        bridge.hub().broadcast(&AppToExtensionMessage::PreCapture {
+            hold_ms: Some((max_seconds + UI_HOLD_MARGIN_SEC) * 1000),
+            video: Some(true),
+        });
+        bridge.hub().broadcast(&AppToExtensionMessage::ClipArming {
+            label: match lang {
+                Lang::Ja => "録画の準備中".to_string(),
+                Lang::En => "Getting ready to record".to_string(),
+            },
+        });
+
+        // Wait up to CLIP_SETTLE_TIMEOUT_MS for source frames to settle (immediately cancelable)
+        let settle_deadline =
+            tokio::time::Instant::now() + Duration::from_millis(CLIP_SETTLE_TIMEOUT_MS);
+        let mut settled = false;
+        loop {
+            if self.is_start_canceled() {
+                frames_collector_stop.store(true, Ordering::Relaxed);
+                collector_task.abort();
+                return;
+            }
+            let steady = collected_frames
+                .lock()
+                .map(|list| {
+                    let times: Vec<f64> = list.iter().map(|f| f.media_time).collect();
+                    is_steady_sequence(&times)
+                })
+                .unwrap_or(false);
+            if steady {
+                settled = true;
+                break;
+            }
+            if tokio::time::Instant::now() >= settle_deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(SETTLE_POLL_MS)).await;
+        }
+
+        // Clear the "Preparing to record" badge and wait up to 200ms for browser repaint confirmation
+        let (painted_at, arming_deadline) = clear_arming_overlay(&bridge).await;
+        if self.is_start_canceled() {
+            frames_collector_stop.store(true, Ordering::Relaxed);
+            collector_task.abort();
+            return;
+        }
+
+        let clean_after_ms = painted_at.map(|p| p + ARMED_CAPTURE_MARGIN_MS);
+        let clean_deadline_ms = Some(arming_deadline);
+        let arming_unconfirmed_flag = Arc::new(AtomicBool::new(painted_at.is_none()));
+
+        // 3. Transition to Recording: start WGC video + WASAPI audio loopback + max-seconds timer
+        set_tray_recording(&app, true, lang);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let recording_started = Arc::new(AtomicBool::new(false));
+        let audio_init_failed = Arc::new(AtomicBool::new(false));
+        self.set_state(RecordingState::Recording {
+            stop_flag: stop_flag.clone(),
+        });
+
+        let timer_flag = stop_flag.clone();
+        let max_timer = tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(max_seconds)).await;
+            timer_flag.store(true, Ordering::SeqCst);
+        });
+
+        let run_id = uuid::Uuid::new_v4();
+        let temp_dir = std::env::temp_dir();
+        let temp_video = temp_dir.join(format!("shiori-rec-{run_id}.webm"));
+        let temp_pcm = temp_dir.join(format!("shiori-rec-{run_id}.pcm"));
+
+        let wasapi_handle = start_wasapi_loopback(
+            temp_pcm.clone(),
+            recording_started.clone(),
+            stop_flag.clone(),
+            audio_init_failed.clone(),
+        );
+
+        let supply_fps_est = self
+            .last_supply_fps
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .unwrap_or(60.0);
+        let hint_source_fps = latest
+            .as_ref()
+            .and_then(|m| m.frame_dur_ms)
+            .filter(|&d| d > 0.0)
+            .map(|d| 1000.0 / d);
+        let bitrate_bps = video_bitrate_for(supply_fps_est, hint_source_fps);
+
+        let wgc_crop = WgcCrop {
+            x: phys_crop.x,
+            y: phys_crop.y,
+            width: phys_crop.w,
+            height: phys_crop.h,
+        };
+        let wgc_cfg = WgcRecordingConfig {
+            video_bitrate_bps: bitrate_bps,
+            clean_after_ms,
+            clean_deadline_ms,
+        };
+        let dev_name = display.device_name.clone();
+        let ff_wgc = ffmpeg_path.clone();
+        let temp_video_wgc = temp_video.clone();
+        let wgc_started = recording_started.clone();
+        let wgc_unconfirmed = arming_unconfirmed_flag.clone();
+        let wgc_stop = stop_flag.clone();
+
+        // Notify user if audio loopback failed to initialize right after startup
+        let audio_warn_flag = audio_init_failed.clone();
+        let audio_warn_stop = stop_flag.clone();
+        let audio_warn_bridge = bridge.clone();
+        let audio_warn_app = app.clone();
+        let audio_warn_task = tauri::async_runtime::spawn(async move {
+            for _ in 0..20 {
+                if audio_warn_stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                if audio_warn_flag.load(Ordering::Relaxed) {
+                    audio_warn_bridge.send_watching_notice(
+                        &audio_warn_app,
+                        "warning",
+                        match lang {
+                            Lang::Ja => "音声なしで録画しています（音声デバイスの初期化に失敗しました）。",
+                            Lang::En => "Recording without audio — the audio device could not be started.",
+                        },
+                        false,
+                    );
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+
+        let wgc_res = tauri::async_runtime::spawn_blocking(move || {
+            run_wgc_recording(
+                &dev_name,
+                wgc_crop,
+                wgc_cfg,
+                &ff_wgc,
+                temp_video_wgc,
+                wgc_started,
+                wgc_unconfirmed,
+                wgc_stop,
+            )
+        })
+        .await;
+
+        // 4. Transition to Finalizing & immediately restore player UI + tray icon
+        max_timer.abort();
+        audio_warn_task.abort();
+        stop_flag.store(true, Ordering::SeqCst);
+        frames_collector_stop.store(true, Ordering::Relaxed);
+        self.set_state(RecordingState::Finalizing);
+        cleanup.release_ui_and_tray();
+        let _ = tokio::time::timeout(Duration::from_millis(200), collector_task).await;
+
+        let audio_res = tauri::async_runtime::spawn_blocking(move || wasapi_handle.finish())
+            .await
+            .ok()
+            .flatten();
+
+        let gaps_seen = report_gaps.load(Ordering::Relaxed);
+        if gaps_seen > 0 {
+            eprintln!(
+                "[frame-match] source frame reports were interrupted {gaps_seen} time(s) during the recording"
+            );
+        }
+
+        let start_doubts = StartDoubts {
+            not_settled: !settled,
+            arming_unconfirmed: arming_unconfirmed_flag.load(Ordering::Relaxed),
+        };
+
+        let wgc = match wgc_res {
+            Ok(Ok(r)) if !r.drawn_at.is_empty() && r.video_path.is_file() => r,
+            Ok(Err(err)) => {
+                eprintln!("[clip] WGC recording error: {err}");
+                let _ = std::fs::remove_file(&temp_video);
+                let _ = std::fs::remove_file(&temp_pcm);
+                bridge.send_watching_notice(
+                    &app,
+                    "error",
+                    match lang {
+                        Lang::Ja => "録画に失敗しました",
+                        Lang::En => "Video recording failed",
+                    },
+                    false,
+                );
+                return;
+            }
+            _ => {
+                let _ = std::fs::remove_file(&temp_video);
+                let _ = std::fs::remove_file(&temp_pcm);
+                bridge.send_watching_notice(
+                    &app,
+                    "warning",
+                    match lang {
+                        Lang::Ja => "録画フレームを取得できませんでした",
+                        Lang::En => "No video frames were captured",
+                    },
+                    true,
+                );
+                return;
+            }
+        };
+
+        let source_frames = collected_frames
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        // 5. Mux audio + move into captures/<YYYY-MM>/ + generate thumbnail + insert DB + match frames
+        let active_capture_dir = db.paths.active_capture_dir(&settings);
+        let db_save = db.clone();
+        let ff_save = ffmpeg_path.clone();
+        let temp_pcm_cleanup = temp_pcm.clone();
+        let temp_video_cleanup = temp_video.clone();
+        let notify_clip = settings.clip_notify;
+        let last_supply_slot = self.last_supply_fps.clone();
+
+        struct FinalizedClip {
+            id: i64,
+            final_path: PathBuf,
+            drawn_at: Vec<f64>,
+            source_frames: Vec<SourceFrame>,
+            duration_sec: f64,
+            has_table: bool,
+            initial_missed: i32,
+        }
+
+        let finalize_res = tauri::async_runtime::spawn_blocking(move || -> Result<FinalizedClip, String> {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let ym = Local::now().format("%Y-%m").to_string();
+            let sub_dir = active_capture_dir.join(ym);
+            std::fs::create_dir_all(&sub_dir).map_err(|e| e.to_string())?;
+            let final_path = sub_dir.join(format!("cap_{now_ms}_{}.webm", uuid::Uuid::new_v4()));
+
+            let muxed = match audio_res {
+                Some(ref a) if a.total_bytes > 0 && a.pcm_path.is_file() => {
+                    mux_video_and_pcm_audio(
+                        &ff_save,
+                        &wgc.video_path,
+                        &a.pcm_path,
+                        a.sample_rate,
+                        a.channels,
+                        &final_path,
+                    )
+                    .is_ok()
+                }
+                _ => false,
+            };
+
+            if !muxed {
+                if std::fs::rename(&wgc.video_path, &final_path).is_err() {
+                    std::fs::copy(&wgc.video_path, &final_path)
+                        .map_err(|e| format!("Failed to save clip file: {e}"))?;
+                }
+            }
+            let _ = std::fs::remove_file(&temp_video_cleanup);
+            let _ = std::fs::remove_file(&temp_pcm_cleanup);
+
+            let thumb_path = thumb_path_for(&db_save.paths, &final_path, ".png");
+            let thumb_ok = extract_video_thumb(&ff_save, &final_path, &thumb_path).is_ok();
+            let thumb_str = if thumb_ok {
+                Some(thumb_path.to_string_lossy().to_string())
+            } else {
+                None
+            };
+
+            let duration_sec = if wgc.drawn_at.len() >= 2 {
+                ((wgc.drawn_at.last().unwrap() - wgc.drawn_at[0]) / 1000.0).max(0.1)
+            } else {
+                0.1
+            };
+            if duration_sec >= 0.5 && wgc.drawn_at.len() >= 5 {
+                let measured_supply = (wgc.drawn_at.len() as f64) / duration_sec;
+                if measured_supply.is_finite() && measured_supply > 0.0 {
+                    if let Ok(mut slot) = last_supply_slot.lock() {
+                        *slot = Some(measured_supply);
+                    }
+                }
+            }
+
+            let source_fps = if source_frames.len() >= 20 {
+                let mt: Vec<f64> = source_frames.iter().map(|f| f.media_time).collect();
+                fit_grid_period_ms(&mt).and_then(|p| {
+                    let fps = 1000.0 / p;
+                    if (1.0..=240.0).contains(&fps) {
+                        Some((fps * 1000.0).round() / 1000.0)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+
+            let matched = match_frames(&source_frames, &wgc.drawn_at, None);
+            let recorded_start_time = matched
+                .as_ref()
+                .and_then(|t| t.first())
+                .map(|f| f.media_time)
+                .filter(|t| t.is_finite() && *t >= 0.0);
+            let title_opt = if tc.title.trim().is_empty() {
+                None
+            } else {
+                Some(tc.title.as_str())
+            };
+
+            let id = match db_save.insert_video_clip(
+                &final_path.to_string_lossy(),
+                now_ms,
+                title_opt,
+                recorded_start_time.or(tc.current_time),
+                tc.url.as_deref(),
+                Some(wgc.width as i32),
+                Some(wgc.height as i32),
+                Some(duration_sec),
+                source_fps,
+                thumb_str.as_deref(),
+            ) {
+                Ok(id) => id,
+                Err(err) => {
+                    let _ = std::fs::remove_file(&final_path);
+                    if thumb_ok {
+                        let _ = std::fs::remove_file(&thumb_path);
+                    }
+                    return Err(err);
+                }
+            };
+
+            let (has_table, initial_missed) = if let Some(ref table) = matched {
+                let counts = count_frame_table(table);
+                let _ = db_save.save_video_frames_and_counts(id, table, counts, None);
+                (true, counts.uncaptured)
+            } else {
+                (false, 0)
+            };
+
+            Ok(FinalizedClip {
+                id,
+                final_path,
+                drawn_at: wgc.drawn_at,
+                source_frames,
+                duration_sec,
+                has_table,
+                initial_missed,
+            })
+        })
+        .await;
+
+        match finalize_res {
+            Ok(Ok(clip)) => {
+                let _ = app.emit(
+                    "shiori://capture",
+                    CaptureDoneEvent {
+                        id: Some(clip.id),
+                        image_path: clip.final_path.to_string_lossy().to_string(),
+                    },
+                );
+
+                let notes = format_start_doubt_notes(lang, start_doubts);
+                let should_notify = notify_clip || !notes.is_empty();
+                let dur_str = format_clip_duration(clip.duration_sec);
+
+                // 6. Async post-verification: show "checking" notice immediately, overwrite on completion
+                if clip.has_table && !clip.source_frames.is_empty() {
+                    if should_notify {
+                        bridge.send_browser_notice_pending(
+                            "success",
+                            format_clip_saved_checking(lang, &dur_str, &notes),
+                            true,
+                        );
+                    }
+                    let app_v = app.clone();
+                    let db_v = db.clone();
+                    let ff_v = ffmpeg_path.clone();
+                    let bridge_v = bridge.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let verified_missed = run_post_verification(
+                            &app_v,
+                            &db_v,
+                            &ff_v,
+                            clip.id,
+                            &clip.final_path,
+                            &clip.drawn_at,
+                            &clip.source_frames,
+                        );
+                        if should_notify {
+                            let (missed, confirmed) = match verified_missed {
+                                Some(m) => (m, true),
+                                None => (clip.initial_missed, false),
+                            };
+                            bridge_v.send_browser_notice(
+                                "success",
+                                format_clip_saved_final(lang, &dur_str, &notes, missed, confirmed),
+                            );
+                        }
+                    });
+                } else if should_notify {
+                    bridge.send_browser_notice(
+                        "success",
+                        format_clip_saved_final(lang, &dur_str, &notes, clip.initial_missed, false),
+                    );
+                }
+            }
+            Ok(Err(err)) => {
+                eprintln!("[clip] save failed: {err}");
+                bridge.send_watching_notice(
+                    &app,
+                    "error",
+                    match lang {
+                        Lang::Ja => "クリップの保存に失敗しました",
+                        Lang::En => "Failed to save video clip",
+                    },
+                    false,
+                );
+            }
+            Err(err) => {
+                eprintln!("[clip] finalize task failed: {err}");
+            }
+        }
+    }
+}
+
+fn run_post_verification(
+    app: &AppHandle,
+    db: &ShioriDb,
+    ffmpeg: &PathBuf,
+    image_id: i64,
+    video_path: &PathBuf,
+    drawn_at: &[f64],
+    source_frames: &[SourceFrame],
+) -> Option<i32> {
+    let Ok(decoded) = get_frame_signatures(ffmpeg, video_path) else {
+        return None;
+    };
+    if decoded.pts.is_empty() || decoded.signatures.is_empty() {
+        return None;
+    }
+
+    // Build picture_changed array from 32x32 grayscale signatures
+    let mut pic_changed = vec![false; decoded.signatures.len()];
+    for i in 1..decoded.signatures.len() {
+        pic_changed[i] = signatures_differ(&decoded.signatures[i - 1], &decoded.signatures[i]);
+    }
+
+    let pic_arg = if pic_changed.len() == drawn_at.len() {
+        Some(pic_changed.as_slice())
+    } else {
+        None
+    };
+
+    let mut frames = match_frames(source_frames, drawn_at, pic_arg)?;
+
+    // Mirror Electron verify-clip.ts lines 129-226: only check step divergence when encoded
+    // frame count differs from drawn_at count; otherwise keep correspondence intact.
+    if decoded.signatures.len() != drawn_at.len() {
+        let paired = drawn_at.len().min(decoded.pts.len());
+        let diverge_at = find_frame_divergence(drawn_at, &decoded.pts, None);
+        if diverge_at < paired {
+            let confirmed = check_table_against_file(&frames, &decoded.pts);
+            let marked: Vec<_> = if !confirmed.is_empty() {
+                confirmed
+            } else {
+                frames
+                    .iter()
+                    .filter(|f| f.frame_index < decoded.signatures.len())
+                    .cloned()
+                    .map(|mut f| {
+                        if f.frame_index >= diverge_at {
+                            f.misaligned = true;
+                        }
+                        f
+                    })
+                    .collect()
+            };
+            let misaligned = marked.iter().filter(|f| f.misaligned).count();
+            if marked.is_empty() || (misaligned > 0 && misaligned == marked.len()) {
+                if db
+                    .mark_video_frames_unusable(image_id, "correspondence-break", &frames)
+                    .is_ok()
+                {
+                    db.invalidate_clip_frames_cache(image_id);
+                    let _ = app.emit(
+                        "shiori://frames-verified",
+                        FramesVerifiedEvent {
+                            id: image_id,
+                            uncaptured_frames: None,
+                            ambiguous_frames: None,
+                            source_frames: None,
+                            unreported_frames: None,
+                            misaligned_frames: None,
+                            anime_missing_frames: None,
+                        },
+                    );
+                }
+                return None;
+            }
+            if misaligned > 0 {
+                let counts = count_frame_table(&marked);
+                if db
+                    .save_video_frames_and_counts(image_id, &marked, counts, None)
+                    .is_ok()
+                {
+                    db.invalidate_clip_frames_cache(image_id);
+                    let _ = app.emit(
+                        "shiori://frames-verified",
+                        FramesVerifiedEvent {
+                            id: image_id,
+                            uncaptured_frames: Some(counts.uncaptured),
+                            ambiguous_frames: None,
+                            source_frames: Some(counts.source_frames),
+                            unreported_frames: Some(counts.unreported),
+                            misaligned_frames: Some(counts.misaligned),
+                            anime_missing_frames: Some(counts.anime_missing),
+                        },
+                    );
+                }
+                return Some(counts.uncaptured);
+            }
+            frames = marked;
+        } else {
+            let kept: Vec<_> = frames
+                .iter()
+                .filter(|f| f.frame_index < decoded.signatures.len())
+                .cloned()
+                .collect();
+            if kept.is_empty() {
+                if db
+                    .mark_video_frames_unusable(image_id, "no-frame-within-file", &frames)
+                    .is_ok()
+                {
+                    db.invalidate_clip_frames_cache(image_id);
+                    let _ = app.emit(
+                        "shiori://frames-verified",
+                        FramesVerifiedEvent {
+                            id: image_id,
+                            uncaptured_frames: None,
+                            ambiguous_frames: None,
+                            source_frames: None,
+                            unreported_frames: None,
+                            misaligned_frames: None,
+                            anime_missing_frames: None,
+                        },
+                    );
+                }
+                return None;
+            }
+            frames = kept;
+        }
+    }
+
+    let (with_gaps, _) = apply_anime_gap_estimates(&frames, &decoded.signatures, &decoded.pts);
+    let counts = count_frame_table(&with_gaps);
+    if counts.uncaptured == 0 {
+        if db
+            .save_video_frames_and_counts(image_id, &with_gaps, counts, None)
+            .is_ok()
+        {
+            db.invalidate_clip_frames_cache(image_id);
+            let _ = app.emit(
+                "shiori://frames-verified",
+                FramesVerifiedEvent {
+                    id: image_id,
+                    uncaptured_frames: Some(counts.uncaptured),
+                    ambiguous_frames: None,
+                    source_frames: Some(counts.source_frames),
+                    unreported_frames: Some(counts.unreported),
+                    misaligned_frames: Some(counts.misaligned),
+                    anime_missing_frames: Some(counts.anime_missing),
+                },
+            );
+        }
+        return Some(0);
+    }
+
+    let (verified, ambiguous) = verify_frame_table(&with_gaps, &decoded.signatures);
+    let final_counts = count_frame_table(&verified);
+    if db
+        .save_video_frames_and_counts(image_id, &verified, final_counts, Some(ambiguous))
+        .is_ok()
+    {
+        db.invalidate_clip_frames_cache(image_id);
+        let _ = app.emit(
+            "shiori://frames-verified",
+            FramesVerifiedEvent {
+                id: image_id,
+                uncaptured_frames: Some(final_counts.uncaptured),
+                ambiguous_frames: Some(ambiguous),
+                source_frames: Some(final_counts.source_frames),
+                unreported_frames: Some(final_counts.unreported),
+                misaligned_frames: Some(final_counts.misaligned),
+                anime_missing_frames: Some(final_counts.anime_missing),
+            },
+        );
+    }
+    Some(final_counts.uncaptured)
+}
+
+async fn clear_arming_overlay(bridge: &ExtensionBridge) -> (Option<f64>, f64) {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0);
+    let deadline_epoch = now_ms + ARMED_CLEAR_TIMEOUT_MS as f64;
+    let request_id = format!("{}-{}", now_ms as u64, uuid::Uuid::new_v4());
+    let mut rx = bridge.hub().subscribe();
+    bridge.hub().broadcast(&AppToExtensionMessage::ClipArmed {
+        request_id: request_id.clone(),
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(ARMED_CLEAR_TIMEOUT_MS);
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(ExtensionMessage::ClipArmedPainted {
+                request_id: rid,
+                painted_at,
+            })) if rid == request_id => return (Some(painted_at), deadline_epoch),
+            Ok(Ok(_)) => continue,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => {
+                return (None, deadline_epoch)
+            }
+        }
+    }
+}
+
+fn format_clip_duration(seconds: f64) -> String {
+    let s = seconds.round().max(0.0) as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+fn format_start_doubt_notes(lang: Lang, doubts: StartDoubts) -> String {
+    let mut out = String::new();
+    if doubts.not_settled {
+        out.push_str(match lang {
+            Lang::Ja => "・先頭に抜けの可能性あり",
+            Lang::En => ", possible gap at the start",
+        });
+    }
+    if doubts.arming_unconfirmed {
+        out.push_str(match lang {
+            Lang::Ja => "・冒頭に準備中の表示が写っている可能性あり",
+            Lang::En => ", the preparation message may appear at the start",
+        });
+    }
+    out
+}
+
+fn format_clip_saved_checking(lang: Lang, duration: &str, notes: &str) -> String {
+    match lang {
+        Lang::Ja => format!("録画を保存しました（{duration}{notes}・撮り逃し 確認中）"),
+        Lang::En => format!("Recording saved ({duration}{notes}, missed frames: checking)"),
+    }
+}
+
+fn format_clip_saved_final(
+    lang: Lang,
+    duration: &str,
+    notes: &str,
+    missed: i32,
+    confirmed: bool,
+) -> String {
+    if missed > 0 {
+        match lang {
+            Lang::Ja => format!("録画を保存しました（{duration}{notes}・撮り逃し {missed}コマ）"),
+            Lang::En => format!("Recording saved ({duration}{notes}, missed frames: {missed})"),
+        }
+    } else if confirmed {
+        match lang {
+            Lang::Ja => format!("録画を保存しました（{duration}{notes}・撮り逃し なし）"),
+            Lang::En => format!("Recording saved ({duration}{notes}, missed frames: none)"),
+        }
+    } else {
+        match lang {
+            Lang::Ja => format!("録画を保存しました（{duration}{notes}）"),
+            Lang::En => format!("Recording saved ({duration}{notes})"),
+        }
+    }
+}
+
+async fn request_recording_target(
+    bridge: &ExtensionBridge,
+    timeout_ms: u64,
+) -> Option<crate::browser::ws_server::TimecodeMessage> {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let request_id = format!("{now_ms}-{}", uuid::Uuid::new_v4());
+    let mut rx = bridge.hub().subscribe();
+
+    bridge.hub().broadcast(&AppToExtensionMessage::RequestTimecode {
+        request_id: request_id.clone(),
+        immediate: Some(true),
+    });
+
+    let overall_deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let mut fallback = None;
+    let mut grace_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        let next = match grace_deadline {
+            Some(g) => g.min(overall_deadline),
+            None => overall_deadline,
+        };
+        match tokio::time::timeout_at(next, rx.recv()).await {
+            Ok(Ok(ExtensionMessage::Timecode(tc))) => {
+                if tc.request_id.as_deref() != Some(request_id.as_str()) {
+                    continue;
+                }
+                if tc.focused {
+                    return Some(tc);
+                }
+                if fallback.is_none() {
+                    fallback = Some(tc);
+                    grace_deadline = Some(
+                        tokio::time::Instant::now()
+                            + Duration::from_millis(crate::browser::bridge::UNFOCUSED_GRACE_MS),
+                    );
+                }
+            }
+            Ok(Ok(_)) => continue,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => return fallback,
+        }
+    }
+}

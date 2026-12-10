@@ -63,9 +63,12 @@ pub fn attach_close_handler(win: &WebviewWindow, app: AppHandle) {
     win.on_window_event(move |event| match event {
         WindowEvent::Focused(true) => {
             if let Some(state) = app.try_state::<AppState>() {
+                let st = state.settings.get();
                 if !state.hotkeys.is_capture_registered() {
-                    let hk = state.settings.get().capture_hotkey;
-                    let _ = state.hotkeys.register_capture(&app, &hk);
+                    let _ = state.hotkeys.register_capture(&app, &st.capture_hotkey);
+                }
+                if !state.hotkeys.is_clip_registered() {
+                    let _ = state.hotkeys.register_clip(&app, &st.clip_hotkey);
                 }
             }
         }

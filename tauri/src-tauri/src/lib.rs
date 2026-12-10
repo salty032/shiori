@@ -5,6 +5,7 @@ pub mod db;
 pub mod media_server;
 pub mod system;
 pub mod types;
+pub mod video;
 pub mod win32;
 
 use specta_typescript::Typescript;
@@ -25,6 +26,7 @@ use crate::system::settings::SettingsStore;
 use crate::system::tray::create_tray;
 use crate::system::window::{attach_close_handler, emit_or_queue_notice, is_quitting};
 use crate::types::Lang;
+use crate::video::recorder::VideoRecorder;
 
 pub fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new().commands(collect_commands![
@@ -88,6 +90,7 @@ pub fn run() {
     let hub = WsHub::new(&initial_settings);
     let bridge = ExtensionBridge::new(hub.clone(), bundled_ext_ver);
     let capture = CaptureCoordinator::default();
+    let recorder = VideoRecorder::default();
     let hotkeys = HotkeyRegistry::default();
 
     let state = AppState {
@@ -97,6 +100,7 @@ pub fn run() {
         ffmpeg_path: ffmpeg_path.clone(),
         bridge: bridge.clone(),
         capture,
+        recorder,
         hotkeys: hotkeys.clone(),
     };
 
@@ -127,8 +131,12 @@ pub fn run() {
                 attach_close_handler(&win, app.handle().clone());
             }
 
-            // Register global capture hotkey (e.g. Alt+S)
+            // Register global capture & clip hotkeys (e.g. Alt+S, Alt+D)
             if let Err(err) = hotkeys.register_capture(app.handle(), &initial_settings.capture_hotkey) {
+                eprintln!("[hotkey] {err}");
+                emit_or_queue_notice(app.handle(), "error", &err, true);
+            }
+            if let Err(err) = hotkeys.register_clip(app.handle(), &initial_settings.clip_hotkey) {
                 eprintln!("[hotkey] {err}");
                 emit_or_queue_notice(app.handle(), "error", &err, true);
             }
