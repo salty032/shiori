@@ -124,21 +124,12 @@ pub fn copy_extension_update(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct ExtensionUpdateOutcome {
-    pub bundled_version: Option<String>,
-    /// Populated only when upgrading an already-installed extension (`(from_version, to_version)`).
-    pub upgraded_from_to: Option<(String, String)>,
-}
-
 /// Best-effort sync of the bundled browser extension on startup.
-pub fn check_extension_update(paths: &AppPaths) -> ExtensionUpdateOutcome {
-    let Some(bundled) = bundled_ext_path() else {
-        return ExtensionUpdateOutcome::default();
-    };
-    let Some(bundled_ver) = read_version(&bundled) else {
-        return ExtensionUpdateOutcome::default();
-    };
+/// Does NOT notify on copy — the bridge asks the running extension to auto-reload first and
+/// only notifies if it still reports an older version after 15s (matching Electron `extension-updater.ts`).
+pub fn check_extension_update(paths: &AppPaths) -> Option<String> {
+    let bundled = bundled_ext_path()?;
+    let bundled_ver = read_version(&bundled)?;
     let installed = installed_extension_path(paths);
     let installed_ver = read_version(&installed);
 
@@ -146,23 +137,12 @@ pub fn check_extension_update(paths: &AppPaths) -> ExtensionUpdateOutcome {
         None => true,
         Some(iv) => compare_versions(&bundled_ver, iv) == Ordering::Greater,
     };
-    let mut upgraded_from_to = None;
     if needs_copy {
-        match copy_extension_update(&bundled, &installed) {
-            Ok(()) => {
-                if let Some(prev) = installed_ver {
-                    upgraded_from_to = Some((prev, bundled_ver.clone()));
-                }
-            }
-            Err(err) => {
-                eprintln!("[ext-update] sync failed (non-fatal): {err}");
-            }
+        if let Err(err) = copy_extension_update(&bundled, &installed) {
+            eprintln!("[ext-update] sync failed (non-fatal): {err}");
         }
     }
-    ExtensionUpdateOutcome {
-        bundled_version: Some(bundled_ver),
-        upgraded_from_to,
-    }
+    Some(bundled_ver)
 }
 
 #[cfg(test)]

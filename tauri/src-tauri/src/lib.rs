@@ -79,7 +79,7 @@ pub fn run() {
         .ensure_initialized()
         .expect("Failed to initialize Shiori data directory");
 
-    let ext_update = check_extension_update(&paths);
+    let bundled_ext_ver = check_extension_update(&paths);
     let settings = SettingsStore::load(paths.settings_path.clone());
     let initial_settings = settings.get();
     let db = ShioriDb::open(paths).expect("Failed to open Shiori database");
@@ -88,8 +88,7 @@ pub fn run() {
     let ffmpeg_path = resolve_ffmpeg_path();
 
     let hub = WsHub::new(&initial_settings);
-    let bridge = ExtensionBridge::new(hub.clone(), ext_update.bundled_version);
-    let ext_upgraded_from_to = ext_update.upgraded_from_to;
+    let bridge = ExtensionBridge::new(hub.clone(), bundled_ext_ver);
     let capture = CaptureCoordinator::default();
     let recorder = VideoRecorder::default();
     let hotkeys = HotkeyRegistry::default();
@@ -130,19 +129,6 @@ pub fn run() {
             }
             if let Some(win) = app.get_webview_window("main") {
                 attach_close_handler(&win, app.handle().clone());
-            }
-
-            // Notify user when an existing browser extension was upgraded on disk
-            if let Some((from_v, to_v)) = ext_upgraded_from_to {
-                let msg = match initial_settings.language {
-                    Lang::Ja => format!(
-                        "ブラウザ拡張を {from_v} → {to_v} に更新しました。ブラウザの拡張機能ページで再読み込みするまで、更新前のバージョンが動作します。"
-                    ),
-                    Lang::En => format!(
-                        "The browser extension was updated from {from_v} to {to_v}. It keeps running the old version until you reload it on your browser’s extensions page."
-                    ),
-                };
-                emit_or_queue_notice(app.handle(), "info", &msg, true);
             }
 
             // Register global capture & clip hotkeys (e.g. Alt+S, Alt+D)

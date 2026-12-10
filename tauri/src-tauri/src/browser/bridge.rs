@@ -9,7 +9,9 @@ use crate::browser::extension_updater::compare_versions;
 use crate::browser::ws_server::{
     AppToExtensionMessage, ExtensionMessage, TimecodeMessage, VideoRect, VideoSize, WsHub,
 };
+use crate::commands::AppState;
 use crate::system::window::emit_or_queue_notice;
+use crate::types::Lang;
 
 const NOTICE_SHOWN_TIMEOUT_MS: u64 = 1500;
 
@@ -55,6 +57,7 @@ struct ExtensionStateInner {
     suppress_target_updates: bool,
     reload_requested_for: Option<String>,
     reload_requested_at: Option<Instant>,
+    reload_notified: bool,
 }
 
 #[derive(Clone)]
@@ -101,12 +104,17 @@ impl ExtensionBridge {
     fn handle_timecode(&self, app: &AppHandle, msg: TimecodeMessage) {
         let now = Instant::now();
         let mut should_reload = false;
+        let mut fallback_notify: Option<(String, String)> = None;
         let version_mismatch = match (self.bundled_version.as_deref(), msg.version.as_deref()) {
             (Some(bundled), Some(running)) => {
                 compare_versions(bundled, running) == Ordering::Greater
             }
             _ => false,
         };
+        let is_busy = app
+            .try_state::<AppState>()
+            .map(|s| s.capture.is_capturing() || s.recorder.is_in_progress())
+            .unwrap_or(false);
 
         if let Ok(mut guard) = self.inner.lock() {
             if msg.focused {
@@ -141,16 +149,22 @@ impl ExtensionBridge {
                 }
             }
 
-            if version_mismatch {
-                if let Some(ref running) = msg.version {
-                    let already_requested = guard.reload_requested_for.as_deref() == Some(running.as_str());
-                    if !already_requested && !guard.suppress_target_updates {
+            if version_mismatch && !is_busy && !guard.suppress_target_updates {
+                if let (Some(running), Some(bundled)) =
+                    (msg.version.as_ref(), self.bundled_version.as_ref())
+                {
+                    if guard.reload_requested_for.as_deref() != Some(running.as_str()) {
                         guard.reload_requested_for = Some(running.clone());
                         guard.reload_requested_at = Some(now);
                         should_reload = true;
                     } else if let Some(req_at) = guard.reload_requested_at {
-                        let _grace_elapsed = now.duration_since(req_at)
-                            >= Duration::from_millis(EXTENSION_RELOAD_GRACE_MS);
+                        if now.duration_since(req_at)
+                            >= Duration::from_millis(EXTENSION_RELOAD_GRACE_MS)
+                            && !guard.reload_notified
+                        {
+                            guard.reload_notified = true;
+                            fallback_notify = Some((running.clone(), bundled.clone()));
+                        }
                     }
                 }
             }
@@ -158,6 +172,20 @@ impl ExtensionBridge {
 
         if should_reload {
             self.hub.broadcast(&AppToExtensionMessage::ReloadExtension);
+        } else if let Some((from_v, to_v)) = fallback_notify {
+            let lang = app
+                .try_state::<AppState>()
+                .map(|s| s.settings.get().language)
+                .unwrap_or(Lang::Ja);
+            let text = match lang {
+                Lang::Ja => format!(
+                    "ブラウザ拡張を {from_v} → {to_v} に更新しました。ブラウザの拡張機能ページで再読み込みするまで、更新前のバージョンが動作します。"
+                ),
+                Lang::En => format!(
+                    "The browser extension was updated from {from_v} to {to_v}. It keeps running the old version until you reload it on your browser’s extensions page."
+                ),
+            };
+            emit_or_queue_notice(app, "info", &text, true);
         }
 
         let payload = ExtensionTimecodeEvent {
