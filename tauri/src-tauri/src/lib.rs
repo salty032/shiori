@@ -1,3 +1,5 @@
+pub mod browser;
+pub mod capture;
 pub mod commands;
 pub mod db;
 pub mod media_server;
@@ -6,12 +8,22 @@ pub mod types;
 pub mod win32;
 
 use specta_typescript::Typescript;
+use tauri::Manager;
 use tauri_specta::{collect_commands, Builder};
 
+use crate::browser::bridge::ExtensionBridge;
+use crate::browser::extension_updater::check_extension_update;
+use crate::browser::ws_server::WsHub;
+use crate::capture::pipeline::CaptureCoordinator;
+use crate::capture::sweep::sweep_orphan_thumbs_if_due;
+use crate::capture::thumb::backfill_missing_thumbnails;
 use crate::commands::AppState;
 use crate::db::ShioriDb;
+use crate::system::hotkeys::HotkeyRegistry;
 use crate::system::paths::{resolve_ffmpeg_path, AppPaths};
 use crate::system::settings::SettingsStore;
+use crate::system::tray::create_tray;
+use crate::system::window::{attach_close_handler, is_quitting};
 
 pub fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new().commands(collect_commands![
@@ -38,6 +50,10 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::set_settings,
         commands::set_capture_hotkey,
         commands::set_clip_hotkey,
+        commands::get_ws_port,
+        commands::get_extension_path,
+        commands::show_extension_folder,
+        commands::repair_thumbs,
         commands::get_storage_info,
         commands::get_clip_frames,
         commands::show_in_folder,
@@ -60,32 +76,81 @@ pub fn run() {
         .ensure_initialized()
         .expect("Failed to initialize Shiori data directory");
 
+    let bundled_ext_ver = check_extension_update(&paths);
     let settings = SettingsStore::load(paths.settings_path.clone());
+    let initial_settings = settings.get();
     let db = ShioriDb::open(paths).expect("Failed to open Shiori database");
     let http_port = media_server::spawn_local_media_server(db.clone(), settings.clone())
         .expect("Failed to start media server");
     let ffmpeg_path = resolve_ffmpeg_path();
 
+    let hub = WsHub::new(&initial_settings);
+    let bridge = ExtensionBridge::new(hub.clone(), bundled_ext_ver);
+    let capture = CaptureCoordinator::default();
+    let hotkeys = HotkeyRegistry::default();
+
     let state = AppState {
-        db,
-        settings,
+        db: db.clone(),
+        settings: settings.clone(),
         http_port,
-        ffmpeg_path,
+        ffmpeg_path: ffmpeg_path.clone(),
+        bridge: bridge.clone(),
+        capture,
+        hotkeys: hotkeys.clone(),
     };
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(state)
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
             builder.mount_events(app)?;
+
+            // Start WebSocket server & extension bridge
+            hub.start();
+            bridge.start_listener(app.handle().clone());
+
+            // Create system tray & attach window close-to-tray / low-memory WebView teardown
+            if let Err(err) = create_tray(app.handle(), initial_settings.language) {
+                eprintln!("[tray] failed to create tray: {err}");
+            }
+            if let Some(win) = app.get_webview_window("main") {
+                attach_close_handler(&win, app.handle().clone());
+            }
+
+            // Register global capture hotkey (e.g. Alt+S)
+            if let Err(err) = hotkeys.register_capture(app.handle(), &initial_settings.capture_hotkey) {
+                eprintln!("[hotkey] {err}");
+            }
+
+            // Background maintenance (delayed so initial library render stays snappy)
+            let db_bg = db.clone();
+            let settings_bg = settings.clone();
+            let ffmpeg_bg = ffmpeg_path.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    backfill_missing_thumbnails(&db_bg, &settings_bg.get(), &ffmpeg_bg);
+                    sweep_orphan_thumbs_if_due(&db_bg);
+                })
+                .await;
+            });
+
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("error while building Shiori")
-        .run(|_app_handle, event| {
-            if let tauri::RunEvent::Exit = event {
+        .run(|_app_handle, event| match event {
+            tauri::RunEvent::ExitRequested { api, .. } => {
+                if !is_quitting() {
+                    // Keep Rust backend resident in system tray even when WebView2 window is destroyed
+                    api.prevent_exit();
+                }
+            }
+            tauri::RunEvent::Exit => {
                 win32::drag::cleanup_drag_temp_dir();
             }
+            _ => {}
         });
 }
 

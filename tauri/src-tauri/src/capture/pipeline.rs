@@ -1,0 +1,662 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use chrono::Local;
+use image::imageops::FilterType;
+use image::{ImageBuffer, Rgba};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::browser::bridge::{BrowserWindowRect, CaptureTimecode, ExtensionBridge};
+use crate::browser::ws_server::{AppToExtensionMessage, VideoRect, VideoSize};
+use crate::capture::thumb::{create_image_thumb, thumb_path_for};
+use crate::capture::unscale::{unscale_bilinear, UNSCALE_MAX_RESIDUAL};
+use crate::db::ShioriDb;
+use crate::system::settings::SettingsStore;
+use crate::types::{CaptureResize, Lang};
+use crate::win32::display::{
+    capture_display_gdi, display_at_point, enumerate_displays, is_video_covered, DipRect,
+    DisplayInfo,
+};
+
+const CAPTURE_TIMECODE_TIMEOUT_MS: u64 = 900;
+const CAPTURE_FALLBACK_MAX_AGE_MS: u64 = 1500;
+const FULLSCREEN_TOLERANCE_CSS_PX: f64 = 3.0;
+const UNSCALE_ASPECT_TOLERANCE: f64 = 0.01;
+const BLACK_FRAME_SAMPLE_W: u32 = 32;
+const BLACK_FRAME_SAMPLE_H: u32 = 18;
+const BLACK_FRAME_MAX_CHANNEL: u8 = 6;
+const BLACK_FRAME_RENOTIFY_SECS: u64 = 300;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CropRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub inset: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureDoneEvent {
+    pub id: Option<i64>,
+    pub image_path: String,
+}
+
+#[derive(Clone)]
+pub struct CaptureCoordinator {
+    is_capturing: Arc<AtomicBool>,
+    last_black_notice: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Default for CaptureCoordinator {
+    fn default() -> Self {
+        Self {
+            is_capturing: Arc::new(AtomicBool::new(false)),
+            last_black_notice: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+impl CaptureCoordinator {
+    pub fn is_capturing(&self) -> bool {
+        self.is_capturing.load(Ordering::SeqCst)
+    }
+
+    pub fn trigger_still_capture(
+        &self,
+        app: AppHandle,
+        db: ShioriDb,
+        settings: SettingsStore,
+        bridge: ExtensionBridge,
+    ) {
+        let coord = self.clone();
+        tauri::async_runtime::spawn(async move {
+            coord.run_still_capture(app, db, settings, bridge).await;
+        });
+    }
+
+    async fn run_still_capture(
+        &self,
+        app: AppHandle,
+        db: ShioriDb,
+        settings_store: SettingsStore,
+        bridge: ExtensionBridge,
+    ) {
+        // Do not capture when Shiori's own window is focused
+        if let Some(win) = app.get_webview_window("main") {
+            if win.is_focused().unwrap_or(false) {
+                return;
+            }
+        }
+
+        if self
+            .is_capturing
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+
+        struct LockGuard {
+            flag: Arc<AtomicBool>,
+            released: bool,
+        }
+        impl LockGuard {
+            fn release(&mut self) {
+                if !self.released {
+                    self.released = true;
+                    self.flag.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+        impl Drop for LockGuard {
+            fn drop(&mut self) {
+                self.release();
+            }
+        }
+
+        struct PostCaptureGuard {
+            bridge: ExtensionBridge,
+            sent: bool,
+        }
+        impl PostCaptureGuard {
+            fn fire(&mut self) {
+                if !self.sent {
+                    self.sent = true;
+                    self.bridge.hub().broadcast(&AppToExtensionMessage::PostCapture {
+                        immediate: None,
+                    });
+                }
+            }
+        }
+        impl Drop for PostCaptureGuard {
+            fn drop(&mut self) {
+                self.fire();
+            }
+        }
+
+        let mut lock = LockGuard {
+            flag: self.is_capturing.clone(),
+            released: false,
+        };
+        let settings = settings_store.get();
+        let lang = settings.language;
+
+        // 1. Hide player UI and request fresh timecode from browser extension
+        let latest = bridge
+            .request_preferred_timecode(CAPTURE_TIMECODE_TIMEOUT_MS)
+            .await;
+        let mut post_guard = PostCaptureGuard {
+            bridge: bridge.clone(),
+            sent: false,
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let source_video_size: Option<VideoSize> = latest.as_ref().and_then(|m| m.video_size);
+        if let Some(ref msg) = latest {
+            bridge.set_last_timecode(CaptureTimecode {
+                title: msg.title.clone(),
+                current_time: msg.current_time,
+                url: msg.url.clone(),
+                video_size: msg.video_size,
+            });
+        }
+
+        let (tc_opt, tc_age, browser_win_opt, video_rect_opt, browser_fs) =
+            bridge.snapshot_target();
+        let has_fresh_tc = latest.is_some()
+            || tc_age
+                .map(|a| a <= Duration::from_millis(CAPTURE_FALLBACK_MAX_AGE_MS))
+                .unwrap_or(false);
+        let can_capture = browser_win_opt.is_some()
+            && video_rect_opt
+                .map(|r| r.width > 10.0 && r.height > 10.0)
+                .unwrap_or(false);
+
+        if tc_opt.is_none() || !has_fresh_tc || !can_capture {
+            bridge.send_browser_notice(
+                "warning",
+                match lang {
+                    Lang::Ja => "撮影できる動画が見つかりませんでした",
+                    Lang::En => "No active video target found to capture",
+                },
+            );
+            return;
+        }
+        let tc = tc_opt.unwrap();
+        let browser_win = browser_win_opt.unwrap();
+        let video_rect = video_rect_opt.unwrap();
+
+        // 2. Display resolution & occlusion check
+        let displays = enumerate_displays();
+        let center_x = browser_win.left + browser_win.width / 2.0;
+        let center_y = browser_win.top + browser_win.height / 2.0;
+        let Some(&display) = display_at_point(&displays, center_x, center_y) else {
+            bridge.send_browser_notice(
+                "error",
+                match lang {
+                    Lang::Ja => "モニター情報を取得できませんでした",
+                    Lang::En => "Could not resolve target display",
+                },
+            );
+            return;
+        };
+
+        if let Some(dip_crop) = compute_video_crop(
+            browser_win,
+            video_rect,
+            browser_fs,
+            display.dip.width.round().max(1.0) as u32,
+            display.dip.height.round().max(1.0) as u32,
+            display,
+        ) {
+            let video_dip = DipRect {
+                x: display.dip.x + f64::from(dip_crop.x),
+                y: display.dip.y + f64::from(dip_crop.y),
+                width: f64::from(dip_crop.w),
+                height: f64::from(dip_crop.h),
+            };
+            let browser_dip = DipRect {
+                x: browser_win.left,
+                y: browser_win.top,
+                width: browser_win.width,
+                height: browser_win.height,
+            };
+            if is_video_covered(&displays, video_dip, browser_dip) == Some(true) {
+                bridge.send_browser_notice(
+                    "warning",
+                    match lang {
+                        Lang::Ja => "動画の上に別のウィンドウが重なっているため中止しました",
+                        Lang::En => "Capture aborted: another window is covering the video",
+                    },
+                );
+                return;
+            }
+        }
+
+        // 3. Check custom capture root reachability before capturing
+        if let Some(ref custom_root) = settings.capture_root {
+            if !PathBuf::from(custom_root).is_dir() {
+                bridge.send_browser_notice(
+                    "error",
+                    match lang {
+                        Lang::Ja => "保存先フォルダが見つかりません",
+                        Lang::En => "Capture folder is not reachable",
+                    },
+                );
+                return;
+            }
+        }
+
+        // 4. BitBlt capture (~15-20ms) and immediately restore browser player UI
+        let phys = display.physical;
+        let captured = match tauri::async_runtime::spawn_blocking(move || capture_display_gdi(phys))
+            .await
+        {
+            Ok(Ok(bmp)) => bmp,
+            _ => {
+                bridge.send_browser_notice(
+                    "error",
+                    match lang {
+                        Lang::Ja => "画面のキャプチャに失敗しました",
+                        Lang::En => "Failed to capture screen",
+                    },
+                );
+                return;
+            }
+        };
+        post_guard.fire();
+
+        // 5. Crop video region
+        let Some(crop) = compute_video_crop(
+            browser_win,
+            video_rect,
+            browser_fs,
+            captured.width,
+            captured.height,
+            display,
+        ) else {
+            bridge.send_browser_notice(
+                "error",
+                match lang {
+                    Lang::Ja => "動画の切り出し領域が不正です",
+                    Lang::En => "Invalid video crop region",
+                },
+            );
+            return;
+        };
+
+        // Release capture lock now so rapid consecutive presses are accepted cleanly
+        lock.release();
+
+        // 6. Crop, black-frame check, unscale/resize, write PNG + thumbnail, insert DB
+        let resize_mode = settings.capture_resize;
+        let active_capture_dir = db.paths.active_capture_dir(&settings);
+        let db_clone = db.clone();
+        let coord_clone = self.clone();
+        let bridge_clone = bridge.clone();
+        let notify_saved = settings.capture_notify;
+
+        let save_res = tauri::async_runtime::spawn_blocking(move || -> Result<(i64, PathBuf), String> {
+            let cropped_bgra = crop_bgra(&captured.bgra, captured.width, crop);
+            if is_likely_black_frame(&cropped_bgra, crop.w, crop.h) {
+                let should_warn = coord_clone
+                    .last_black_notice
+                    .lock()
+                    .map(|mut g| {
+                        let now = Instant::now();
+                        let ok = g
+                            .map(|prev| now.duration_since(prev) >= Duration::from_secs(BLACK_FRAME_RENOTIFY_SECS))
+                            .unwrap_or(true);
+                        if ok {
+                            *g = Some(now);
+                        }
+                        ok
+                    })
+                    .unwrap_or(false);
+                if should_warn {
+                    bridge_clone.send_browser_notice(
+                        "warning",
+                        match lang {
+                            Lang::Ja => "画面が真っ黒に撮影されました。ブラウザのハードウェアアクセラレーションをオフにしてください。",
+                            Lang::En => "Captured image appears black. Please disable hardware acceleration in your browser.",
+                        },
+                    );
+                }
+            }
+
+            let source_h = source_video_size.map(|s| s.height.round() as u32);
+            let limit = resolve_capture_height_limit(resize_mode, source_h);
+            let (final_bgra, final_w, final_h) = match limit {
+                Some(h_lim) if crop.h > h_lim => {
+                    shrink_capture_bgra(&cropped_bgra, crop.w, crop.h, h_lim, crop.inset, source_video_size)
+                }
+                _ => (cropped_bgra, crop.w, crop.h),
+            };
+
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let ym = Local::now().format("%Y-%m").to_string();
+            let sub_dir = active_capture_dir.join(ym);
+            std::fs::create_dir_all(&sub_dir).map_err(|e| e.to_string())?;
+            let filename = format!("cap_{now_ms}_{}.png", uuid::Uuid::new_v4());
+            let filepath = sub_dir.join(filename);
+
+            save_bgra_as_png(&final_bgra, final_w, final_h, &filepath)?;
+
+            let thumb_path = thumb_path_for(&db_clone.paths, &filepath, ".jpg");
+            let thumb_ok = create_image_thumb(&filepath, &thumb_path).is_ok();
+            let thumb_str = if thumb_ok {
+                Some(thumb_path.to_string_lossy().to_string())
+            } else {
+                None
+            };
+
+            let title_opt = if tc.title.trim().is_empty() {
+                None
+            } else {
+                Some(tc.title.as_str())
+            };
+
+            match db_clone.insert_image(
+                &filepath.to_string_lossy(),
+                now_ms,
+                title_opt,
+                tc.current_time,
+                tc.url.as_deref(),
+                Some(final_w as i32),
+                Some(final_h as i32),
+                "image",
+                thumb_str.as_deref(),
+            ) {
+                Ok(id) => Ok((id, filepath)),
+                Err(err) => {
+                    let _ = std::fs::remove_file(&filepath);
+                    if thumb_ok {
+                        let _ = std::fs::remove_file(&thumb_path);
+                    }
+                    Err(err)
+                }
+            }
+        })
+        .await;
+
+        match save_res {
+            Ok(Ok((id, filepath))) => {
+                let _ = app.emit(
+                    "shiori://capture",
+                    CaptureDoneEvent {
+                        id: Some(id),
+                        image_path: filepath.to_string_lossy().to_string(),
+                    },
+                );
+                if notify_saved {
+                    bridge.send_browser_notice(
+                        "success",
+                        match lang {
+                            Lang::Ja => "保存しました",
+                            Lang::En => "Saved",
+                        },
+                    );
+                }
+            }
+            Ok(Err(err)) => {
+                eprintln!("[capture] save failed: {err}");
+                bridge.send_browser_notice(
+                    "error",
+                    match lang {
+                        Lang::Ja => "キャプチャの保存に失敗しました",
+                        Lang::En => "Failed to save capture",
+                    },
+                );
+            }
+            Err(err) => {
+                eprintln!("[capture] worker panicked: {err}");
+            }
+        }
+    }
+}
+
+pub fn resolve_capture_height_limit(mode: CaptureResize, source_height: Option<u32>) -> Option<u32> {
+    if mode == CaptureResize::Screen {
+        return None;
+    }
+    let by_mode = match mode {
+        CaptureResize::Fhd => Some(1080),
+        CaptureResize::Hd => Some(720),
+        CaptureResize::Source | CaptureResize::Screen => None,
+    };
+    match source_height.filter(|&h| h > 0) {
+        None => by_mode,
+        Some(sh) => Some(by_mode.map_or(sh, |m| m.min(sh))),
+    }
+}
+
+/// Exact port of `computeVideoCrop` in `app/src/main/capture/capture.ts`.
+pub fn compute_video_crop(
+    browser: BrowserWindowRect,
+    video: VideoRect,
+    browser_fullscreen: bool,
+    frame_w: u32,
+    frame_h: u32,
+    display: DisplayInfo,
+) -> Option<CropRect> {
+    if display.dip.width <= 0.0 || frame_w == 0 || frame_h == 0 {
+        return None;
+    }
+    let screenshot_dpr = f64::from(frame_w) / display.dip.width;
+
+    let origin_x = if browser_fullscreen {
+        display.dip.x
+    } else {
+        browser.left.max(display.dip.x)
+    };
+    let origin_y = if browser_fullscreen {
+        display.dip.y
+    } else {
+        browser.top.max(display.dip.y)
+    };
+
+    let raw_chrome_x = browser.width - browser.inner_width;
+    let dwm_resize_border = 8.0;
+    let frame_past_edge = browser.left < display.dip.x || browser.top < display.dip.y;
+    let is_vertical_tabs = raw_chrome_x >= 40.0;
+    let frame_border = if frame_past_edge {
+        0.0
+    } else if is_vertical_tabs {
+        dwm_resize_border
+    } else {
+        (raw_chrome_x / 2.0).round().max(0.0)
+    };
+    let chrome_x = if is_vertical_tabs {
+        raw_chrome_x - frame_border
+    } else {
+        frame_border
+    };
+    let chrome_h = browser.height - browser.inner_height - frame_border;
+
+    let fills_viewport = video.left <= FULLSCREEN_TOLERANCE_CSS_PX
+        && video.top <= FULLSCREEN_TOLERANCE_CSS_PX
+        && video.left + video.width >= browser.inner_width - FULLSCREEN_TOLERANCE_CSS_PX
+        && video.top + video.height >= browser.inner_height - FULLSCREEN_TOLERANCE_CSS_PX;
+
+    let adj_vt = if fills_viewport { 0.0 } else { video.top.max(0.0) };
+    let adj_vl = if fills_viewport { 0.0 } else { video.left.max(0.0) };
+    let adj_vh = if fills_viewport {
+        browser.inner_height
+    } else {
+        ((video.top + video.height).min(browser.inner_height) - adj_vt).max(1.0)
+    };
+    let adj_vw = if fills_viewport {
+        browser.inner_width
+    } else {
+        ((video.left + video.width).min(browser.inner_width) - adj_vl).max(1.0)
+    };
+
+    let is_fullscreen =
+        browser_fullscreen || (fills_viewport && chrome_h <= FULLSCREEN_TOLERANCE_CSS_PX);
+    let effective_chrome_h = if is_fullscreen { 0.0 } else { chrome_h };
+    let effective_chrome_x = if is_fullscreen { 0.0 } else { chrome_x };
+    let inset_px = if is_fullscreen {
+        0i32
+    } else {
+        (screenshot_dpr.ceil() as i32).max(1)
+    };
+
+    let crop_x = ((origin_x + effective_chrome_x + adj_vl - display.dip.x) * screenshot_dpr).round()
+        as i32;
+    let crop_y = ((origin_y + effective_chrome_h + adj_vt - display.dip.y) * screenshot_dpr).round()
+        as i32;
+    let crop_w = (adj_vw * screenshot_dpr).round() as i32;
+    let crop_h = (adj_vh * screenshot_dpr).round() as i32;
+
+    let x = (crop_x + inset_px).max(0);
+    let y = (crop_y + inset_px).max(0);
+    let w = (crop_x + crop_w - inset_px).min(frame_w as i32) - x;
+    let h = (crop_y + crop_h - inset_px).min(frame_h as i32) - y;
+
+    if w <= 10 || h <= 10 {
+        return None;
+    }
+
+    Some(CropRect {
+        x: x as u32,
+        y: y as u32,
+        w: w as u32,
+        h: h as u32,
+        inset: inset_px.max(0) as u32,
+    })
+}
+
+fn crop_bgra(src: &[u8], src_w: u32, crop: CropRect) -> Vec<u8> {
+    let mut out = vec![0u8; (crop.w as usize) * (crop.h as usize) * 4];
+    let row_bytes = (crop.w as usize) * 4;
+    for r in 0..crop.h {
+        let src_off = (((crop.y + r) as usize) * (src_w as usize) + (crop.x as usize)) * 4;
+        let dst_off = (r as usize) * row_bytes;
+        out[dst_off..dst_off + row_bytes].copy_from_slice(&src[src_off..src_off + row_bytes]);
+    }
+    out
+}
+
+fn bgra_to_rgba_image(bgra: &[u8], w: u32, h: u32) -> ImageBuffer<Rgba<u8>, Vec<u8>> {
+    let mut rgba = vec![0u8; bgra.len()];
+    for (dst, src) in rgba.chunks_exact_mut(4).zip(bgra.chunks_exact(4)) {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = 255;
+    }
+    ImageBuffer::from_raw(w, h, rgba).expect("buffer matches dimensions")
+}
+
+fn is_likely_black_frame(bgra: &[u8], w: u32, h: u32) -> bool {
+    if w == 0 || h == 0 || bgra.len() < 4 {
+        return false;
+    }
+    let img = bgra_to_rgba_image(bgra, w, h);
+    let sample = image::imageops::resize(
+        &img,
+        BLACK_FRAME_SAMPLE_W,
+        BLACK_FRAME_SAMPLE_H,
+        FilterType::Triangle,
+    );
+    for px in sample.pixels() {
+        if px[0] > BLACK_FRAME_MAX_CHANNEL
+            || px[1] > BLACK_FRAME_MAX_CHANNEL
+            || px[2] > BLACK_FRAME_MAX_CHANNEL
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn shrink_capture_bgra(
+    bgra: &[u8],
+    cw: u32,
+    ch: u32,
+    limit_h: u32,
+    inset: u32,
+    source_size: Option<VideoSize>,
+) -> (Vec<u8>, u32, u32) {
+    if let Some(src) = source_size {
+        let sw = src.width.round() as u32;
+        let sh = src.height.round() as u32;
+        if sh == limit_h && sw >= 2 && sh >= 2 {
+            let shown_aspect = f64::from(cw + 2 * inset) / f64::from(ch + 2 * inset);
+            let src_aspect = f64::from(sw) / f64::from(sh);
+            if (shown_aspect / src_aspect - 1.0).abs() <= UNSCALE_ASPECT_TOLERANCE {
+                if let Some(res) = unscale_bilinear(
+                    bgra,
+                    cw as usize,
+                    ch as usize,
+                    sw as usize,
+                    sh as usize,
+                    inset as usize,
+                ) {
+                    if res.residual <= UNSCALE_MAX_RESIDUAL {
+                        return (res.bgra, sw, sh);
+                    }
+                }
+            }
+        }
+    }
+
+    let target_w = ((u64::from(cw) * u64::from(limit_h)) as f64 / f64::from(ch))
+        .round()
+        .max(1.0) as u32;
+    let img = bgra_to_rgba_image(bgra, cw, ch);
+    let resized = image::imageops::resize(&img, target_w, limit_h, FilterType::Lanczos3);
+    let mut out_bgra = vec![0u8; (target_w as usize) * (limit_h as usize) * 4];
+    for (dst, src) in out_bgra.chunks_exact_mut(4).zip(resized.as_raw().chunks_exact(4)) {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = 255;
+    }
+    (out_bgra, target_w, limit_h)
+}
+
+fn save_bgra_as_png(bgra: &[u8], w: u32, h: u32, path: &PathBuf) -> Result<(), String> {
+    let img = bgra_to_rgba_image(bgra, w, h);
+    img.save(path)
+        .map_err(|e| format!("Failed to save PNG {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win32::display::PhysicalRect;
+
+    #[test]
+    fn resolves_capture_height_limits_identically() {
+        assert_eq!(resolve_capture_height_limit(CaptureResize::Screen, Some(1080)), None);
+        assert_eq!(resolve_capture_height_limit(CaptureResize::Source, Some(1080)), Some(1080));
+        assert_eq!(resolve_capture_height_limit(CaptureResize::Source, None), None);
+        assert_eq!(resolve_capture_height_limit(CaptureResize::Fhd, Some(720)), Some(720));
+        assert_eq!(resolve_capture_height_limit(CaptureResize::Hd, Some(1080)), Some(720));
+    }
+
+    #[test]
+    fn computes_fullscreen_crop_without_inset() {
+        let disp = DisplayInfo {
+            physical: PhysicalRect { x: 0, y: 0, width: 3840, height: 2160 },
+            dip: DipRect { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 },
+            scale_factor: 2.0,
+        };
+        let win = BrowserWindowRect {
+            left: 0.0, top: 0.0, width: 1920.0, height: 1080.0,
+            inner_width: 1920.0, inner_height: 1080.0,
+        };
+        let vr = VideoRect { left: 0.0, top: 0.0, width: 1920.0, height: 1080.0 };
+        let crop = compute_video_crop(win, vr, true, 3840, 2160, disp).unwrap();
+        assert_eq!(crop, CropRect { x: 0, y: 0, w: 3840, h: 2160, inset: 0 });
+    }
+}

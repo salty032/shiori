@@ -1,9 +1,12 @@
+import { listen } from '@tauri-apps/api/event'
 import { commands, type BootInfo_Serialize, type SettingsPatch } from './bindings'
 import type { ShioriApi } from '../../app/src/shared/api'
 import type { FrameQuality, VideoApi } from '../../app/src/shared/api.video'
 import type {
   AppNotice,
+  CaptureData,
   DeleteImageResult,
+  ExtensionTimecode,
   ImageListRequest,
   ImageQuery,
   ImageTag,
@@ -25,6 +28,14 @@ function channel<T>(): {
       }
     },
   }
+}
+
+function tauriEventChannel<T>(eventName: string): (cb: (data: T) => void) => () => void {
+  const ch = channel<T>()
+  void listen<T>(eventName, (ev) => {
+    ch.emit(ev.payload)
+  })
+  return ch.on
 }
 
 function toSettingsPatch(patch: Partial<Settings>): SettingsPatch {
@@ -51,8 +62,15 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
   )
 
   const notice = channel<AppNotice>()
+  void listen<AppNotice>('shiori://app-notice', (ev) => {
+    notice.emit(ev.payload)
+  })
   const dragTruncated = channel<{ requested: number; copied: number }>()
   const noop = channel<never>()
+
+  const onCapture = tauriEventChannel<CaptureData>('shiori://capture')
+  const onExtensionTimecode = tauriEventChannel<ExtensionTimecode>('shiori://extension-timecode')
+  const onOpenSettingsRaw = tauriEventChannel<unknown>('shiori://open-settings')
 
   function pendingMilestoneNotice(action: string, milestone: string): void {
     notice.emit({
@@ -125,7 +143,7 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
     },
     getTimelineStrip: async () => null,
 
-    // ── 設定・ストレージ ──
+    // ── 設定・拡張・サムネ修復・ストレージ ──
     getSettings: () => commands.getSettings(),
     setSettings: async (patch: Partial<Settings>) => {
       await commands.setSettings(toSettingsPatch(patch))
@@ -134,8 +152,12 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
     setClipHotkey: (hotkey: string) => commands.setClipHotkey(hotkey),
     getStorageInfo: () => commands.getStorageInfo(),
     getAppVersion: async () => boot.appVersion,
-    getExtensionPath: async () => boot.dataDir,
-    getWsPort: async () => null,
+    getExtensionPath: () => commands.getExtensionPath(),
+    showExtensionFolder: async () => {
+      await commands.showExtensionFolder()
+    },
+    getWsPort: () => commands.getWsPort(),
+    imagesRepairThumbs: () => commands.repairThumbs(),
     getStartup: async () => false,
     setStartup: async () => pendingMilestoneNotice('自動起動設定', 'M6'),
 
@@ -162,17 +184,12 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
         })
     },
 
-    // ── M2〜M6 で順次実装する撮影・録画・書き出し・AI コマンド ──
+    // ── M3〜M6 で順次実装する録画・編集・書き出し・AI コマンド ──
     exportImages: async () => {
       pendingMilestoneNotice('書き出し', 'M4')
       return { canceled: true }
     },
     imagesExportCancel: async () => {},
-    imagesRepairThumbs: async () => {
-      pendingMilestoneNotice('サムネ修復', 'M2')
-      return { repaired: 0, failed: 0 }
-    },
-    showExtensionFolder: async () => pendingMilestoneNotice('拡張フォルダ', 'M2'),
     chooseCaptureRoot: async () => {
       pendingMilestoneNotice('保存先変更', 'M4')
       return { ok: false, reason: 'canceled' }
@@ -220,10 +237,10 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
     // ── Push チャンネル ──
     onAppNotice: notice.on,
     onImagesDragTruncated: dragTruncated.on,
-    onCapture: noop.on,
-    onOpenSettings: noop.on,
+    onCapture,
+    onOpenSettings: (cb) => onOpenSettingsRaw(() => cb()),
+    onExtensionTimecode,
     onWhatsNew: noop.on,
-    onExtensionTimecode: noop.on,
     onExportProgress: noop.on,
     onShareImportProgress: noop.on,
     onTaggerDone: noop.on,

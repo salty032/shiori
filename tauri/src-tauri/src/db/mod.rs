@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, Row};
 
-use crate::db::normalize::{build_search_text, search_terms};
+use crate::db::normalize::{build_search_text, search_terms, url_host};
 use crate::db::schema::init_database;
 use crate::db::timesheet::sanitize_timesheet_json;
 use crate::system::paths::AppPaths;
@@ -318,6 +318,106 @@ impl ShioriDb {
             Some(r) => Ok(Some(r.map_err(|e| e.to_string())?)),
             None => Ok(None),
         }
+    }
+
+    pub fn insert_image(
+        &self,
+        filepath: &str,
+        captured_at: i64,
+        title: Option<&str>,
+        current_time: Option<f64>,
+        url: Option<&str>,
+        width: Option<i32>,
+        height: Option<i32>,
+        media_type: &str,
+        thumb_path: Option<&str>,
+    ) -> Result<i64, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let host = url.and_then(url_host);
+        let search_text = build_search_text(title, None);
+        conn.execute(
+            "INSERT INTO images (filepath, captured_at, original_captured_at, title, current_time, url, width, height, memo, media_type, duration, fps, thumb_path, host, source, search_text)
+             VALUES (?, ?, NULL, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?, ?, 'capture', ?)",
+            params![
+                filepath,
+                captured_at,
+                title,
+                current_time,
+                url,
+                width,
+                height,
+                media_type,
+                thumb_path,
+                host,
+                search_text
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_images_missing_thumb(&self) -> Result<Vec<(i64, String, Option<String>)>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, filepath, media_type FROM images
+                 WHERE thumb_path IS NULL
+                 ORDER BY captured_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_images_for_thumb_check(
+        &self,
+    ) -> Result<Vec<(i64, String, Option<String>, Option<String>)>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, filepath, thumb_path, media_type FROM images
+                 ORDER BY captured_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_thumb_path(&self, id: i64, thumb_path: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE images SET thumb_path = ? WHERE id = ?",
+            params![thumb_path, id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_referenced_paths(&self) -> Result<Vec<(String, Option<String>)>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT filepath, thumb_path FROM images")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
     }
 
     pub fn update_image_title(&self, id: i64, raw_title: &str) -> Result<(), String> {

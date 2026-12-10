@@ -401,11 +401,7 @@ fn parse_extension_ids(val: Option<&Value>) -> Vec<String> {
 }
 
 fn normalize_hotkey(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 {
-        return None;
-    }
-    Some(trimmed.to_string())
+    crate::browser::hotkey::normalize_capture_hotkey(raw)
 }
 
 #[cfg(test)]

@@ -29,6 +29,10 @@ export const commands = {
 	setSettings: (patch: SettingsPatch_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<Settings_Serialize>("set_settings", { patch }, options),
 	setCaptureHotkey: (hotkey: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("set_capture_hotkey", { hotkey }, options),
 	setClipHotkey: (hotkey: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("set_clip_hotkey", { hotkey }, options),
+	getWsPort: (options?: InvokeOptions) => __TAURI_INVOKE<number | null>("get_ws_port", undefined, options),
+	getExtensionPath: (options?: InvokeOptions) => __TAURI_INVOKE<string>("get_extension_path", undefined, options),
+	showExtensionFolder: (options?: InvokeOptions) => __TAURI_INVOKE<null>("show_extension_folder", undefined, options),
+	repairThumbs: (options?: InvokeOptions) => __TAURI_INVOKE<RepairThumbsResult>("repair_thumbs", undefined, options),
 	getStorageInfo: (options?: InvokeOptions) => __TAURI_INVOKE<StorageInfo>("get_storage_info", undefined, options),
 	getClipFrames: (imageId: number, options?: InvokeOptions) => __TAURI_INVOKE<ClipFrames_Serialize>("get_clip_frames", { imageId }, options),
 	showInFolder: (imageId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("show_in_folder", { imageId }, options),
@@ -281,6 +285,11 @@ export type ImageTagsEntry = {
 export type Lang = "ja" | "en";
 
 export type MediaType = "image" | "video";
+
+export type RepairThumbsResult = {
+	repaired: number,
+	failed: number,
+};
 
 export type Settings = Settings_Serialize | Settings_Deserialize;
 

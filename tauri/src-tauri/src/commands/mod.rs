@@ -5,13 +5,20 @@ use std::sync::mpsc;
 
 use tauri::{AppHandle, State};
 
+use crate::browser::bridge::ExtensionBridge;
+use crate::browser::extension_updater::installed_extension_path;
+use crate::browser::hotkey::normalize_capture_hotkey;
+use crate::capture::pipeline::CaptureCoordinator;
+use crate::capture::thumb::repair_all_thumbnails;
 use crate::db::ShioriDb;
+use crate::system::hotkeys::HotkeyRegistry;
 use crate::system::settings::SettingsStore;
 use crate::system::storage::collect_storage_info;
+use crate::system::tray::rebuild_tray_menu;
 use crate::types::{
     BootInfo, ClipFrames, DeleteImageOutcome, DragResult, ImageListRequest, ImageQuery, ImageRow,
-    ImageTag, ImageTagSource, ImageTagsEntry, JsInt, Settings, SettingsPatch, StorageInfo,
-    TagWithCount,
+    ImageTag, ImageTagSource, ImageTagsEntry, JsInt, RepairThumbsResult, Settings, SettingsPatch,
+    StorageInfo, TagWithCount,
 };
 use crate::win32::drag::{open_external_url, run_win32_file_drag, stage_drag_files};
 
@@ -22,6 +29,9 @@ pub struct AppState {
     pub settings: SettingsStore,
     pub http_port: u16,
     pub ffmpeg_path: PathBuf,
+    pub bridge: ExtensionBridge,
+    pub capture: CaptureCoordinator,
+    pub hotkeys: HotkeyRegistry,
 }
 
 #[tauri::command]
@@ -263,7 +273,7 @@ pub fn remove_tag_from_all(state: State<'_, AppState>, tag_name: String) -> Resu
     state.db.remove_tag_from_all(&tag_name)
 }
 
-// ── Settings & Storage ──
+// ── Settings, Storage, Extension & Thumbnails ──
 
 #[tauri::command]
 pub fn get_settings(state: State<'_, AppState>) -> Result<Settings, String> {
@@ -272,20 +282,75 @@ pub fn get_settings(state: State<'_, AppState>) -> Result<Settings, String> {
 
 #[tauri::command]
 pub fn set_settings(
+    app: AppHandle,
     state: State<'_, AppState>,
     patch: SettingsPatch,
 ) -> Result<Settings, String> {
-    state.settings.apply_patch(patch)
+    let prev_lang = state.settings.get().language;
+    let updated = state.settings.apply_patch(patch)?;
+    if updated.language != prev_lang {
+        rebuild_tray_menu(&app, updated.language);
+    }
+    state.bridge.hub().update_settings(&updated);
+    Ok(updated)
 }
 
 #[tauri::command]
-pub fn set_capture_hotkey(state: State<'_, AppState>, hotkey: String) -> Result<bool, String> {
-    state.settings.set_capture_hotkey(&hotkey)
+pub fn set_capture_hotkey(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    hotkey: String,
+) -> Result<bool, String> {
+    let Some(normalized) = normalize_capture_hotkey(&hotkey) else {
+        return Ok(false);
+    };
+    if state.hotkeys.change_capture(&app, &normalized).is_err() {
+        return Ok(false);
+    }
+    let ok = state.settings.set_capture_hotkey(&normalized)?;
+    if ok {
+        state.bridge.hub().update_settings(&state.settings.get());
+    }
+    Ok(ok)
 }
 
 #[tauri::command]
 pub fn set_clip_hotkey(state: State<'_, AppState>, hotkey: String) -> Result<bool, String> {
     state.settings.set_clip_hotkey(&hotkey)
+}
+
+#[tauri::command]
+pub fn get_ws_port(state: State<'_, AppState>) -> Option<u16> {
+    state.bridge.hub().active_port()
+}
+
+#[tauri::command]
+pub fn get_extension_path(state: State<'_, AppState>) -> String {
+    installed_extension_path(&state.db.paths)
+        .to_string_lossy()
+        .to_string()
+}
+
+#[tauri::command]
+pub fn show_extension_folder(state: State<'_, AppState>) -> Result<(), String> {
+    let ext_dir = installed_extension_path(&state.db.paths);
+    let manifest = ext_dir.join("manifest.json");
+    let target = if manifest.is_file() { manifest } else { ext_dir };
+    Command::new("explorer.exe")
+        .arg(format!("/select,{}", target.to_string_lossy()))
+        .spawn()
+        .map_err(|e| format!("エクスプローラー起動失敗: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn repair_thumbs(state: State<'_, AppState>) -> Result<RepairThumbsResult, String> {
+    let db = state.db.clone();
+    let settings = state.settings.get();
+    let ffmpeg = state.ffmpeg_path.clone();
+    tauri::async_runtime::spawn_blocking(move || repair_all_thumbnails(&db, &settings, &ffmpeg))
+        .await
+        .map_err(|e| format!("Thumbnail repair task failed: {e}"))?
 }
 
 #[tauri::command]

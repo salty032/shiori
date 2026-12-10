@@ -308,6 +308,13 @@ pub struct DragResult {
     pub copied: i32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairThumbsResult {
+    pub repaired: i32,
+    pub failed: i32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "lowercase")]
 pub enum SettingsLoadProblem {

@@ -1,0 +1,264 @@
+use std::cmp::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter};
+
+use crate::browser::extension_updater::compare_versions;
+use crate::browser::ws_server::{
+    AppToExtensionMessage, ExtensionMessage, TimecodeMessage, VideoRect, VideoSize, WsHub,
+};
+
+pub const UNFOCUSED_GRACE_MS: u64 = 100;
+const FOCUSED_PREFERENCE_WINDOW_MS: u64 = 30_000;
+const EXTENSION_RELOAD_GRACE_MS: u64 = 15_000;
+
+#[derive(Debug, Clone, Copy)]
+pub struct BrowserWindowRect {
+    pub left: f64,
+    pub top: f64,
+    pub width: f64,
+    pub height: f64,
+    pub inner_width: f64,
+    pub inner_height: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct CaptureTimecode {
+    pub title: String,
+    pub current_time: Option<f64>,
+    pub url: Option<String>,
+    pub video_size: Option<VideoSize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionTimecodeEvent {
+    pub title: String,
+    pub current_time: Option<f64>,
+    pub url: Option<String>,
+    pub version_mismatch: bool,
+}
+
+#[derive(Default)]
+struct ExtensionStateInner {
+    last_timecode: Option<CaptureTimecode>,
+    last_timecode_at: Option<Instant>,
+    last_focused_at: Option<Instant>,
+    browser_window: Option<BrowserWindowRect>,
+    video_rect: Option<VideoRect>,
+    browser_fullscreen: bool,
+    suppress_target_updates: bool,
+    reload_requested_for: Option<String>,
+    reload_requested_at: Option<Instant>,
+}
+
+#[derive(Clone)]
+pub struct ExtensionBridge {
+    hub: WsHub,
+    bundled_version: Option<String>,
+    inner: Arc<Mutex<ExtensionStateInner>>,
+}
+
+impl ExtensionBridge {
+    pub fn new(hub: WsHub, bundled_version: Option<String>) -> Self {
+        Self {
+            hub,
+            bundled_version,
+            inner: Arc::new(Mutex::new(ExtensionStateInner::default())),
+        }
+    }
+
+    pub fn hub(&self) -> &WsHub {
+        &self.hub
+    }
+
+    pub fn start_listener(&self, app: AppHandle) {
+        let mut rx = self.hub.subscribe();
+        let bridge = self.clone();
+
+        tauri::async_runtime::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(ExtensionMessage::Timecode(tc)) => {
+                        bridge.handle_timecode(&app, tc);
+                    }
+                    Ok(ExtensionMessage::PlayerUiMissing { host }) => {
+                        eprintln!("[ext-diag] player UI missing on host: {host}");
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+
+    fn handle_timecode(&self, app: &AppHandle, msg: TimecodeMessage) {
+        let now = Instant::now();
+        let mut should_reload = false;
+        let version_mismatch = match (self.bundled_version.as_deref(), msg.version.as_deref()) {
+            (Some(bundled), Some(running)) => {
+                compare_versions(bundled, running) == Ordering::Greater
+            }
+            _ => false,
+        };
+
+        if let Ok(mut guard) = self.inner.lock() {
+            if msg.focused {
+                guard.last_focused_at = Some(now);
+            }
+            let accept = msg.focused
+                || guard
+                    .last_focused_at
+                    .map(|t| now.duration_since(t) > Duration::from_millis(FOCUSED_PREFERENCE_WINDOW_MS))
+                    .unwrap_or(true);
+
+            if accept {
+                guard.last_timecode = Some(CaptureTimecode {
+                    title: msg.title.clone(),
+                    current_time: msg.current_time,
+                    url: msg.url.clone(),
+                    video_size: msg.video_size,
+                });
+                guard.last_timecode_at = Some(now);
+
+                if !guard.suppress_target_updates {
+                    guard.browser_window = Some(BrowserWindowRect {
+                        left: msg.window_left,
+                        top: msg.window_top,
+                        width: msg.window_width,
+                        height: msg.window_height,
+                        inner_width: msg.inner_width,
+                        inner_height: msg.inner_height,
+                    });
+                    guard.video_rect = msg.video_rect;
+                    guard.browser_fullscreen = msg.fullscreen;
+                }
+            }
+
+            if version_mismatch {
+                if let Some(ref running) = msg.version {
+                    let already_requested = guard.reload_requested_for.as_deref() == Some(running.as_str());
+                    if !already_requested && !guard.suppress_target_updates {
+                        guard.reload_requested_for = Some(running.clone());
+                        guard.reload_requested_at = Some(now);
+                        should_reload = true;
+                    } else if let Some(req_at) = guard.reload_requested_at {
+                        let _grace_elapsed = now.duration_since(req_at)
+                            >= Duration::from_millis(EXTENSION_RELOAD_GRACE_MS);
+                    }
+                }
+            }
+        }
+
+        if should_reload {
+            self.hub.broadcast(&AppToExtensionMessage::ReloadExtension);
+        }
+
+        let payload = ExtensionTimecodeEvent {
+            title: msg.title,
+            current_time: msg.current_time,
+            url: msg.url,
+            version_mismatch,
+        };
+        let _ = app.emit("shiori://extension-timecode", payload);
+    }
+
+    pub fn snapshot_target(
+        &self,
+    ) -> (
+        Option<CaptureTimecode>,
+        Option<Duration>,
+        Option<BrowserWindowRect>,
+        Option<VideoRect>,
+        bool,
+    ) {
+        let Ok(guard) = self.inner.lock() else {
+            return (None, None, None, None, false);
+        };
+        let age = guard.last_timecode_at.map(|t| t.elapsed());
+        (
+            guard.last_timecode.clone(),
+            age,
+            guard.browser_window,
+            guard.video_rect,
+            guard.browser_fullscreen,
+        )
+    }
+
+    pub fn set_last_timecode(&self, tc: CaptureTimecode) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.last_timecode = Some(tc);
+            guard.last_timecode_at = Some(Instant::now());
+        }
+    }
+
+    pub fn set_suppress_target_updates(&self, suppress: bool) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.suppress_target_updates = suppress;
+        }
+    }
+
+    pub fn send_browser_notice(&self, level: &'static str, message: impl Into<String>) {
+        self.hub.broadcast(&AppToExtensionMessage::Notice {
+            level,
+            message: message.into(),
+            pending: None,
+            id: None,
+        });
+    }
+
+    /// Requests a fresh timecode from the extension after `pre-capture` and waits up to
+    /// `timeout_ms` (preferring a focused tab, or accepting an unfocused reply after 100ms grace).
+    pub async fn request_preferred_timecode(&self, timeout_ms: u64) -> Option<TimecodeMessage> {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let request_id = format!("{now_ms}-{}", uuid::Uuid::new_v4());
+        let mut rx = self.hub.subscribe();
+
+        self.hub.broadcast(&AppToExtensionMessage::PreCapture {
+            hold_ms: None,
+            video: None,
+        });
+        self.hub.broadcast(&AppToExtensionMessage::RequestTimecode {
+            request_id: request_id.clone(),
+            immediate: None,
+        });
+
+        let overall_deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let mut fallback: Option<TimecodeMessage> = None;
+        let mut grace_deadline: Option<tokio::time::Instant> = None;
+
+        loop {
+            let next_deadline = match grace_deadline {
+                Some(g) => g.min(overall_deadline),
+                None => overall_deadline,
+            };
+
+            match tokio::time::timeout_at(next_deadline, rx.recv()).await {
+                Ok(Ok(ExtensionMessage::Timecode(tc))) => {
+                    if tc.request_id.as_deref() != Some(request_id.as_str()) {
+                        continue;
+                    }
+                    if tc.focused {
+                        return Some(tc);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(tc);
+                        grace_deadline = Some(
+                            tokio::time::Instant::now() + Duration::from_millis(UNFOCUSED_GRACE_MS),
+                        );
+                    }
+                }
+                Ok(Ok(_)) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return fallback,
+                Err(_) => return fallback,
+            }
+        }
+    }
+}
