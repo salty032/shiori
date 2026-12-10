@@ -1,8 +1,9 @@
-import { commands, type BootInfo_Serialize } from './bindings'
+import { commands, type BootInfo_Serialize, type SettingsPatch } from './bindings'
 import type { ShioriApi } from '../../app/src/shared/api'
 import type { FrameQuality, VideoApi } from '../../app/src/shared/api.video'
 import type {
   AppNotice,
+  DeleteImageResult,
   ImageListRequest,
   ImageQuery,
   ImageTag,
@@ -26,6 +27,22 @@ function channel<T>(): {
   }
 }
 
+function toSettingsPatch(patch: Partial<Settings>): SettingsPatch {
+  const out: SettingsPatch = {}
+  if (patch.thumbnailSize !== undefined) out.thumbnailSize = patch.thumbnailSize
+  if (patch.clipMaxSeconds !== undefined) out.clipMaxSeconds = patch.clipMaxSeconds
+  if (patch.clipNotify !== undefined) out.clipNotify = patch.clipNotify
+  if (patch.captureNotify !== undefined) out.captureNotify = patch.captureNotify
+  if (patch.lowMemoryMode !== undefined) out.lowMemoryMode = patch.lowMemoryMode
+  if (patch.showAiTags !== undefined) out.showAiTags = patch.showAiTags
+  if (patch.theme !== undefined) out.theme = patch.theme
+  if (patch.language !== undefined) out.language = patch.language
+  if (patch.videoExportFormat !== undefined) out.videoExportFormat = patch.videoExportFormat
+  if (patch.captureResize !== undefined) out.captureResize = patch.captureResize
+  if (patch.lastRunVersion !== undefined) out.lastRunVersion = patch.lastRunVersion
+  return out
+}
+
 export async function installTauriApi(): Promise<BootInfo_Serialize> {
   const boot = await commands.bootInfo()
 
@@ -33,8 +50,8 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
     (id, kind) => `http://127.0.0.1:${boot.httpPort}/capfile?id=${id}&kind=${kind}`,
   )
 
-  let settings: Settings = { ...boot.settings }
   const notice = channel<AppNotice>()
+  const dragTruncated = channel<{ requested: number; copied: number }>()
   const noop = channel<never>()
 
   function pendingMilestoneNotice(action: string, milestone: string): void {
@@ -45,16 +62,33 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
   }
 
   const api: ShioriApi & VideoApi = {
-    // ── 一覧・検索・読み込み（Rust + SQLite / tauri-specta 型生成） ──
+    // ── 一覧・検索・読み込み（Rust + SQLite + FTS5） ──
     listImages: (req: ImageListRequest) => commands.listImages(req),
     countImages: (query: ImageQuery) => commands.countImages(query),
     listAllImages: (query: ImageQuery) => commands.listAllImages(query),
     listSites: () => commands.listSites(),
     listAllTags: (includeAi = false) => commands.listAllTags(includeAi),
     getImage: (id: number) => commands.getImage(id),
-    getTimesheet: (imageId: number) => commands.getTimesheet(imageId),
 
-    // ── タグ取得 ──
+    // ── タイトル・メモ・タイムシート・一括削除（Rust + SQLite） ──
+    updateImageTitle: async (id: number, title: string) => {
+      await commands.updateImageTitle(id, title)
+    },
+    updateImageMemo: async (id: number, memo: string) => {
+      await commands.updateImageMemo(id, memo)
+    },
+    getTimesheet: (imageId: number) => commands.getTimesheet(imageId),
+    saveTimesheet: async (imageId: number, data: string) => {
+      await commands.saveTimesheet(imageId, data)
+    },
+    deleteImagesBulk: async (ids: number[]): Promise<DeleteImageResult[]> => {
+      const outcomes = await commands.deleteImagesBulk(ids)
+      return outcomes.map((r) =>
+        r.ok ? { ok: true, id: r.id } : { ok: false, id: r.id, error: r.error ?? 'delete failed' },
+      )
+    },
+
+    // ── タグ（取得・追加・削除・一括・全削除） ──
     taggerGetTags: (imageId: number) => commands.getImageTags(imageId),
     taggerGetTagsBulk: async (imageIds: number[]) => {
       const entries = await commands.getImageTagsBulk(imageIds)
@@ -64,6 +98,19 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
       }
       return map
     },
+    taggerAddTag: async (imageId: number, tagName: string) => {
+      await commands.addTag(imageId, tagName)
+    },
+    taggerRemoveTag: async (imageId: number, tagName: string) => {
+      await commands.removeTag(imageId, tagName)
+    },
+    taggerAddTagBulk: async (imageIds: number[], tagName: string) => {
+      await commands.addTagBulk(imageIds, tagName)
+    },
+    taggerRemoveTagBulk: async (imageIds: number[], tagName: string) => {
+      await commands.removeTagBulk(imageIds, tagName)
+    },
+    taggerRemoveTagFromAll: (tagName: string) => commands.removeTagFromAll(tagName),
 
     // ── 動画コマ表 ──
     getClipFrames: async (imageId: number) => {
@@ -78,64 +125,44 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
     },
     getTimelineStrip: async () => null,
 
-    // ── OS 連携 ──
+    // ── 設定・ストレージ ──
+    getSettings: () => commands.getSettings(),
+    setSettings: async (patch: Partial<Settings>) => {
+      await commands.setSettings(toSettingsPatch(patch))
+    },
+    setCaptureHotkey: (hotkey: string) => commands.setCaptureHotkey(hotkey),
+    setClipHotkey: (hotkey: string) => commands.setClipHotkey(hotkey),
+    getStorageInfo: () => commands.getStorageInfo(),
+    getAppVersion: async () => boot.appVersion,
+    getExtensionPath: async () => boot.dataDir,
+    getWsPort: async () => null,
+    getStartup: async () => false,
+    setStartup: async () => pendingMilestoneNotice('自動起動設定', 'M6'),
+
+    // ── OS 連携（フォルダ表示・URL・Win32 ネイティブ DoDragDrop） ──
     showInFolder: async (imageId: number) => {
       await commands.showInFolder(imageId)
     },
     openUrl: async (url: string) => {
       await commands.openUrl(url)
     },
-    startImageDrag: () => {
-      pendingMilestoneNotice('外部アプリへのドラッグ', 'M1')
+    startImageDrag: (ids: number[]) => {
+      void commands
+        .startImageDrag(ids)
+        .then((res) => {
+          if (res.copied > 0 && res.copied < res.requested) {
+            dragTruncated.emit({ requested: res.requested, copied: res.copied })
+          }
+        })
+        .catch((err) => {
+          notice.emit({
+            level: 'error',
+            message: `ドラッグ開始に失敗しました: ${String(err)}`,
+          })
+        })
     },
 
-    // ── 設定（M1 で settings.json 永続化を接続） ──
-    getSettings: async () => ({ ...settings }),
-    setSettings: async (patch) => {
-      settings = { ...settings, ...patch }
-    },
-    setCaptureHotkey: async (hotkey) => {
-      settings = { ...settings, captureHotkey: hotkey }
-      return true
-    },
-    setClipHotkey: async (hotkey) => {
-      settings = { ...settings, clipHotkey: hotkey }
-      return true
-    },
-    getStartup: async () => false,
-    setStartup: async () => pendingMilestoneNotice('自動起動設定', 'M6'),
-    getExtensionPath: async () => boot.dataDir,
-    getAppVersion: async () => boot.appVersion,
-    getWsPort: async () => null,
-    getStorageInfo: async () => {
-      pendingMilestoneNotice('ストレージ容量計算', 'M1')
-      return {
-        captureDir: boot.dataDir,
-        captureBytes: 0,
-        thumbnailBytes: 0,
-        dbBytes: 0,
-        modelBytes: 0,
-        imageCount: boot.totalImages,
-        videoCount: 0,
-      }
-    },
-
-    // ── M1〜M6 で順次実装する書き込み・撮影・録画・AI コマンド ──
-    updateImageTitle: async () => pendingMilestoneNotice('タイトル編集', 'M1'),
-    updateImageMemo: async () => pendingMilestoneNotice('メモ編集', 'M1'),
-    saveTimesheet: async () => pendingMilestoneNotice('タイムシート保存', 'M1'),
-    deleteImagesBulk: async (ids) => {
-      pendingMilestoneNotice('削除', 'M1')
-      return ids.map((id) => ({ ok: false, id, error: 'M1 で実装予定' }))
-    },
-    taggerAddTag: async () => pendingMilestoneNotice('タグ追加', 'M1'),
-    taggerRemoveTag: async () => pendingMilestoneNotice('タグ削除', 'M1'),
-    taggerAddTagBulk: async () => pendingMilestoneNotice('タグ一括追加', 'M1'),
-    taggerRemoveTagBulk: async () => pendingMilestoneNotice('タグ一括削除', 'M1'),
-    taggerRemoveTagFromAll: async () => {
-      pendingMilestoneNotice('タグ全削除', 'M1')
-      return 0
-    },
+    // ── M2〜M6 で順次実装する撮影・録画・書き出し・AI コマンド ──
     exportImages: async () => {
       pendingMilestoneNotice('書き出し', 'M4')
       return { canceled: true }
@@ -192,13 +219,13 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
 
     // ── Push チャンネル ──
     onAppNotice: notice.on,
+    onImagesDragTruncated: dragTruncated.on,
     onCapture: noop.on,
     onOpenSettings: noop.on,
     onWhatsNew: noop.on,
     onExtensionTimecode: noop.on,
     onExportProgress: noop.on,
     onShareImportProgress: noop.on,
-    onImagesDragTruncated: noop.on,
     onTaggerDone: noop.on,
     onTaggerDownloadProgress: noop.on,
     onTaggerError: noop.on,

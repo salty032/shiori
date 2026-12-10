@@ -265,6 +265,49 @@ impl Default for Settings {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsPatch {
+    pub thumbnail_size: Option<i32>,
+    pub clip_max_seconds: Option<i32>,
+    pub clip_notify: Option<bool>,
+    pub capture_notify: Option<bool>,
+    pub low_memory_mode: Option<bool>,
+    pub show_ai_tags: Option<bool>,
+    pub theme: Option<Theme>,
+    pub language: Option<Lang>,
+    pub video_export_format: Option<VideoExportFormat>,
+    pub capture_resize: Option<CaptureResize>,
+    pub last_run_version: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteImageOutcome {
+    pub ok: bool,
+    pub id: JsInt,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageInfo {
+    pub capture_dir: String,
+    pub capture_bytes: JsInt,
+    pub thumbnail_bytes: JsInt,
+    pub db_bytes: JsInt,
+    pub model_bytes: JsInt,
+    pub image_count: i32,
+    pub video_count: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct DragResult {
+    pub requested: i32,
+    pub copied: i32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct BootInfo {

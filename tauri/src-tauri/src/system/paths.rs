@@ -1,8 +1,22 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::backup::Backup;
 use rusqlite::{Connection, OpenFlags};
+
+use crate::types::Settings;
+
+/// Matches `app/src/main/system/media-exts.ts` (`MEDIA_CONTENT_TYPES`).
+pub fn is_supported_media_ext(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "webm" | "mp4")
+    )
+}
 
 /// Resolved runtime paths for Shiori.
 ///
@@ -116,6 +130,70 @@ impl AppPaths {
         Ok(())
     }
 
+    pub fn active_capture_dir(&self, settings: &Settings) -> PathBuf {
+        settings
+            .capture_root
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.captures_dir.clone())
+    }
+
+    /// All directories from which media and thumbnails are allowed to be served/opened.
+    /// In dev-isolated mode, also allows read-only access to the production captures/thumbnails
+    /// referenced by a cloned snapshot DB.
+    pub fn allowed_media_bases(&self, settings: &Settings) -> Vec<PathBuf> {
+        let mut raw = vec![self.captures_dir.clone(), self.thumbnails_dir.clone()];
+        if let Some(ref root) = settings.capture_root {
+            if !root.trim().is_empty() {
+                raw.push(PathBuf::from(root));
+            }
+        }
+        for prev in &settings.previous_capture_roots {
+            if !prev.trim().is_empty() {
+                raw.push(PathBuf::from(prev));
+            }
+        }
+        if self.is_dev_isolated {
+            raw.push(self.prod_data_dir.join("captures"));
+            raw.push(self.prod_data_dir.join("thumbnails"));
+        }
+
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for dir in raw {
+            let key = normalize_path_key(&dir);
+            if seen.insert(key) {
+                out.push(dir);
+            }
+        }
+        out
+    }
+
+    /// Resolves `candidate` to its canonical real path ONLY if it exists, has a supported
+    /// media extension, and resides strictly inside one of `allowed_bases`.
+    pub fn resolve_safe_media_path(
+        &self,
+        candidate: &Path,
+        allowed_bases: &[PathBuf],
+    ) -> Option<PathBuf> {
+        if !candidate.is_file() || !is_supported_media_ext(candidate) {
+            return None;
+        }
+        let real_target = std::fs::canonicalize(candidate).ok()?;
+        if !is_supported_media_ext(&real_target) {
+            return None;
+        }
+        for base in allowed_bases {
+            if let Ok(real_base) = std::fs::canonicalize(base) {
+                if real_target.starts_with(&real_base) && real_target != real_base {
+                    return Some(real_target);
+                }
+            }
+        }
+        None
+    }
+
     /// Returns true if `path` resides strictly inside this instance's `data_dir`.
     /// In dev-isolated mode, destructive file operations (like deleting captures) MUST
     /// check this guard so production media referenced by a cloned dev DB is never deleted.
@@ -126,7 +204,7 @@ impl AppPaths {
         let Ok(target) = std::fs::canonicalize(path) else {
             return false;
         };
-        target.starts_with(&base)
+        target.starts_with(&base) && target != base
     }
 }
 
@@ -160,17 +238,18 @@ pub fn snapshot_sqlite_readonly(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn normalize_path_key(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('/', "\\");
+    let trimmed = s.trim_end_matches('\\');
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn paths_equal(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| {
-        let s = p.to_string_lossy().replace('/', "\\");
-        let trimmed = s.trim_end_matches('\\');
-        if cfg!(windows) {
-            trimmed.to_ascii_lowercase()
-        } else {
-            trimmed.to_string()
-        }
-    };
-    norm(a) == norm(b)
+    normalize_path_key(a) == normalize_path_key(b)
 }
 
 pub fn resolve_ffmpeg_path() -> PathBuf {
@@ -179,7 +258,6 @@ pub fn resolve_ffmpeg_path() -> PathBuf {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("ffmpeg.exe"));
             candidates.push(dir.join("resources").join("ffmpeg.exe"));
-            // Dev workspace fallback: tauri/src-tauri/target/debug -> ../../.. -> app/resources/ffmpeg.exe
             if let Some(root) = dir
                 .parent()
                 .and_then(Path::parent)
@@ -261,7 +339,6 @@ mod tests {
         assert!(paths.db_path.is_file());
         assert!(paths.settings_path.is_file());
 
-        // Mutating the dev snapshot must not affect the production DB
         {
             let dev_conn = Connection::open(&paths.db_path).unwrap();
             dev_conn
@@ -272,17 +349,38 @@ mod tests {
                 .unwrap();
         }
 
-        let prod_conn = Connection::open_with_flags(&prod_db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let prod_conn =
+            Connection::open_with_flags(&prod_db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         let prod_count: i64 = prod_conn
             .query_row("SELECT COUNT(*) FROM images", [], |r| r.get(0))
             .unwrap();
         assert_eq!(prod_count, 1);
 
-        let dev_conn = Connection::open_with_flags(&paths.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let dev_conn =
+            Connection::open_with_flags(&paths.db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         let dev_count: i64 = dev_conn
             .query_row("SELECT COUNT(*) FROM images", [], |r| r.get(0))
             .unwrap();
         assert_eq!(dev_count, 2);
+    }
+
+    #[test]
+    fn safe_media_path_blocks_outside_files_and_non_media_exts() {
+        let tmp = tempdir().unwrap();
+        let mut paths = AppPaths::resolve_from(tmp.path(), true, None, false).unwrap();
+        paths.ensure_initialized().unwrap();
+
+        let valid = paths.captures_dir.join("ok.png");
+        let bad_ext = paths.captures_dir.join("secret.txt");
+        let outside = tmp.path().join("outside.png");
+        std::fs::write(&valid, b"png").unwrap();
+        std::fs::write(&bad_ext, b"txt").unwrap();
+        std::fs::write(&outside, b"png").unwrap();
+
+        let bases = paths.allowed_media_bases(&Settings::default());
+        assert!(paths.resolve_safe_media_path(&valid, &bases).is_some());
+        assert!(paths.resolve_safe_media_path(&bad_ext, &bases).is_none());
+        assert!(paths.resolve_safe_media_path(&outside, &bases).is_none());
     }
 
     #[test]

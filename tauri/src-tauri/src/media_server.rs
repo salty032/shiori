@@ -6,6 +6,7 @@ use std::path::Path;
 use std::thread;
 
 use crate::db::ShioriDb;
+use crate::system::settings::SettingsStore;
 
 pub fn guess_mime(path: &Path) -> &'static str {
     match path
@@ -58,8 +59,8 @@ pub fn parse_byte_range(range_header: &str, total_len: u64) -> Option<(u64, u64)
 }
 
 /// Spawns the single-boundary local HTTP Range (206) server for Shiori media.
-/// Only accepts `/capfile?id=<id>&kind=<media|thumb>` resolved strictly via the DB.
-pub fn spawn_local_media_server(db: ShioriDb) -> Result<u16, String> {
+/// Only accepts `/capfile?id=<id>&kind=<media|thumb>` resolved strictly via DB + allowed bases.
+pub fn spawn_local_media_server(db: ShioriDb, settings: SettingsStore) -> Result<u16, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("Failed to bind local media server: {e}"))?;
     let port = listener
@@ -70,8 +71,9 @@ pub fn spawn_local_media_server(db: ShioriDb) -> Result<u16, String> {
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let db_clone = db.clone();
+            let settings_clone = settings.clone();
             thread::spawn(move || {
-                let _ = handle_http_client(stream, &db_clone);
+                let _ = handle_http_client(stream, &db_clone, &settings_clone);
             });
         }
     });
@@ -89,7 +91,11 @@ fn parse_query_params(query: &str) -> HashMap<String, String> {
     map
 }
 
-fn handle_http_client(mut stream: TcpStream, db: &ShioriDb) -> std::io::Result<()> {
+fn handle_http_client(
+    mut stream: TcpStream,
+    db: &ShioriDb,
+    settings: &SettingsStore,
+) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line)? == 0 {
@@ -124,7 +130,8 @@ fn handle_http_client(mut stream: TcpStream, db: &ShioriDb) -> std::io::Result<(
         let q = parse_query_params(query_str);
         let id = q.get("id").and_then(|s| s.parse::<i64>().ok());
         let kind = q.get("kind").map(String::as_str).unwrap_or("media");
-        id.and_then(|image_id| db.resolve_media_path(image_id, kind))
+        let bases = db.paths.allowed_media_bases(&settings.get());
+        id.and_then(|image_id| db.resolve_media_path(image_id, kind, &bases))
     } else {
         None
     };

@@ -13,12 +13,27 @@ export const commands = {
 	listSites: (options?: InvokeOptions) => __TAURI_INVOKE<string[]>("list_sites", undefined, options),
 	listAllTags: (includeAi: boolean, options?: InvokeOptions) => __TAURI_INVOKE<TagWithCount[]>("list_all_tags", { includeAi }, options),
 	getImage: (id: number, options?: InvokeOptions) => __TAURI_INVOKE<ImageRow_Serialize | null>("get_image", { id }, options),
+	updateImageTitle: (id: number, title: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("update_image_title", { id, title }, options),
+	updateImageMemo: (id: number, memo: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("update_image_memo", { id, memo }, options),
+	getTimesheet: (imageId: number, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("get_timesheet", { imageId }, options),
+	saveTimesheet: (imageId: number, data: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("save_timesheet", { imageId, data }, options),
+	deleteImagesBulk: (ids: number[], options?: InvokeOptions) => __TAURI_INVOKE<DeleteImageOutcome_Serialize[]>("delete_images_bulk", { ids }, options),
 	getImageTags: (imageId: number, options?: InvokeOptions) => __TAURI_INVOKE<ImageTag[]>("get_image_tags", { imageId }, options),
 	getImageTagsBulk: (imageIds: number[], options?: InvokeOptions) => __TAURI_INVOKE<ImageTagsEntry[]>("get_image_tags_bulk", { imageIds }, options),
-	getTimesheet: (imageId: number, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("get_timesheet", { imageId }, options),
+	addTag: (imageId: number, tagName: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("add_tag", { imageId, tagName }, options),
+	removeTag: (imageId: number, tagName: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("remove_tag", { imageId, tagName }, options),
+	addTagBulk: (imageIds: number[], tagName: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("add_tag_bulk", { imageIds, tagName }, options),
+	removeTagBulk: (imageIds: number[], tagName: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("remove_tag_bulk", { imageIds, tagName }, options),
+	removeTagFromAll: (tagName: string, options?: InvokeOptions) => __TAURI_INVOKE<number>("remove_tag_from_all", { tagName }, options),
+	getSettings: (options?: InvokeOptions) => __TAURI_INVOKE<Settings_Serialize>("get_settings", undefined, options),
+	setSettings: (patch: SettingsPatch_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<Settings_Serialize>("set_settings", { patch }, options),
+	setCaptureHotkey: (hotkey: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("set_capture_hotkey", { hotkey }, options),
+	setClipHotkey: (hotkey: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("set_clip_hotkey", { hotkey }, options),
+	getStorageInfo: (options?: InvokeOptions) => __TAURI_INVOKE<StorageInfo>("get_storage_info", undefined, options),
 	getClipFrames: (imageId: number, options?: InvokeOptions) => __TAURI_INVOKE<ClipFrames_Serialize>("get_clip_frames", { imageId }, options),
 	showInFolder: (imageId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("show_in_folder", { imageId }, options),
 	openUrl: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_url", { url }, options),
+	startImageDrag: (ids: number[], options?: InvokeOptions) => __TAURI_INVOKE<DragResult>("start_image_drag", { ids }, options),
 };
 
 /** Built-in Tauri events */
@@ -118,6 +133,25 @@ export type ClipGap_Serialize = {
 	missing: number,
 	measured: boolean,
 	animeMissing?: number,
+};
+
+export type DeleteImageOutcome = DeleteImageOutcome_Serialize | DeleteImageOutcome_Deserialize;
+
+export type DeleteImageOutcome_Deserialize = {
+	ok: boolean,
+	id: number,
+	error?: string | null,
+};
+
+export type DeleteImageOutcome_Serialize = {
+	ok: boolean,
+	id: number,
+	error: string | null,
+};
+
+export type DragResult = {
+	requested: number,
+	copied: number,
 };
 
 export type ImageListRequest = ImageListRequest_Serialize | ImageListRequest_Deserialize;
@@ -246,6 +280,36 @@ export type MediaType = "image" | "video";
 
 export type Settings = Settings_Serialize | Settings_Deserialize;
 
+export type SettingsPatch = SettingsPatch_Serialize | SettingsPatch_Deserialize;
+
+export type SettingsPatch_Deserialize = {
+	thumbnailSize?: number | null,
+	clipMaxSeconds?: number | null,
+	clipNotify?: boolean | null,
+	captureNotify?: boolean | null,
+	lowMemoryMode?: boolean | null,
+	showAiTags?: boolean | null,
+	theme?: Theme | null,
+	language?: Lang | null,
+	videoExportFormat?: VideoExportFormat | null,
+	captureResize?: CaptureResize | null,
+	lastRunVersion?: string | null,
+};
+
+export type SettingsPatch_Serialize = {
+	thumbnailSize: number | null,
+	clipMaxSeconds: number | null,
+	clipNotify: boolean | null,
+	captureNotify: boolean | null,
+	lowMemoryMode: boolean | null,
+	showAiTags: boolean | null,
+	theme: Theme | null,
+	language: Lang | null,
+	videoExportFormat: VideoExportFormat | null,
+	captureResize: CaptureResize | null,
+	lastRunVersion: string | null,
+};
+
 export type Settings_Deserialize = {
 	thumbnailSize?: number,
 	captureHotkey?: string,
@@ -285,6 +349,16 @@ export type Settings_Serialize = {
 };
 
 export type SortOrder = "date_desc" | "date_asc" | "random";
+
+export type StorageInfo = {
+	captureDir: string,
+	captureBytes: number,
+	thumbnailBytes: number,
+	dbBytes: number,
+	modelBytes: number,
+	imageCount: number,
+	videoCount: number,
+};
 
 export type TagMode = "and" | "or";
 
