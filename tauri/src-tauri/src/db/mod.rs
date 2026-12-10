@@ -21,8 +21,12 @@ use crate::types::{
 };
 
 const FTS_MIN_CHARS: usize = 3;
-const MAX_MEMO_CHARS: usize = 2000;
+const MAX_MEMO_CHARS: usize = 5000;
 const MAX_TITLE_CHARS: usize = 500;
+const MAX_IMAGE_LIST_LIMIT: i32 = 200;
+const DEFAULT_IMAGE_LIST_LIMIT: i32 = 50;
+const MAX_TAGS_PER_FILTER: usize = 50;
+const MAX_TAG_LOOKUP_CHARS: usize = 100;
 
 const PUBLIC_IMAGE_COLUMNS: &str = "i.id, i.filepath, i.captured_at, i.original_captured_at, \
     i.title, i.current_time, i.url, i.memo, i.media_type, i.duration, i.fps, i.width, i.height, \
@@ -32,6 +36,7 @@ const PUBLIC_IMAGE_COLUMNS: &str = "i.id, i.filepath, i.captured_at, i.original_
 #[derive(Clone)]
 pub struct ShioriDb {
     pub paths: AppPaths,
+    pub backup_failed_on_init: bool,
     conn: Arc<Mutex<Connection>>,
     clip_frames_cache: Arc<Mutex<HashMap<i64, ClipFrames>>>,
 }
@@ -46,10 +51,11 @@ impl ShioriDb {
         )
         .map_err(|e| format!("Failed to open DB ({}): {e}", paths.db_path.display()))?;
 
-        init_database(&mut conn, &paths.db_path)?;
+        let report = init_database(&mut conn, &paths.db_path)?;
 
         Ok(Self {
             paths,
+            backup_failed_on_init: report.backup_failed,
             conn: Arc::new(Mutex::new(conn)),
             clip_frames_cache: Arc::new(Mutex::new(HashMap::new())),
         })
@@ -135,23 +141,31 @@ impl ShioriDb {
         }
 
         if let Some(ref tags) = q.tags {
-            if !tags.is_empty() {
-                let placeholders = vec!["?"; tags.len()].join(", ");
+            let mut seen = std::collections::HashSet::new();
+            let clean_tags: Vec<String> = tags
+                .iter()
+                .map(|t| t.trim().chars().take(MAX_TAG_LOOKUP_CHARS).collect::<String>())
+                .filter(|t| !t.is_empty() && seen.insert(t.clone()))
+                .take(MAX_TAGS_PER_FILTER)
+                .collect();
+            if !clean_tags.is_empty() {
+                let placeholders = vec!["?"; clean_tags.len()].join(", ");
                 if q.tag_mode == Some(TagMode::Or) {
                     clauses.push(format!(
                         "i.id IN (SELECT DISTINCT it.image_id FROM image_tags it JOIN tags t ON t.id = it.tag_id WHERE t.name IN ({placeholders}))"
                     ));
-                    for tag in tags {
-                        params.push(Value::Text(tag.clone()));
+                    for tag in clean_tags {
+                        params.push(Value::Text(tag));
                     }
                 } else {
                     clauses.push(format!(
                         "i.id IN (SELECT it.image_id FROM image_tags it JOIN tags t ON t.id = it.tag_id WHERE t.name IN ({placeholders}) GROUP BY it.image_id HAVING COUNT(DISTINCT t.name) = ?)"
                     ));
-                    for tag in tags {
-                        params.push(Value::Text(tag.clone()));
+                    let len = clean_tags.len() as i64;
+                    for tag in clean_tags {
+                        params.push(Value::Text(tag));
                     }
-                    params.push(Value::Integer(tags.len() as i64));
+                    params.push(Value::Integer(len));
                 }
             }
         }
@@ -204,7 +218,11 @@ impl ShioriDb {
         let limit: i64 = if sort == SortOrder::Random {
             5000
         } else {
-            i64::from(req.limit.unwrap_or(50).clamp(1, 500))
+            i64::from(
+                req.limit
+                    .unwrap_or(DEFAULT_IMAGE_LIST_LIMIT)
+                    .clamp(1, MAX_IMAGE_LIST_LIMIT),
+            )
         };
         params.push(Value::Integer(limit));
 

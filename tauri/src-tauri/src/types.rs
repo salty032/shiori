@@ -308,6 +308,13 @@ pub struct DragResult {
     pub copied: i32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "lowercase")]
+pub enum SettingsLoadProblem {
+    Corrupt,
+    Unreadable,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct BootInfo {
@@ -320,4 +327,6 @@ pub struct BootInfo {
     pub cloned_from_prod: bool,
     pub total_images: i32,
     pub settings: Settings,
+    pub settings_load_problem: Option<SettingsLoadProblem>,
+    pub db_backup_failed: bool,
 }

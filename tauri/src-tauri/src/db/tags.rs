@@ -74,11 +74,22 @@ pub fn add_tag(
     tx.commit().map_err(|e| e.to_string())
 }
 
-pub fn remove_tag(conn: &mut Connection, image_id: i64, tag_name: &str) -> Result<(), String> {
-    let clean = tag_name.trim();
-    if clean.is_empty() {
-        return Ok(());
+const MAX_TAG_LOOKUP_CHARS: usize = 100;
+
+fn normalize_lookup_tag_name(raw: &str) -> Option<String> {
+    let trimmed: String = raw.trim().chars().take(MAX_TAG_LOOKUP_CHARS).collect();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
     }
+}
+
+pub fn remove_tag(conn: &mut Connection, image_id: i64, tag_name: &str) -> Result<(), String> {
+    let Some(clean) = normalize_lookup_tag_name(tag_name) else {
+        return Ok(());
+    };
+    let clean = clean.as_str();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     let tag_id: Option<i64> = tx
         .query_row("SELECT id FROM tags WHERE name = ?", [clean], |r| r.get(0))
@@ -136,10 +147,13 @@ pub fn remove_tag_bulk(
     image_ids: &[i64],
     tag_name: &str,
 ) -> Result<(), String> {
-    let clean = tag_name.trim();
-    if image_ids.is_empty() || clean.is_empty() {
+    let Some(clean) = normalize_lookup_tag_name(tag_name) else {
+        return Ok(());
+    };
+    if image_ids.is_empty() {
         return Ok(());
     }
+    let clean = clean.as_str();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     let tag_id: Option<i64> = tx
         .query_row("SELECT id FROM tags WHERE name = ?", [clean], |r| r.get(0))
@@ -159,10 +173,10 @@ pub fn remove_tag_bulk(
 }
 
 pub fn remove_tag_from_all(conn: &mut Connection, tag_name: &str) -> Result<i32, String> {
-    let clean = tag_name.trim();
-    if clean.is_empty() {
+    let Some(clean) = normalize_lookup_tag_name(tag_name) else {
         return Ok(0);
-    }
+    };
+    let clean = clean.as_str();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     let tag_id: Option<i64> = tx
         .query_row("SELECT id FROM tags WHERE name = ?", [clean], |r| r.get(0))

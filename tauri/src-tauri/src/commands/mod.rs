@@ -13,9 +13,9 @@ use crate::types::{
     ImageTag, ImageTagSource, ImageTagsEntry, JsInt, Settings, SettingsPatch, StorageInfo,
     TagWithCount,
 };
-use crate::win32::drag::{run_win32_file_drag, stage_drag_files};
+use crate::win32::drag::{open_external_url, run_win32_file_drag, stage_drag_files};
 
-const MAX_BULK_IDS: usize = 5000;
+const MAX_BULK_IDS: usize = 1000;
 
 pub struct AppState {
     pub db: ShioriDb,
@@ -37,6 +37,8 @@ pub fn boot_info(state: State<'_, AppState>) -> Result<BootInfo, String> {
         cloned_from_prod: state.db.paths.cloned_from_prod,
         total_images,
         settings: state.settings.get(),
+        settings_load_problem: state.settings.load_problem(),
+        db_backup_failed: state.db.backup_failed_on_init,
     })
 }
 
@@ -211,11 +213,14 @@ pub fn add_tag(
     state: State<'_, AppState>,
     image_id: JsInt,
     tag_name: String,
+    source: Option<ImageTagSource>,
 ) -> Result<(), String> {
     if image_id.0 <= 0 {
         return Ok(());
     }
-    state.db.add_tag(image_id.0, &tag_name, ImageTagSource::Manual)
+    state
+        .db
+        .add_tag(image_id.0, &tag_name, source.unwrap_or(ImageTagSource::Manual))
 }
 
 #[tauri::command]
@@ -235,9 +240,12 @@ pub fn add_tag_bulk(
     state: State<'_, AppState>,
     image_ids: Vec<JsInt>,
     tag_name: String,
+    source: Option<ImageTagSource>,
 ) -> Result<(), String> {
     let ids: Vec<i64> = image_ids.into_iter().map(|v| v.0).take(MAX_BULK_IDS).collect();
-    state.db.add_tag_bulk(&ids, &tag_name, ImageTagSource::Manual)
+    state
+        .db
+        .add_tag_bulk(&ids, &tag_name, source.unwrap_or(ImageTagSource::Manual))
 }
 
 #[tauri::command]
@@ -306,9 +314,12 @@ pub async fn get_clip_frames(
 
 #[tauri::command]
 pub fn show_in_folder(state: State<'_, AppState>, image_id: JsInt) -> Result<(), String> {
+    if image_id.0 <= 0 {
+        return Ok(());
+    }
     let bases = state.db.paths.allowed_media_bases(&state.settings.get());
     let Some(path) = state.db.resolve_media_path(image_id.0, "media", &bases) else {
-        return Err("ファイルが見つかりません".to_string());
+        return Ok(());
     };
     Command::new("explorer.exe")
         .arg(format!("/select,{}", path.to_string_lossy()))
@@ -319,14 +330,7 @@ pub fn show_in_folder(state: State<'_, AppState>, image_id: JsInt) -> Result<(),
 
 #[tauri::command]
 pub fn open_url(url: String) -> Result<(), String> {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err("http/https URL のみ開けます".to_string());
-    }
-    Command::new("cmd")
-        .args(["/C", "start", "", &url])
-        .spawn()
-        .map_err(|e| format!("URL を開けませんでした: {e}"))?;
-    Ok(())
+    open_external_url(&url)
 }
 
 #[tauri::command]
@@ -352,9 +356,10 @@ pub async fn start_image_drag(
 
     let temp_dir = staged.temp_dir;
     let files = staged.files;
+    let preview = staged.preview_image;
     let (tx, rx) = mpsc::channel::<Result<(), String>>();
     app.run_on_main_thread(move || {
-        let _ = tx.send(run_win32_file_drag(&temp_dir, &files));
+        let _ = tx.send(run_win32_file_drag(&temp_dir, &files, preview.as_deref()));
     })
     .map_err(|e| format!("Failed to dispatch drag to main thread: {e}"))?;
 

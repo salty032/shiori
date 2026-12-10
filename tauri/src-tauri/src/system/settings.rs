@@ -6,7 +6,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-use crate::types::{CaptureResize, Lang, Settings, SettingsPatch, Theme, VideoExportFormat};
+use crate::types::{
+    CaptureResize, Lang, Settings, SettingsLoadProblem, SettingsPatch, Theme, VideoExportFormat,
+};
 
 const DEFAULT_EXTENSION_ID: &str = "cgoodmpndbpjjlhpeimjjjjccioebdpn";
 const MAX_SETTING_TEXT_LEN: usize = 200;
@@ -23,16 +25,18 @@ pub struct SettingsStore {
 struct SettingsState {
     settings: Settings,
     write_blocked: bool,
+    load_problem: Option<SettingsLoadProblem>,
 }
 
 impl SettingsStore {
     pub fn load(path: PathBuf) -> Self {
-        let (settings, write_blocked) = load_from_disk(&path);
+        let (settings, write_blocked, load_problem) = load_from_disk(&path);
         Self {
             path,
             inner: Arc::new(Mutex::new(SettingsState {
                 settings,
                 write_blocked,
+                load_problem,
             })),
         }
     }
@@ -42,6 +46,10 @@ impl SettingsStore {
             .lock()
             .map(|g| g.settings.clone())
             .unwrap_or_default()
+    }
+
+    pub fn load_problem(&self) -> Option<SettingsLoadProblem> {
+        self.inner.lock().ok().and_then(|g| g.load_problem)
     }
 
     /// Applies a typed non-dedicated patch and persists atomically to disk.
@@ -118,21 +126,27 @@ impl SettingsStore {
     }
 }
 
-fn load_from_disk(path: &Path) -> (Settings, bool) {
+fn load_from_disk(path: &Path) -> (Settings, bool, Option<SettingsLoadProblem>) {
     if !path.exists() {
-        return (default_with_extension_id(), false);
+        let mut defaults = default_with_extension_id();
+        defaults.language = os_default_lang();
+        return (defaults, false, None);
     }
 
     let text = match read_with_retry(path) {
         Ok(t) => t,
         Err(err) => {
             eprintln!("[settings] could not read settings.json, leaving untouched: {err}");
-            return (default_with_extension_id(), true);
+            return (
+                default_with_extension_id(),
+                true,
+                Some(SettingsLoadProblem::Unreadable),
+            );
         }
     };
 
     match serde_json::from_str::<Value>(&text) {
-        Ok(val) => (normalize_settings_value(&val), false),
+        Ok(val) => (normalize_settings_value(&val), false, None),
         Err(err) => {
             eprintln!("[settings] settings.json is corrupt, preserving backup: {err}");
             let ts = SystemTime::now()
@@ -141,8 +155,41 @@ fn load_from_disk(path: &Path) -> (Settings, bool) {
                 .unwrap_or(0);
             let corrupt_dest = PathBuf::from(format!("{}.corrupt-{ts}", path.display()));
             let blocked = std::fs::rename(path, &corrupt_dest).is_err();
-            (default_with_extension_id(), blocked)
+            (
+                default_with_extension_id(),
+                blocked,
+                Some(SettingsLoadProblem::Corrupt),
+            )
         }
+    }
+}
+
+pub fn lang_from_locale(locale: &str) -> Lang {
+    let lower = locale.trim().to_ascii_lowercase();
+    if lower == "ja" || lower.starts_with("ja-") || lower.starts_with("ja_") {
+        Lang::Ja
+    } else {
+        Lang::En
+    }
+}
+
+#[cfg(windows)]
+fn os_default_lang() -> Lang {
+    use windows::Win32::Globalization::GetUserDefaultLocaleName;
+    let mut buf = [0u16; 85];
+    let len = unsafe { GetUserDefaultLocaleName(&mut buf) };
+    if len <= 1 {
+        return Lang::Ja;
+    }
+    let locale = String::from_utf16_lossy(&buf[..(len as usize - 1)]);
+    lang_from_locale(&locale)
+}
+
+#[cfg(not(windows))]
+fn os_default_lang() -> Lang {
+    match std::env::var("LANG") {
+        Ok(v) if !v.trim().is_empty() => lang_from_locale(&v),
+        _ => Lang::Ja,
     }
 }
 
@@ -383,6 +430,25 @@ mod tests {
         assert_eq!(s.language, Lang::En);
         assert_eq!(s.video_export_format, VideoExportFormat::H264);
         assert_eq!(s.capture_resize, CaptureResize::Fhd);
+    }
+
+    #[test]
+    fn maps_os_locales_to_ja_or_en() {
+        assert_eq!(lang_from_locale("ja-JP"), Lang::Ja);
+        assert_eq!(lang_from_locale("ja"), Lang::Ja);
+        assert_eq!(lang_from_locale("en-US"), Lang::En);
+        assert_eq!(lang_from_locale("fr-FR"), Lang::En);
+    }
+
+    #[test]
+    fn preserves_corrupt_settings_and_reports_load_problem() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        std::fs::write(&path, "{not valid json").unwrap();
+
+        let store = SettingsStore::load(path.clone());
+        assert_eq!(store.load_problem(), Some(SettingsLoadProblem::Corrupt));
+        assert!(!path.exists());
     }
 
     #[test]

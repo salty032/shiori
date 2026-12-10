@@ -80,8 +80,13 @@ pub fn run() {
             builder.mount_events(app)?;
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Shiori");
+        .build(tauri::generate_context!())
+        .expect("error while building Shiori")
+        .run(|_app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                win32::drag::cleanup_drag_temp_dir();
+            }
+        });
 }
 
 #[cfg(test)]

@@ -98,14 +98,14 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
       }
       return map
     },
-    taggerAddTag: async (imageId: number, tagName: string) => {
-      await commands.addTag(imageId, tagName)
+    taggerAddTag: async (imageId: number, tagName: string, source?: 'manual' | 'ai') => {
+      await commands.addTag(imageId, tagName, source ?? null)
     },
     taggerRemoveTag: async (imageId: number, tagName: string) => {
       await commands.removeTag(imageId, tagName)
     },
-    taggerAddTagBulk: async (imageIds: number[], tagName: string) => {
-      await commands.addTagBulk(imageIds, tagName)
+    taggerAddTagBulk: async (imageIds: number[], tagName: string, source?: 'manual' | 'ai') => {
+      await commands.addTagBulk(imageIds, tagName, source ?? null)
     },
     taggerRemoveTagBulk: async (imageIds: number[], tagName: string) => {
       await commands.removeTagBulk(imageIds, tagName)
@@ -238,6 +238,25 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
   window.api = api
 
   setTimeout(() => {
+    if (boot.settingsLoadProblem === 'corrupt') {
+      notice.emit({
+        level: 'warning',
+        message: '設定ファイルが破損していたため退避し、初期設定で起動しました。',
+        sticky: true,
+      })
+    } else if (boot.settingsLoadProblem === 'unreadable') {
+      notice.emit({
+        level: 'warning',
+        message: '設定ファイルを読めなかったため初期設定で起動しました（元の設定は上書きしません）。',
+        sticky: true,
+      })
+    }
+    if (boot.dbBackupFailed) {
+      notice.emit({
+        level: 'warning',
+        message: 'データベースの日次バックアップに失敗しました。空き容量や権限を確認してください。',
+      })
+    }
     if (boot.isDevIsolated) {
       const cloneNote = boot.clonedFromProd ? '（本番DBから初回スナップショット作成）' : ''
       notice.emit({

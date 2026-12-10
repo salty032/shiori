@@ -20,9 +20,9 @@ export const commands = {
 	deleteImagesBulk: (ids: number[], options?: InvokeOptions) => __TAURI_INVOKE<DeleteImageOutcome_Serialize[]>("delete_images_bulk", { ids }, options),
 	getImageTags: (imageId: number, options?: InvokeOptions) => __TAURI_INVOKE<ImageTag[]>("get_image_tags", { imageId }, options),
 	getImageTagsBulk: (imageIds: number[], options?: InvokeOptions) => __TAURI_INVOKE<ImageTagsEntry[]>("get_image_tags_bulk", { imageIds }, options),
-	addTag: (imageId: number, tagName: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("add_tag", { imageId, tagName }, options),
+	addTag: (imageId: number, tagName: string, source: ImageTagSource | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("add_tag", { imageId, tagName, source }, options),
 	removeTag: (imageId: number, tagName: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("remove_tag", { imageId, tagName }, options),
-	addTagBulk: (imageIds: number[], tagName: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("add_tag_bulk", { imageIds, tagName }, options),
+	addTagBulk: (imageIds: number[], tagName: string, source: ImageTagSource | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("add_tag_bulk", { imageIds, tagName, source }, options),
 	removeTagBulk: (imageIds: number[], tagName: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("remove_tag_bulk", { imageIds, tagName }, options),
 	removeTagFromAll: (tagName: string, options?: InvokeOptions) => __TAURI_INVOKE<number>("remove_tag_from_all", { tagName }, options),
 	getSettings: (options?: InvokeOptions) => __TAURI_INVOKE<Settings_Serialize>("get_settings", undefined, options),
@@ -85,6 +85,8 @@ export type BootInfo_Deserialize = {
 	clonedFromProd: boolean,
 	totalImages: number,
 	settings: Settings_Deserialize,
+	settingsLoadProblem?: SettingsLoadProblem | null,
+	dbBackupFailed: boolean,
 };
 
 export type BootInfo_Serialize = {
@@ -97,6 +99,8 @@ export type BootInfo_Serialize = {
 	clonedFromProd: boolean,
 	totalImages: number,
 	settings: Settings_Serialize,
+	settingsLoadProblem: SettingsLoadProblem | null,
+	dbBackupFailed: boolean,
 };
 
 export type CaptureResize = "source" | "fhd" | "hd" | "screen";
@@ -279,6 +283,8 @@ export type Lang = "ja" | "en";
 export type MediaType = "image" | "video";
 
 export type Settings = Settings_Serialize | Settings_Deserialize;
+
+export type SettingsLoadProblem = "corrupt" | "unreadable";
 
 export type SettingsPatch = SettingsPatch_Serialize | SettingsPatch_Deserialize;
 

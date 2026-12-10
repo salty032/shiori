@@ -8,16 +8,22 @@ use crate::types::ImageRow;
 
 pub const MAX_DRAG_FILES: usize = 50;
 pub const MAX_DRAG_BYTES: u64 = 100 * 1024 * 1024;
+const DRAG_PREVIEW_HEIGHT: u32 = 96;
 
 pub struct StagedDrag {
     pub temp_dir: PathBuf,
     pub files: Vec<PathBuf>,
+    pub preview_image: Option<PathBuf>,
     pub requested: i32,
     pub copied: i32,
 }
 
 pub fn drag_temp_dir() -> PathBuf {
     std::env::temp_dir().join("shiori-drag")
+}
+
+pub fn cleanup_drag_temp_dir() {
+    let _ = std::fs::remove_dir_all(drag_temp_dir());
 }
 
 pub fn sanitize_filename(raw: &str) -> String {
@@ -120,6 +126,7 @@ pub fn stage_drag_files(
         return Ok(StagedDrag {
             temp_dir,
             files: Vec::new(),
+            preview_image: None,
             requested: 0,
             copied: 0,
         });
@@ -130,6 +137,7 @@ pub fn stage_drag_files(
         .map_err(|e| format!("Failed to prepare drag temp dir: {e}"))?;
 
     let mut files = Vec::new();
+    let mut preview_image: Option<PathBuf> = None;
     let mut used_names = HashSet::new();
     let mut total_bytes: u64 = 0;
 
@@ -151,6 +159,9 @@ pub fn stage_drag_files(
         if std::fs::copy(&src, &dest).is_ok() {
             total_bytes = total_bytes.saturating_add(size);
             files.push(dest);
+            if preview_image.is_none() {
+                preview_image = db.resolve_media_path(id, "thumb", allowed_bases);
+            }
         }
     }
 
@@ -158,16 +169,148 @@ pub fn stage_drag_files(
     Ok(StagedDrag {
         temp_dir,
         files,
+        preview_image,
         requested,
         copied,
     })
 }
 
+/// Opens an `http://` or `https://` URL using Win32 `ShellExecuteW` directly, avoiding
+/// `cmd.exe` shell escaping issues (e.g. `&` or `%` in streaming query parameters).
+#[cfg(windows)]
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows_core::{w, HSTRING, PCWSTR};
+
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("http/https URL のみ開けます".to_string());
+    }
+    let url_w = HSTRING::from(trimmed);
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &url_w,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (res.0 as isize) <= 32 {
+        return Err(format!("URL を開けませんでした (code={})", res.0 as isize));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn open_external_url(_url: &str) -> Result<(), String> {
+    Err("open_external_url is only supported on Windows".to_string())
+}
+
+/// Decodes a preview thumbnail and attaches it to `data_object` via `IDragSourceHelper`
+/// so the user sees a 96px-tall preview image next to the cursor while dragging.
+#[cfg(windows)]
+unsafe fn attach_drag_preview(data_object: &windows::Win32::System::Com::IDataObject, preview: &Path) {
+    use image::imageops::FilterType;
+    use windows::Win32::Foundation::{COLORREF, POINT, SIZE};
+    use windows::Win32::Graphics::Gdi::{
+        CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        HBITMAP,
+    };
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{CLSID_DragDropHelper, IDragSourceHelper, SHDRAGIMAGE};
+
+    let Ok(img) = image::open(preview) else {
+        return;
+    };
+    let (orig_w, orig_h) = (img.width(), img.height());
+    if orig_w == 0 || orig_h == 0 {
+        return;
+    }
+    let target_h = DRAG_PREVIEW_HEIGHT.min(orig_h).max(16);
+    let target_w = ((u64::from(orig_w) * u64::from(target_h)) / u64::from(orig_h))
+        .clamp(16, 256) as u32;
+    let resized = img
+        .resize_exact(target_w, target_h, FilterType::Triangle)
+        .to_rgba8();
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: target_w as i32,
+            biHeight: -(target_h as i32), // top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    let Ok(hbmp): Result<HBITMAP, _> =
+        CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+    else {
+        return;
+    };
+    if hbmp.is_invalid() || bits_ptr.is_null() {
+        return;
+    }
+
+    let pixel_count = (target_w as usize) * (target_h as usize);
+    let dst = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, pixel_count * 4);
+    let src = resized.as_raw();
+    for i in 0..pixel_count {
+        let base = i * 4;
+        // RGBA -> premultiplied BGRA
+        let a = u16::from(src[base + 3]);
+        dst[base] = ((u16::from(src[base + 2]) * a) / 255) as u8;
+        dst[base + 1] = ((u16::from(src[base + 1]) * a) / 255) as u8;
+        dst[base + 2] = ((u16::from(src[base]) * a) / 255) as u8;
+        dst[base + 3] = a as u8;
+    }
+
+    let Ok(helper): Result<IDragSourceHelper, _> =
+        CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER)
+    else {
+        let _ = DeleteObject(hbmp.into());
+        return;
+    };
+
+    let mut shdi = SHDRAGIMAGE {
+        sizeDragImage: SIZE {
+            cx: target_w as i32,
+            cy: target_h as i32,
+        },
+        ptOffset: POINT {
+            x: (target_w / 2) as i32,
+            y: (target_h / 2) as i32,
+        },
+        hbmpDragImage: hbmp,
+        crColorKey: COLORREF(0x00FF_00FF),
+    };
+
+    // On success, IDragSourceHelper takes ownership of `hbmpDragImage`; on error we must free it.
+    if helper.InitializeFromBitmap(&mut shdi, data_object).is_err() {
+        let _ = DeleteObject(hbmp.into());
+    }
+}
+
 /// Starts a native Windows OLE file drag-and-drop operation (`DROPEFFECT_COPY` only).
 /// MUST be invoked on an STA thread (e.g. Tauri's main window thread via `run_on_main_thread`).
 #[cfg(windows)]
-pub fn run_win32_file_drag(temp_dir: &Path, files: &[PathBuf]) -> Result<(), String> {
-    use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, S_OK};
+pub fn run_win32_file_drag(
+    temp_dir: &Path,
+    files: &[PathBuf],
+    preview_image: Option<&Path>,
+) -> Result<(), String> {
+    use windows::Win32::Foundation::{
+        DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, S_OK,
+    };
     use windows::Win32::System::Com::IDataObject;
     use windows::Win32::System::Ole::{
         DoDragDrop, IDropSource, IDropSource_Impl, OleInitialize, OleUninitialize, DROPEFFECT,
@@ -263,6 +406,10 @@ pub fn run_win32_file_drag(temp_dir: &Path, files: &[PathBuf]) -> Result<(), Str
             SHCreateDataObject(Some(parent_pidl as *const ITEMIDLIST), Some(&child_pidls), None)
                 .map_err(|e| format!("SHCreateDataObject failed: {e}"))?;
 
+        if let Some(preview) = preview_image {
+            attach_drag_preview(&data_object, preview);
+        }
+
         let drop_source: IDropSource = CopyDropSource.into();
         let mut effect = DROPEFFECT(0);
         let hr = DoDragDrop(&data_object, &drop_source, DROPEFFECT_COPY, &mut effect);
@@ -280,7 +427,11 @@ pub fn run_win32_file_drag(temp_dir: &Path, files: &[PathBuf]) -> Result<(), Str
 }
 
 #[cfg(not(windows))]
-pub fn run_win32_file_drag(_temp_dir: &Path, _files: &[PathBuf]) -> Result<(), String> {
+pub fn run_win32_file_drag(
+    _temp_dir: &Path,
+    _files: &[PathBuf],
+    _preview_image: Option<&Path>,
+) -> Result<(), String> {
     Err("Native Win32 drag-and-drop is only supported on Windows".to_string())
 }
 
