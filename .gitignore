@@ -1,5 +1,8 @@
 node_modules/
 app/node_modules/
+tauri/node_modules/
+tauri/dist/
+tauri/src-tauri/target/
 
 # 同梱する ffmpeg 本体（92MB）。リポジトリには入れず app/scripts/fetch-ffmpeg.mjs で取得する。
 # ライセンス全文（ffmpeg-LICENSE.txt）は配布物に必要なのでコミットする。

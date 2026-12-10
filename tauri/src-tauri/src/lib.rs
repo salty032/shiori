@@ -1,0 +1,79 @@
+pub mod commands;
+pub mod db;
+pub mod media_server;
+pub mod system;
+pub mod types;
+
+use specta_typescript::Typescript;
+use tauri_specta::{collect_commands, Builder};
+
+use crate::commands::AppState;
+use crate::db::ShioriDb;
+use crate::system::paths::{resolve_ffmpeg_path, AppPaths};
+
+pub fn specta_builder() -> Builder<tauri::Wry> {
+    Builder::<tauri::Wry>::new().commands(collect_commands![
+        commands::boot_info,
+        commands::list_images,
+        commands::count_images,
+        commands::list_all_images,
+        commands::list_sites,
+        commands::list_all_tags,
+        commands::get_image,
+        commands::get_image_tags,
+        commands::get_image_tags_bulk,
+        commands::get_timesheet,
+        commands::get_clip_frames,
+        commands::show_in_folder,
+        commands::open_url,
+    ])
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let builder = specta_builder();
+
+    #[cfg(debug_assertions)]
+    builder
+        .export(Typescript::default(), "../src/bindings.ts")
+        .expect("Failed to export TypeScript bindings");
+
+    let mut paths = AppPaths::resolve_default().expect("Failed to resolve Shiori paths");
+    paths
+        .ensure_initialized()
+        .expect("Failed to initialize Shiori data directory");
+
+    let db = ShioriDb::open(paths);
+    let http_port =
+        media_server::spawn_local_media_server(db.clone()).expect("Failed to start media server");
+    let ffmpeg_path = resolve_ffmpeg_path();
+
+    let state = AppState {
+        db,
+        http_port,
+        ffmpeg_path,
+    };
+
+    tauri::Builder::default()
+        .manage(state)
+        .invoke_handler(builder.invoke_handler())
+        .setup(move |app| {
+            builder.mount_events(app)?;
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running Shiori");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_typescript_bindings() {
+        let builder = specta_builder();
+        builder
+            .export(Typescript::default(), "../src/bindings.ts")
+            .expect("Failed to export TypeScript bindings");
+    }
+}

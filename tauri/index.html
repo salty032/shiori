@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Shiori</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: #0d0d10;
+        color: #f0f0f5;
+      }
+      #root[data-loading='true'] {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        height: 100vh;
+        font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
+        font-size: 13px;
+        color: #8c8c9e;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root" data-loading="true">Shiori v2 を起動しています...</div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
