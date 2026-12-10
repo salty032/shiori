@@ -19,18 +19,63 @@ pub struct InitDbReport {
     pub schema_migrated: bool,
 }
 
+#[derive(Debug, Clone)]
+pub enum DbInitError {
+    VersionTooNew { stored: i32, supported: i32 },
+    MigrationBackupFailed { detail: String },
+    Corrupt { detail: String },
+    Other { detail: String },
+}
+
+impl std::fmt::Display for DbInitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DbInitError::VersionTooNew { stored, supported } => write!(
+                f,
+                "Database schema version {stored} is newer than supported version {supported}"
+            ),
+            DbInitError::MigrationBackupFailed { detail } => {
+                write!(f, "Pre-migration backup failed: {detail}")
+            }
+            DbInitError::Corrupt { detail } => write!(f, "Database is damaged: {detail}"),
+            DbInitError::Other { detail } => write!(f, "{detail}"),
+        }
+    }
+}
+
+/// Returns true for SQLite errors indicating the database file itself is corrupted
+/// (`SQLITE_CORRUPT*` or `SQLITE_NOTADB`), and false for transient/environmental errors
+/// (`SQLITE_BUSY`, `SQLITE_CANTOPEN`, etc.) where we MUST NOT move or overwrite the DB.
+pub fn is_sqlite_corrupt_error(err: &rusqlite::Error) -> bool {
+    if let rusqlite::Error::SqliteFailure(ffi_err, _) = err {
+        let primary = ffi_err.extended_code & 0xFF;
+        return primary == rusqlite::ffi::SQLITE_CORRUPT
+            || primary == rusqlite::ffi::SQLITE_NOTADB;
+    }
+    false
+}
+
+fn map_rusqlite_err(context: &str, err: rusqlite::Error) -> DbInitError {
+    let detail = format!("{context}: {err}");
+    if is_sqlite_corrupt_error(&err) {
+        DbInitError::Corrupt { detail }
+    } else {
+        DbInitError::Other { detail }
+    }
+}
+
 /// Initializes a Shiori SQLite database with full v1.9.x compatibility:
 /// - WAL, foreign_keys, cache_size, temp_store PRAGMAs
 /// - `PRAGMA quick_check(1)` integrity check
 /// - `PRAGMA user_version` forward-compatibility guard
 /// - Mandatory backup before schema migration + daily 7-generation `VACUUM INTO` backups
 /// - Transactional `CREATE TABLE IF NOT EXISTS`, idempotent `ALTER TABLE`, `images_fts_v2` + triggers
-/// - `search_text` and `host` backfill
-pub fn init_database(conn: &mut Connection, db_path: &Path) -> Result<InitDbReport, String> {
+/// - `search_text` and `host` backfill + packaged one-time `timesheets_cleared`
+pub fn init_database(conn: &mut Connection, db_path: &Path) -> Result<InitDbReport, DbInitError> {
     let mut report = InitDbReport::default();
 
     conn.busy_timeout(Duration::from_secs(5))
-        .map_err(|e| format!("Failed to set SQLite busy timeout: {e}"))?;
+        .map_err(|e| map_rusqlite_err("Failed to set SQLite busy timeout", e))?;
 
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -39,22 +84,25 @@ pub fn init_database(conn: &mut Connection, db_path: &Path) -> Result<InitDbRepo
          PRAGMA cache_size = -16000;
          PRAGMA temp_store = MEMORY;",
     )
-    .map_err(|e| format!("Failed to apply SQLite PRAGMAs: {e}"))?;
+    .map_err(|e| map_rusqlite_err("Failed to apply SQLite PRAGMAs", e))?;
 
     let check: String = conn
         .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
-        .map_err(|e| format!("SQLite quick_check failed: {e}"))?;
+        .map_err(|e| map_rusqlite_err("SQLite quick_check failed", e))?;
     if check != "ok" {
-        return Err(format!("Database integrity check failed: {check}"));
+        return Err(DbInitError::Corrupt {
+            detail: format!("Database integrity check failed: {check}"),
+        });
     }
 
     let stored_version: i32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap_or(0);
     if stored_version > SCHEMA_VERSION {
-        return Err(format!(
-            "Database schema version {stored_version} is newer than supported version {SCHEMA_VERSION}"
-        ));
+        return Err(DbInitError::VersionTooNew {
+            stored: stored_version,
+            supported: SCHEMA_VERSION,
+        });
     }
 
     let has_images_table: bool = conn
@@ -67,7 +115,8 @@ pub fn init_database(conn: &mut Connection, db_path: &Path) -> Result<InitDbRepo
     let schema_will_change = stored_version < SCHEMA_VERSION;
 
     if has_images_table && schema_will_change {
-        backup_database(conn, db_path)?;
+        backup_database(conn, db_path)
+            .map_err(|detail| DbInitError::MigrationBackupFailed { detail })?;
         prune_backups(db_path, BACKUP_KEEP);
     } else if has_images_table && backup_is_due(db_path, BACKUP_INTERVAL) {
         if let Err(err) = backup_database(conn, db_path) {
@@ -79,19 +128,19 @@ pub fn init_database(conn: &mut Connection, db_path: &Path) -> Result<InitDbRepo
     }
 
     conn.execute_batch("BEGIN IMMEDIATE")
-        .map_err(|e| format!("Failed to begin schema transaction: {e}"))?;
+        .map_err(|e| map_rusqlite_err("Failed to begin schema transaction", e))?;
 
     let tx_result = apply_schema_and_backfill(conn, schema_will_change);
     match tx_result {
         Ok(()) => {
             conn.execute_batch("COMMIT")
-                .map_err(|e| format!("Failed to commit schema transaction: {e}"))?;
+                .map_err(|e| map_rusqlite_err("Failed to commit schema transaction", e))?;
             report.schema_migrated = schema_will_change;
             Ok(report)
         }
         Err(err) => {
             let _ = conn.execute_batch("ROLLBACK");
-            Err(err)
+            Err(DbInitError::Other { detail: err })
         }
     }
 }
@@ -295,6 +344,28 @@ fn apply_schema_and_backfill(conn: &Connection, schema_will_change: bool) -> Res
         }
     }
 
+    // One-time packaged migration from pre-v5 DBs (matching Electron db-schema.ts:417-423)
+    #[cfg(not(debug_assertions))]
+    {
+        let cleared: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_meta WHERE key = 'timesheets_cleared'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        if cleared.is_none() {
+            conn.execute("DELETE FROM timesheets", [])
+                .map_err(|e| format!("Failed to clear legacy timesheets: {e}"))?;
+            conn.execute(
+                "INSERT INTO app_meta (key, value) VALUES ('timesheets_cleared', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = '1'",
+                [],
+            )
+            .map_err(|e| format!("Failed to mark timesheets_cleared: {e}"))?;
+        }
+    }
+
     if schema_will_change {
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
             .map_err(|e| format!("Failed to update PRAGMA user_version: {e}"))?;
@@ -419,7 +490,7 @@ pub fn backup_is_due(db_path: &Path, interval: Duration) -> bool {
     SystemTime::now()
         .duration_since(mtime)
         .map(|elapsed| elapsed >= interval)
-        .unwrap_or(true)
+        .unwrap_or(false)
 }
 
 pub fn prune_backups(db_path: &Path, keep: usize) -> Vec<PathBuf> {
@@ -430,6 +501,72 @@ pub fn prune_backups(db_path: &Path, keep: usize) -> Vec<PathBuf> {
         }
     }
     removed
+}
+
+/// Moves a broken database (plus `-wal` and `-shm` sidecars) into `backups/` under a `-broken-`
+/// filename so the original file is preserved for inspection and never picked up as a clean backup.
+pub fn set_aside_broken_database(db_path: &Path) -> Result<PathBuf, String> {
+    let dir = backup_dir_for(db_path);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed to create backup dir {}: {e}", dir.display()))?;
+    let stem = db_stem(db_path);
+    let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let mut dest = dir.join(format!("{stem}-{BROKEN_MARK}-{stamp}.db"));
+    let mut serial = 2u32;
+    while dest.exists() {
+        dest = dir.join(format!("{stem}-{BROKEN_MARK}-{stamp}-{serial}.db"));
+        serial += 1;
+    }
+    std::fs::rename(db_path, &dest)
+        .map_err(|e| format!("Failed to move broken DB {}: {e}", db_path.display()))?;
+    let base_src = db_path.to_string_lossy();
+    let base_dst = dest.to_string_lossy();
+    for suffix in ["-wal", "-shm"] {
+        let s = PathBuf::from(format!("{base_src}{suffix}"));
+        if s.exists() {
+            let d = PathBuf::from(format!("{base_dst}{suffix}"));
+            let _ = std::fs::rename(&s, &d);
+        }
+    }
+    Ok(dest)
+}
+
+/// Restores `backup_path` onto `db_path`, removing any stale `-wal`/`-shm` sidecars first so
+/// SQLite never replays an old WAL onto the restored database.
+pub fn restore_database(db_path: &Path, backup_path: &Path) -> Result<(), String> {
+    let base = db_path.to_string_lossy();
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = PathBuf::from(format!("{base}{suffix}"));
+        if sidecar.exists() {
+            let _ = std::fs::remove_file(&sidecar);
+        }
+    }
+    std::fs::copy(backup_path, db_path)
+        .map_err(|e| format!("Failed to restore DB from {}: {e}", backup_path.display()))?;
+    Ok(())
+}
+
+fn restore_marker_path(db_path: &Path) -> PathBuf {
+    db_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(".db-restored")
+}
+
+pub fn write_restore_marker(db_path: &Path, backup_date: &str) {
+    let _ = std::fs::write(restore_marker_path(db_path), backup_date);
+}
+
+pub fn consume_restore_marker(db_path: &Path) -> Option<String> {
+    let p = restore_marker_path(db_path);
+    let content = std::fs::read_to_string(&p).ok()?;
+    let _ = std::fs::remove_file(&p);
+    let trimmed = content.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
 }
 
 #[cfg(test)]
@@ -464,7 +601,40 @@ mod tests {
         conn.execute_batch("PRAGMA user_version = 99").unwrap();
 
         let err = init_database(&mut conn, &db_path).expect_err("must reject newer schema");
-        assert!(err.contains("newer than supported"));
+        assert!(matches!(err, DbInitError::VersionTooNew { stored: 99, supported: SCHEMA_VERSION }));
+    }
+
+    #[test]
+    fn set_aside_and_restore_exclude_broken_files_from_clean_backups() {
+        let tmp = tempdir().unwrap();
+        let db_path = tmp.path().join("Shiori.db");
+        let mut conn = Connection::open(&db_path).unwrap();
+        init_database(&mut conn, &db_path).unwrap();
+        let backup = backup_database(&conn, &db_path).unwrap();
+        drop(conn);
+
+        // Simulate stale sidecars & broken DB
+        let wal = PathBuf::from(format!("{}-wal", db_path.display()));
+        std::fs::write(&wal, b"stale-wal").unwrap();
+        let moved = set_aside_broken_database(&db_path).unwrap();
+        assert!(moved.is_file());
+        assert!(!db_path.exists());
+        assert!(!wal.exists());
+
+        // Clean backups list must exclude `-broken-` file
+        let clean = list_backups(&db_path);
+        assert_eq!(clean.len(), 1);
+        assert_eq!(clean[0], backup);
+
+        // Restore removes leftover sidecars & marker is one-shot
+        std::fs::write(&wal, b"leftover").unwrap();
+        restore_database(&db_path, &backup).unwrap();
+        assert!(db_path.is_file());
+        assert!(!wal.exists());
+
+        write_restore_marker(&db_path, "2026-12-10");
+        assert_eq!(consume_restore_marker(&db_path).as_deref(), Some("2026-12-10"));
+        assert_eq!(consume_restore_marker(&db_path), None);
     }
 
     #[test]

@@ -3,11 +3,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
-use crate::browser::ws_server::AppToExtensionMessage;
-use crate::commands::AppState;
-use crate::system::window::{mark_quitting, show_or_create_main_window};
+use crate::system::shutdown::request_quit;
+use crate::system::window::show_or_create_main_window;
 use crate::types::Lang;
 
 pub const TRAY_ID: &str = "shiori-tray";
@@ -15,8 +14,8 @@ static IS_RECORDING_ICON: AtomicBool = AtomicBool::new(false);
 
 fn menu_labels(lang: Lang) -> (&'static str, &'static str, &'static str) {
     match lang {
-        Lang::Ja => ("Shiori を開く", "設定", "終了"),
-        Lang::En => ("Open Shiori", "Settings", "Quit"),
+        Lang::Ja => ("開く", "設定", "終了"),
+        Lang::En => ("Open", "Settings", "Quit"),
     }
 }
 
@@ -73,32 +72,22 @@ pub fn create_tray(app: &AppHandle, lang: Lang) -> Result<(), String> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "tray-open" => show_or_create_main_window(app, false),
             "tray-settings" => show_or_create_main_window(app, true),
-            "tray-quit" => {
-                if let Some(state) = app.try_state::<AppState>() {
-                    if state.recorder.is_in_progress() {
-                        state.recorder.stop_if_active();
-                        state
-                            .bridge
-                            .hub()
-                            .broadcast(&AppToExtensionMessage::PostCapture {
-                                immediate: Some(true),
-                            });
-                    }
-                }
-                mark_quitting();
-                app.exit(0);
-            }
+            "tray-quit" => request_quit(app),
             _ => {}
         })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
-            } = event
-            {
+            }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => {
                 show_or_create_main_window(tray.app_handle(), false);
             }
+            _ => {}
         })
         .build(app)
         .map_err(|e| format!("Failed to create tray icon: {e}"))?;

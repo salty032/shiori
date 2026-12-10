@@ -3,15 +3,16 @@ pub mod schema;
 pub mod tags;
 pub mod timesheet;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use rusqlite::types::Value;
+use rusqlite::types::{Value, ValueRef};
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, Row};
 
 use crate::db::normalize::{build_search_text, search_terms, url_host};
-use crate::db::schema::init_database;
+use crate::db::schema::{init_database, is_sqlite_corrupt_error, DbInitError};
 use crate::db::timesheet::sanitize_timesheet_json;
 use crate::system::paths::AppPaths;
 use crate::types::{
@@ -21,17 +22,28 @@ use crate::types::{
 use crate::video::ffmpeg::{get_frame_signatures, get_video_frame_pts};
 use crate::video::frames::{
     apply_anime_gap_estimates, build_clip_frames, count_frame_table, decode_frames, encode_frames,
-    find_clip_gaps, FrameCounts, FrameVerify, StoredFrame,
+    find_clip_gaps, read_unusable_frames, read_unusable_reason, FrameCounts, FrameVerify,
+    StoredFrame, RECHECK_VERSION,
 };
 use crate::video::recorder::FramesVerifiedEvent;
 
 const FTS_MIN_CHARS: usize = 3;
 const MAX_MEMO_CHARS: usize = 5000;
 const MAX_TITLE_CHARS: usize = 500;
+const MAX_SEARCH_CHARS: usize = 500;
+const MAX_SITE_CHARS: usize = 500;
+const MAX_EXCLUDE_IDS: usize = 100_000;
 const MAX_IMAGE_LIST_LIMIT: i32 = 200;
 const DEFAULT_IMAGE_LIST_LIMIT: i32 = 50;
 const MAX_TAGS_PER_FILTER: usize = 50;
 const MAX_TAG_LOOKUP_CHARS: usize = 100;
+
+pub struct RecheckTarget {
+    pub image_id: i64,
+    pub filepath: String,
+    pub frames: Vec<StoredFrame>,
+    pub captured_at: Option<i64>,
+}
 
 const PUBLIC_IMAGE_COLUMNS: &str = "i.id, i.filepath, i.captured_at, i.original_captured_at, \
     i.title, i.current_time, i.url, i.memo, i.media_type, i.duration, i.fps, i.width, i.height, \
@@ -41,29 +53,40 @@ const PUBLIC_IMAGE_COLUMNS: &str = "i.id, i.filepath, i.captured_at, i.original_
 #[derive(Clone)]
 pub struct ShioriDb {
     pub paths: AppPaths,
-    pub backup_failed_on_init: bool,
+    backup_failed_on_init: Arc<AtomicBool>,
     conn: Arc<Mutex<Connection>>,
     clip_frames_cache: Arc<Mutex<HashMap<i64, ClipFrames>>>,
 }
 
 impl ShioriDb {
-    pub fn open(paths: AppPaths) -> Result<Self, String> {
+    pub fn open(paths: AppPaths) -> Result<Self, DbInitError> {
         let mut conn = Connection::open_with_flags(
             &paths.db_path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .map_err(|e| format!("Failed to open DB ({}): {e}", paths.db_path.display()))?;
+        .map_err(|e| {
+            let detail = format!("Failed to open DB ({}): {e}", paths.db_path.display());
+            if is_sqlite_corrupt_error(&e) {
+                DbInitError::Corrupt { detail }
+            } else {
+                DbInitError::Other { detail }
+            }
+        })?;
 
         let report = init_database(&mut conn, &paths.db_path)?;
 
         Ok(Self {
             paths,
-            backup_failed_on_init: report.backup_failed,
+            backup_failed_on_init: Arc::new(AtomicBool::new(report.backup_failed)),
             conn: Arc::new(Mutex::new(conn)),
             clip_frames_cache: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    pub fn consume_backup_failed(&self) -> bool {
+        self.backup_failed_on_init.swap(false, Ordering::SeqCst)
     }
 
     pub fn is_open(&self) -> bool {
@@ -74,17 +97,24 @@ impl ShioriDb {
         let mut clauses: Vec<String> = Vec::new();
 
         if let Some(ref ex) = q.exclude_ids {
-            if !ex.is_empty() {
-                let placeholders = vec!["?"; ex.len()].join(",");
-                clauses.push(format!("i.id NOT IN ({placeholders})"));
-                for &id in ex {
-                    params.push(Value::Integer(id.0));
+            let mut seen = HashSet::new();
+            let clean_ids: Vec<i64> = ex
+                .iter()
+                .map(|v| v.0)
+                .filter(|&id| id > 0 && seen.insert(id))
+                .take(MAX_EXCLUDE_IDS)
+                .collect();
+            if !clean_ids.is_empty() {
+                if let Ok(json_arr) = serde_json::to_string(&clean_ids) {
+                    clauses.push("i.id NOT IN (SELECT value FROM json_each(?))".to_string());
+                    params.push(Value::Text(json_arr));
                 }
             }
         }
 
         if let Some(ref search) = q.search {
-            let terms = search_terms(search);
+            let capped: String = search.trim().chars().take(MAX_SEARCH_CHARS).collect();
+            let terms = search_terms(&capped);
             let fts_terms: Vec<&str> = terms
                 .iter()
                 .filter(|t| t.chars().count() >= FTS_MIN_CHARS)
@@ -130,9 +160,10 @@ impl ShioriDb {
         }
 
         if let Some(ref site) = q.site {
-            if !site.is_empty() {
+            let clean_site: String = site.trim().chars().take(MAX_SITE_CHARS).collect();
+            if !clean_site.is_empty() {
                 clauses.push("i.host = ?".to_string());
-                params.push(Value::Text(site.clone()));
+                params.push(Value::Text(clean_site));
             }
         }
 
@@ -191,7 +222,7 @@ impl ShioriDb {
         if sort != SortOrder::Random {
             if let Some(before) = req.before {
                 let asc = sort == SortOrder::DateAsc;
-                if let Some(before_id) = req.before_id {
+                if let Some(before_id) = req.before_id.filter(|v| v.0 > 0) {
                     if asc {
                         where_sql.push_str(
                             " AND (i.captured_at > ? OR (i.captured_at = ? AND i.id > ?))",
@@ -407,6 +438,9 @@ impl ShioriDb {
         counts: FrameCounts,
         ambiguous: Option<i32>,
     ) -> Result<(), String> {
+        if frames.is_empty() {
+            return Ok(());
+        }
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let encoded = encode_frames(frames);
@@ -461,26 +495,32 @@ impl ShioriDb {
         Ok(())
     }
 
-    pub fn mark_video_frames_unusable(
-        &self,
-        image_id: i64,
-        reason: &str,
-        raw_frames: &[StoredFrame],
-    ) -> Result<(), String> {
+    pub fn mark_video_frames_unusable(&self, image_id: i64, reason: &str) -> Result<(), String> {
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
-        let frames_val: serde_json::Value =
-            serde_json::from_str(&encode_frames(raw_frames)).unwrap_or(serde_json::Value::Array(vec![]));
-        let wrapped = serde_json::json!({
-            "unusable": reason,
-            "frames": frames_val,
-        })
-        .to_string();
-        tx.execute(
-            "INSERT OR REPLACE INTO video_frames (image_id, data) VALUES (?, ?)",
-            params![image_id, wrapped],
-        )
-        .map_err(|e| e.to_string())?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT data FROM video_frames WHERE image_id = ?",
+                [image_id],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(data) = existing {
+            if read_unusable_reason(&data).is_none() {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&data) {
+                    let wrapped = serde_json::json!({
+                        "unusable": reason,
+                        "frames": parsed,
+                    })
+                    .to_string();
+                    tx.execute(
+                        "UPDATE video_frames SET data = ? WHERE image_id = ?",
+                        params![wrapped, image_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
         tx.execute(
             "UPDATE images
              SET uncaptured_frames = NULL,
@@ -495,6 +535,144 @@ impl ShioriDb {
         .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Recomputes and backfills the 5 count columns on `images` from stored usable `video_frames`.
+    /// Direct port of `backfillFrameCounts` in `app/src/main/db/db-video-frames.ts`.
+    pub fn backfill_frame_counts(&self) -> usize {
+        let Ok(conn) = self.conn.lock() else {
+            return 0;
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT v.image_id, v.data,
+                    i.uncaptured_frames, i.source_frames,
+                    i.unreported_frames, i.misaligned_frames, i.anime_missing_frames
+             FROM video_frames v
+             JOIN images i ON i.id = v.image_id",
+        ) else {
+            return 0;
+        };
+        let rows: Vec<(
+            i64,
+            String,
+            Option<i32>,
+            Option<i32>,
+            Option<i32>,
+            Option<i32>,
+            Option<i32>,
+        )> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })
+            .ok()
+            .map(|it| it.flatten().collect())
+            .unwrap_or_default();
+        drop(stmt);
+
+        let mut fixed = 0usize;
+        for (image_id, data, uncap, total, unrep, mis, anime) in rows {
+            let Some(frames) = decode_frames(&data) else {
+                continue;
+            };
+            if frames.is_empty() {
+                continue;
+            }
+            let counts = count_frame_table(&frames);
+            if uncap == Some(counts.uncaptured)
+                && total == Some(counts.source_frames)
+                && unrep == Some(counts.unreported)
+                && mis == Some(counts.misaligned)
+                && anime == Some(counts.anime_missing)
+            {
+                continue;
+            }
+            if conn
+                .execute(
+                    "UPDATE images
+                     SET uncaptured_frames = ?,
+                         source_frames = ?,
+                         unreported_frames = ?,
+                         misaligned_frames = ?,
+                         anime_missing_frames = ?
+                     WHERE id = ?",
+                    params![
+                        counts.uncaptured,
+                        counts.source_frames,
+                        counts.unreported,
+                        counts.misaligned,
+                        counts.anime_missing,
+                        image_id
+                    ],
+                )
+                .is_ok()
+            {
+                fixed += 1;
+            }
+        }
+        fixed
+    }
+
+    /// Lists clips with marked/unusable frame tables that haven't been rechecked with `RECHECK_VERSION`.
+    /// Direct port of `listClipsForRecheck` in `app/src/main/db/db-video-frames.ts`.
+    pub fn list_clips_for_recheck(&self) -> Vec<RecheckTarget> {
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT v.image_id, v.data, i.filepath, i.captured_at, i.frames_rechecked_with
+             FROM video_frames v
+             JOIN images i ON i.id = v.image_id",
+        ) else {
+            return Vec::new();
+        };
+        let rows: Vec<(i64, String, String, Option<i64>, Option<i32>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .ok()
+            .map(|it| it.flatten().collect())
+            .unwrap_or_default();
+
+        let mut out = Vec::new();
+        for (image_id, data, filepath, captured_at, rechecked_with) in rows {
+            if filepath.is_empty() || rechecked_with.unwrap_or(0) >= RECHECK_VERSION {
+                continue;
+            }
+            let unusable = read_unusable_reason(&data).is_some();
+            let frames = if unusable {
+                read_unusable_frames(&data)
+            } else {
+                decode_frames(&data)
+            };
+            let Some(frames) = frames else {
+                continue;
+            };
+            if !unusable && !frames.iter().any(|f| f.misaligned) {
+                continue;
+            }
+            out.push(RecheckTarget {
+                image_id,
+                filepath,
+                frames,
+                captured_at,
+            });
+        }
+        out
+    }
+
+    pub fn mark_frames_rechecked(&self, image_id: i64) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "UPDATE images SET frames_rechecked_with = ? WHERE id = ?",
+                params![RECHECK_VERSION, image_id],
+            );
+        }
     }
 
     pub fn invalidate_clip_frames_cache(&self, image_id: i64) {
@@ -780,6 +958,25 @@ impl ShioriDb {
             gaps: Vec::new(),
         };
 
+        let is_video = self
+            .conn
+            .lock()
+            .ok()
+            .and_then(|c| {
+                c.query_row(
+                    "SELECT media_type FROM images WHERE id = ?",
+                    [image_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .ok()
+                .flatten()
+            })
+            .as_deref()
+            == Some("video");
+        if !is_video {
+            return (empty, None);
+        }
+
         let Some(video_path) = self.resolve_media_path(image_id, "media", allowed_bases) else {
             return (empty, None);
         };
@@ -917,7 +1114,15 @@ fn row_to_image(r: &Row<'_>) -> rusqlite::Result<ImageRow> {
     let id: i64 = r.get(0)?;
     let captured_at: i64 = r.get(2)?;
     let original_captured_at: Option<i64> = r.get(3)?;
-    let current_time: Option<f64> = r.get(5)?;
+    let current_time = match r.get_ref(5)? {
+        ValueRef::Real(v) => FiniteF64::from_finite(v),
+        ValueRef::Integer(v) => FiniteF64::from_finite(v as f64),
+        ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .and_then(FiniteF64::from_finite),
+        _ => None,
+    };
     let media_type: Option<String> = r.get(8)?;
     let duration: Option<f64> = r.get(9)?;
     let fps: Option<f64> = r.get(10)?;
@@ -929,12 +1134,12 @@ fn row_to_image(r: &Row<'_>) -> rusqlite::Result<ImageRow> {
         captured_at: JsInt(captured_at),
         original_captured_at: original_captured_at.map(JsInt),
         title: r.get(4)?,
-        current_time: current_time.map(FiniteF64::from),
+        current_time,
         url: r.get(6)?,
         memo: r.get(7)?,
         media_type: parse_media_type(media_type),
-        duration: duration.map(FiniteF64::from),
-        fps: fps.map(FiniteF64::from),
+        duration: duration.and_then(FiniteF64::from_finite),
+        fps: fps.and_then(FiniteF64::from_finite),
         width: r.get(11)?,
         height: r.get(12)?,
         uncaptured_frames: r.get(13)?,
@@ -1028,5 +1233,112 @@ mod tests {
         assert_eq!(deleted[0].0, 1);
         assert_eq!(db.count_images(&ImageQuery::default()).unwrap(), 1);
         assert!(db.list_all_tags(true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn row_to_image_tolerates_legacy_text_current_time_and_large_exclude_ids() {
+        let (_tmp, db) = make_test_db();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE images SET current_time = '123.5' WHERE id = 1",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE images SET current_time = 'not-a-number' WHERE id = 2",
+                [],
+            )
+            .unwrap();
+        }
+        let img1 = db.get_image(1).unwrap().unwrap();
+        assert_eq!(img1.current_time.map(|v| v.0), Some(123.5));
+        let img2 = db.get_image(2).unwrap().unwrap();
+        assert_eq!(img2.current_time, None);
+
+        // > 1000 exclude_ids must succeed via json_each without hitting SQLITE_MAX_VARIABLE_NUMBER
+        let mut ex: Vec<JsInt> = (1000..3000).map(JsInt).collect();
+        ex.push(JsInt(1));
+        ex.push(JsInt(1)); // duplicate
+        let listed = db
+            .list_images(&ImageListRequest {
+                exclude_ids: Some(ex),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, JsInt(2));
+    }
+
+    #[test]
+    fn bulk_tags_preserve_entries_on_duplicate_ids_and_frame_backfill_works() {
+        let (_tmp, db) = make_test_db();
+        db.add_tag(1, "背景", ImageTagSource::Manual).unwrap();
+        let bulk = db.get_image_tags_bulk(&[1, 1, 2]).unwrap();
+        assert_eq!(bulk.len(), 2);
+        let entry1 = bulk.iter().find(|e| e.image_id == JsInt(1)).unwrap();
+        assert_eq!(entry1.tags.len(), 1);
+        assert_eq!(entry1.tags[0].name, "背景");
+
+        // Unestimated gap must NOT inflate anime_missing_frames
+        let frames = vec![
+            StoredFrame {
+                media_time: 0.0,
+                frame_index: 0,
+                captured: true,
+                verified: FrameVerify::Unknown,
+                misaligned: false,
+                presented_frames: Some(1),
+                anime_gap_missing: None,
+            },
+            StoredFrame {
+                media_time: 1.0 / 24.0,
+                frame_index: 1,
+                captured: true,
+                verified: FrameVerify::Unknown,
+                misaligned: false,
+                presented_frames: Some(2),
+                anime_gap_missing: None,
+            },
+            StoredFrame {
+                media_time: 5.0 / 24.0,
+                frame_index: 5,
+                captured: true,
+                verified: FrameVerify::Unknown,
+                misaligned: false,
+                presented_frames: Some(6),
+                anime_gap_missing: None,
+            },
+        ];
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO video_frames (image_id, data) VALUES (2, ?)",
+                params![encode_frames(&frames)],
+            )
+            .unwrap();
+        }
+        assert_eq!(db.backfill_frame_counts(), 1);
+        let row2 = db.get_image(2).unwrap().unwrap();
+        assert_eq!(row2.source_frames, Some(3));
+        assert_eq!(row2.unreported_frames, Some(3));
+        assert_eq!(row2.anime_missing_frames, Some(0));
+        assert_eq!(db.backfill_frame_counts(), 0);
+
+        // mark_video_frames_unusable wraps once and never double-wraps
+        db.mark_video_frames_unusable(2, "first-reason").unwrap();
+        db.mark_video_frames_unusable(2, "second-reason").unwrap();
+        let raw: String = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT data FROM video_frames WHERE image_id = 2", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(read_unusable_reason(&raw).as_deref(), Some("first-reason"));
+        assert_eq!(db.list_clips_for_recheck().len(), 1);
+        db.mark_frames_rechecked(2);
+        assert!(db.list_clips_for_recheck().is_empty());
     }
 }

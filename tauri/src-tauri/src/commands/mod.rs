@@ -11,6 +11,7 @@ use crate::browser::hotkey::normalize_capture_hotkey;
 use crate::capture::pipeline::CaptureCoordinator;
 use crate::capture::thumb::repair_all_thumbnails;
 use crate::db::ShioriDb;
+use crate::system::busy::{BusyTaskKind, BusyTasks};
 use crate::system::hotkeys::HotkeyRegistry;
 use crate::system::settings::SettingsStore;
 use crate::system::storage::collect_storage_info;
@@ -37,6 +38,7 @@ pub struct AppState {
     pub capture: CaptureCoordinator,
     pub recorder: VideoRecorder,
     pub hotkeys: HotkeyRegistry,
+    pub busy: BusyTasks,
 }
 
 #[tauri::command]
@@ -52,8 +54,8 @@ pub fn boot_info(state: State<'_, AppState>) -> Result<BootInfo, String> {
         cloned_from_prod: state.db.paths.cloned_from_prod,
         total_images,
         settings: state.settings.get(),
-        settings_load_problem: state.settings.load_problem(),
-        db_backup_failed: state.db.backup_failed_on_init,
+        settings_load_problem: state.settings.consume_load_problem(),
+        db_backup_failed: state.db.consume_backup_failed(),
         pending_notices: drain_pending_notices(),
         open_settings_on_boot: take_pending_open_settings(),
     })
@@ -206,7 +208,20 @@ fn remove_owned_media_file(db: &ShioriDb, candidate: &Path, allowed_bases: &[Pat
     if db.paths.is_dev_isolated && !db.paths.is_owned_path(&safe) {
         return;
     }
-    let _ = std::fs::remove_file(&safe);
+    if let Err(err) = std::fs::remove_file(&safe) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("[delete] failed to unlink {}: {err}", safe.display());
+        }
+    }
+}
+
+fn sanitize_bulk_ids(ids: Vec<JsInt>) -> Vec<i64> {
+    let mut seen = HashSet::new();
+    ids.into_iter()
+        .map(|v| v.0)
+        .filter(|&id| id > 0 && seen.insert(id))
+        .take(MAX_BULK_IDS)
+        .collect()
 }
 
 // ── Tags ──
@@ -221,7 +236,7 @@ pub fn get_image_tags_bulk(
     state: State<'_, AppState>,
     image_ids: Vec<JsInt>,
 ) -> Result<Vec<ImageTagsEntry>, String> {
-    let ids: Vec<i64> = image_ids.into_iter().map(|v| v.0).take(MAX_BULK_IDS).collect();
+    let ids = sanitize_bulk_ids(image_ids);
     state.db.get_image_tags_bulk(&ids)
 }
 
@@ -259,7 +274,7 @@ pub fn add_tag_bulk(
     tag_name: String,
     source: Option<ImageTagSource>,
 ) -> Result<(), String> {
-    let ids: Vec<i64> = image_ids.into_iter().map(|v| v.0).take(MAX_BULK_IDS).collect();
+    let ids = sanitize_bulk_ids(image_ids);
     state
         .db
         .add_tag_bulk(&ids, &tag_name, source.unwrap_or(ImageTagSource::Manual))
@@ -271,7 +286,7 @@ pub fn remove_tag_bulk(
     image_ids: Vec<JsInt>,
     tag_name: String,
 ) -> Result<(), String> {
-    let ids: Vec<i64> = image_ids.into_iter().map(|v| v.0).take(MAX_BULK_IDS).collect();
+    let ids = sanitize_bulk_ids(image_ids);
     state.db.remove_tag_bulk(&ids, &tag_name)
 }
 
@@ -305,7 +320,7 @@ pub fn set_settings(
     if persist_failed {
         emit_or_queue_notice(
             &app,
-            "warning",
+            "error",
             settings_persist_failed_msg(updated.language),
             true,
         );
@@ -333,7 +348,7 @@ pub fn set_capture_hotkey(
     }
     let (ok, persist_failed) = state.settings.set_capture_hotkey(&normalized)?;
     if persist_failed {
-        emit_or_queue_notice(&app, "warning", settings_persist_failed_msg(lang), true);
+        emit_or_queue_notice(&app, "error", settings_persist_failed_msg(lang), true);
     }
     if ok {
         state.bridge.hub().update_settings(&state.settings.get());
@@ -357,7 +372,7 @@ pub fn set_clip_hotkey(
     }
     let (ok, persist_failed) = state.settings.set_clip_hotkey(&normalized)?;
     if persist_failed {
-        emit_or_queue_notice(&app, "warning", settings_persist_failed_msg(lang), true);
+        emit_or_queue_notice(&app, "error", settings_persist_failed_msg(lang), true);
     }
     Ok(ok)
 }
@@ -388,6 +403,7 @@ pub fn show_extension_folder(state: State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn repair_thumbs(state: State<'_, AppState>) -> Result<RepairThumbsResult, String> {
+    let _busy = state.busy.begin(BusyTaskKind::ThumbRepair);
     let db = state.db.clone();
     let settings = state.settings.get();
     let ffmpeg = state.ffmpeg_path.clone();

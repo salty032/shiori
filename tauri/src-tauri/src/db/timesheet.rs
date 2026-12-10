@@ -43,7 +43,7 @@ pub fn sanitize_timesheet_json(raw: &str) -> String {
             continue;
         };
         let track = match row.get(3) {
-            None | Some(Value::Null) => 0,
+            None => 0,
             Some(v) => match exact_nonneg_int(v) {
                 Some(t) if t < TIMESHEET_TRACKS => t,
                 _ => continue,
@@ -119,8 +119,13 @@ mod tests {
     #[test]
     fn rejects_invalid_tracks_and_strips_non_alphanumeric_values() {
         assert_eq!(
-            sanitize_timesheet_json(r#"[[3,"12-ab!","",0],[4,"ok","",99]]"#),
-            r#"[[3,"12ab"]]"#
+            sanitize_timesheet_json(r#"[[3,"12-ab!","",0],[4,"ok","",99],[5,"x","",null],[6,"y","",7],[7,"","メモ",3]]"#),
+            r#"[[3,"12ab"],[7,"","",3]]"#
+        );
+        // Partial corruption recovery & all 3 Toei symbols preserved
+        assert_eq!(
+            sanitize_timesheet_json(r#"[[0],"x",[-1],[2.5],[7,"SYMBOL_TICK_2"],[8,"SYMBOL_NULL_CELL"]]"#),
+            r#"[[0],[7,"SYMBOL_TICK_2"],[8,"SYMBOL_NULL_CELL"]]"#
         );
     }
 }

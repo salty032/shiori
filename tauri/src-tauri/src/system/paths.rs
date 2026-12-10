@@ -7,6 +7,55 @@ use rusqlite::{Connection, OpenFlags};
 
 use crate::types::Settings;
 
+/// Converts a Windows verbatim path (`\\?\C:\...` or `\\?\UNC\server\share\...`) back to a
+/// standard path when safe (< 260 UTF-16 chars) so external tools like `explorer.exe /select,`
+/// and `ffmpeg.exe` work reliably.
+pub fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            let unc = format!(r"\\{rest}");
+            if unc.encode_utf16().count() < 260 {
+                return PathBuf::from(unc);
+            }
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            if rest.encode_utf16().count() < 260 {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
+/// Pure lexical + verbatim-stripped comparison key for Windows/Unix path equality.
+/// Used by orphan sweep and path guards so `\\?\C:\a\.\b` and `c:/a/b` always compare equal.
+pub fn normalized_path_key(p: &Path) -> String {
+    use std::path::Component;
+    let stripped = strip_windows_verbatim(p.to_path_buf());
+    let mut parts: Vec<String> = Vec::new();
+    for comp in stripped.components() {
+        match comp {
+            Component::Prefix(pre) => parts.push(pre.as_os_str().to_string_lossy().to_string()),
+            Component::RootDir => parts.push(String::new()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.len() > 2 || (parts.len() == 2 && !parts[1].is_empty()) {
+                    parts.pop();
+                }
+            }
+            Component::Normal(seg) => parts.push(seg.to_string_lossy().to_string()),
+        }
+    }
+    let joined = parts.join("\\");
+    let trimmed = joined.trim_end_matches('\\');
+    if cfg!(windows) {
+        trimmed.to_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Matches `app/src/main/system/media-exts.ts` (`MEDIA_CONTENT_TYPES`).
 pub fn is_supported_media_ext(path: &Path) -> bool {
     matches!(
@@ -187,7 +236,7 @@ impl AppPaths {
         for base in allowed_bases {
             if let Ok(real_base) = std::fs::canonicalize(base) {
                 if real_target.starts_with(&real_base) && real_target != real_base {
-                    return Some(real_target);
+                    return Some(strip_windows_verbatim(real_target));
                 }
             }
         }
@@ -371,16 +420,31 @@ mod tests {
         paths.ensure_initialized().unwrap();
 
         let valid = paths.captures_dir.join("ok.png");
+        let dotdot_name = paths.captures_dir.join("..cache").join("ok2.png");
+        let sibling = paths.data_dir.join("captures-evil").join("evil.png");
         let bad_ext = paths.captures_dir.join("secret.txt");
         let outside = tmp.path().join("outside.png");
+        std::fs::create_dir_all(dotdot_name.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(sibling.parent().unwrap()).unwrap();
         std::fs::write(&valid, b"png").unwrap();
-        std::fs::write(&bad_ext, b"txt").unwrap();
+        std::fs::write(&dotdot_name, b"png").unwrap();
+        std::fs::write(&sibling, b"png").unwrap();
+        std::fs::write(&bad_ext, b"png").unwrap();
         std::fs::write(&outside, b"png").unwrap();
 
         let bases = paths.allowed_media_bases(&Settings::default());
-        assert!(paths.resolve_safe_media_path(&valid, &bases).is_some());
+        let resolved = paths.resolve_safe_media_path(&valid, &bases).unwrap();
+        // On Windows, must not expose \\?\ verbatim prefix to explorer.exe / ffmpeg.exe
+        assert!(!resolved.to_string_lossy().starts_with(r"\\?\"));
+        assert!(paths.resolve_safe_media_path(&dotdot_name, &bases).is_some());
+        assert!(paths.resolve_safe_media_path(&sibling, &bases).is_none());
+        assert!(paths.resolve_safe_media_path(&paths.captures_dir, &bases).is_none());
         assert!(paths.resolve_safe_media_path(&bad_ext, &bases).is_none());
         assert!(paths.resolve_safe_media_path(&outside, &bases).is_none());
+        assert_eq!(
+            normalized_path_key(Path::new(r"\\?\C:\Shiori\thumbs\.\a.jpg")),
+            normalized_path_key(Path::new(r"c:/Shiori/thumbs/a.jpg"))
+        );
     }
 
     #[test]

@@ -53,11 +53,23 @@ pub struct StoredFrame {
     pub anime_gap_missing: Option<i32>,
 }
 
+pub const RECHECK_VERSION: i32 = 4;
+
 #[derive(Debug, Clone)]
 pub struct SourceFrame {
     pub media_time: f64,
     pub display_at: f64,
     pub presented_frames: Option<i64>,
+    pub thumb: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchResult {
+    pub matches: Vec<StoredFrame>,
+    pub search_range_ms: (i64, i64),
+    pub source_period_ms: f64,
+    pub offset_ms: i64,
+    pub tied_range_ms: (i64, i64),
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -91,6 +103,10 @@ pub fn encode_frames(frames: &[StoredFrame]) -> String {
 /// Decodes a `video_frames.data` JSON string. Object forms (`{ unusable, frames }`) return `None`.
 pub fn decode_frames(raw: &str) -> Option<Vec<StoredFrame>> {
     let parsed: Value = serde_json::from_str(raw).ok()?;
+    decode_frames_value(&parsed)
+}
+
+fn decode_frames_value(parsed: &Value) -> Option<Vec<StoredFrame>> {
     let arr = parsed.as_array()?;
     if arr.is_empty() {
         return None;
@@ -135,6 +151,32 @@ pub fn decode_frames(raw: &str) -> Option<Vec<StoredFrame>> {
         });
     }
     Some(out)
+}
+
+pub fn read_unusable_reason(raw: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    let obj = parsed.as_object()?;
+    obj.get("unusable")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub fn read_unusable_frames(raw: &str) -> Option<Vec<StoredFrame>> {
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    let obj = parsed.as_object()?;
+    let frames_val = obj.get("frames")?;
+    decode_frames_value(frames_val)
+}
+
+pub fn encode_unusable(reason: &str, frames: &[StoredFrame]) -> String {
+    let frames_val: Value =
+        serde_json::from_str(&encode_frames(frames)).unwrap_or_else(|_| Value::Array(vec![]));
+    serde_json::json!({
+        "unusable": reason,
+        "frames": frames_val,
+    })
+    .to_string()
 }
 
 pub fn median_interval(times: &[f64], positive_only: bool) -> f64 {
@@ -272,6 +314,7 @@ pub fn collapse_duplicate_reports(source: &[SourceFrame]) -> Vec<SourceFrame> {
             media_time: f.media_time,
             display_at: f.display_at,
             presented_frames: f.presented_frames.map(|p| p - dup_count),
+            thumb: f.thumb.clone(),
         });
     }
     frames
@@ -321,10 +364,9 @@ pub fn find_clip_gaps(frames: &[StoredFrame]) -> Vec<ClipGap> {
 pub fn count_frame_table(frames: &[StoredFrame]) -> FrameCounts {
     let gaps = find_clip_gaps(frames);
     let unreported: i32 = gaps.iter().map(|g| g.missing).sum();
-    let anime_missing: i32 = gaps
-        .iter()
-        .map(|g| g.anime_missing.unwrap_or(g.missing))
-        .sum();
+    // Electron shared/frame-severity.ts (`missingFrameCount`): unestimated technical gaps count as
+    // 0 for `anime_missing` — never fall back to `g.missing` (which includes +1 hold boundaries).
+    let anime_missing: i32 = gaps.iter().map(|g| g.anime_missing.unwrap_or(0)).sum();
     FrameCounts {
         uncaptured: frames.iter().filter(|f| !f.captured).count() as i32,
         source_frames: frames.len() as i32,
@@ -549,6 +591,16 @@ pub fn match_frames(
     drawn_at: &[f64],
     picture_changed: Option<&[bool]>,
 ) -> Option<Vec<StoredFrame>> {
+    match_frames_detailed(source, drawn_at, picture_changed).map(|r| r.matches)
+}
+
+/// Full port of `matchFrames` in `app/src/main/video/frame-match.ts` returning both matched rows
+/// and the search-window metadata required by `align_whole_recording`.
+pub fn match_frames_detailed(
+    source: &[SourceFrame],
+    drawn_at: &[f64],
+    picture_changed: Option<&[bool]>,
+) -> Option<MatchResult> {
     if source.is_empty() || drawn_at.is_empty() {
         return None;
     }
@@ -559,7 +611,8 @@ pub fn match_frames(
     let usable_pic = picture_changed.filter(|pc| pc.len() == drawn_at.len());
     let appeared = usable_pic.and_then(|pc| appearance_latency(&frames, drawn_at, pc, period_ms));
 
-    let window_lo = (CAPTURE_LATENCY_MS - period_ms / 2.0).round() as i64;
+    // Match JS Math.round (half toward +inf) for negative values
+    let window_lo = ((CAPTURE_LATENCY_MS - period_ms / 2.0) + 0.5).floor() as i64;
     let search_hi = window_lo + (period_ms.round() as i64).max(1) - 1;
     let search_lo = match appeared {
         Some(a) => a.max(window_lo).min(search_hi),
@@ -683,7 +736,9 @@ pub fn match_frames(
     if tied.is_empty() {
         return None;
     }
-    let best_offset = tied[tied.len() / 2] as f64;
+    let best_offset_int = tied[tied.len() / 2];
+    let best_offset = best_offset_int as f64;
+    let tied_range_ms = (tied[0], *tied.last().unwrap_or(&tied[0]));
     let picked = pick(best_offset, true);
 
     let first_drawn = drawn_at[0];
@@ -715,7 +770,13 @@ pub fn match_frames(
     if matches.is_empty() {
         None
     } else {
-        Some(matches)
+        Some(MatchResult {
+            matches,
+            search_range_ms: (search_lo, search_hi),
+            source_period_ms: period_ms,
+            offset_ms: best_offset_int,
+            tied_range_ms,
+        })
     }
 }
 
@@ -965,6 +1026,7 @@ mod tests {
                 media_time: (k as f64) / 24.0,
                 display_at: 1000.0 + (k as f64) * period_ms,
                 presented_frames: Some(k as i64),
+                thumb: None,
             })
             .collect();
         let drawn_at: Vec<f64> = (0..80)
@@ -973,6 +1035,18 @@ mod tests {
         let matched = match_frames(&source, &drawn_at, None).expect("matched");
         assert!(matched.len() >= 28);
         assert!(matched.iter().all(|m| m.captured));
+
+        // Verify unestimated gap has anime_missing == 0 (never inflated by technical gap count)
+        let p = 1.0 / 24.0;
+        let unestimated_gap_table = vec![
+            StoredFrame { media_time: 0.0, frame_index: 0, captured: true, verified: FrameVerify::Unknown, misaligned: false, presented_frames: None, anime_gap_missing: None },
+            StoredFrame { media_time: p, frame_index: 2, captured: true, verified: FrameVerify::Unknown, misaligned: false, presented_frames: None, anime_gap_missing: None },
+            StoredFrame { media_time: p * 5.0, frame_index: 10, captured: true, verified: FrameVerify::Unknown, misaligned: false, presented_frames: None, anime_gap_missing: None },
+            StoredFrame { media_time: p * 6.0, frame_index: 12, captured: true, verified: FrameVerify::Unknown, misaligned: false, presented_frames: None, anime_gap_missing: None },
+        ];
+        let c = count_frame_table(&unestimated_gap_table);
+        assert_eq!(c.unreported, 3);
+        assert_eq!(c.anime_missing, 0);
     }
 
     #[test]

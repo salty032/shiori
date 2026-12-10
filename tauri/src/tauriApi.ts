@@ -55,16 +55,19 @@ function toSettingsPatch(patch: Partial<Settings>): SettingsPatch {
 }
 
 export async function installTauriApi(): Promise<BootInfo_Serialize> {
+  // Subscribe to backend push notices BEFORE calling bootInfo() (which sets RENDERER_READY=true)
+  // so zero notices can be dropped in the gap between drain_pending_notices() and listen().
+  const notice = channel<AppNotice>()
+  await listen<AppNotice>('shiori://app-notice', (ev) => {
+    notice.emit(ev.payload)
+  })
+
   const boot = await commands.bootInfo()
 
   setMediaUrlResolver(
     (id, kind) => `http://127.0.0.1:${boot.httpPort}/capfile?id=${id}&kind=${kind}`,
   )
 
-  const notice = channel<AppNotice>()
-  void listen<AppNotice>('shiori://app-notice', (ev) => {
-    notice.emit(ev.payload)
-  })
   const dragTruncated = channel<{ requested: number; copied: number }>()
   const noop = channel<never>()
 
@@ -267,7 +270,7 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
     const isEn = boot.settings.language === 'en'
     if (boot.settingsLoadProblem === 'corrupt') {
       notice.emit({
-        level: 'warning',
+        level: 'error',
         message: isEn
           ? 'Your settings file was damaged, so Shiori started with default settings.'
           : '設定ファイルが破損していたため、デフォルト設定で起動しました。',
@@ -275,7 +278,7 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
       })
     } else if (boot.settingsLoadProblem === 'unreadable') {
       notice.emit({
-        level: 'warning',
+        level: 'error',
         message: isEn
           ? 'Shiori could not read your settings file, so it started with default settings.\nTo protect the original file, settings changed during this session will not be saved. Restart Shiori.'
           : '設定ファイルを読み込めなかったため、デフォルト設定で起動しました。\n元の設定ファイルを守るため、この起動中に変更した設定はファイルへ保存されません。Shiori を再起動してください。',

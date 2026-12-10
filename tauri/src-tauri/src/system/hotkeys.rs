@@ -5,13 +5,17 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 use crate::browser::hotkey::to_tauri_shortcut;
 use crate::commands::AppState;
-use crate::types::Lang;
+use crate::system::busy::NotifyUntilFixed;
+use crate::system::window::emit_or_queue_notice;
+use crate::types::{Lang, Settings};
 
 #[derive(Clone, Default)]
 pub struct HotkeyRegistry {
     /// Stores the normalized hotkey (e.g. `"Alt+S"`) ONLY while actively registered with the OS.
     capture_shortcut: Arc<Mutex<Option<String>>>,
     clip_shortcut: Arc<Mutex<Option<String>>>,
+    capture_notify: NotifyUntilFixed,
+    clip_notify: NotifyUntilFixed,
 }
 
 fn capture_register_err(lang: Lang, hotkey: &str) -> String {
@@ -51,6 +55,69 @@ impl HotkeyRegistry {
             .unwrap_or(false)
     }
 
+    pub fn unregister_all(&self, app: &AppHandle) {
+        let gs = app.global_shortcut();
+        if let Ok(mut g) = self.capture_shortcut.lock() {
+            if let Some(prev) = g.take() {
+                let _ = gs.unregister(to_tauri_shortcut(&prev).as_str());
+            }
+        }
+        if let Ok(mut g) = self.clip_shortcut.lock() {
+            if let Some(prev) = g.take() {
+                let _ = gs.unregister(to_tauri_shortcut(&prev).as_str());
+            }
+        }
+    }
+
+    /// Reclaims unregistered hotkeys on window focus using `NotifyUntilFixed` so repeated focus
+    /// never spams the user while still surfacing persistent failure once.
+    pub fn reclaim_on_focus(&self, app: &AppHandle, settings: &Settings) {
+        if !self.is_capture_registered() {
+            match self.register_capture(app, &settings.capture_hotkey, settings.language) {
+                Ok(()) => self.capture_notify.on_success(),
+                Err(err) => {
+                    if self.capture_notify.on_failure() {
+                        emit_or_queue_notice(app, "error", &err, true);
+                    }
+                }
+            }
+        }
+        if !self.is_clip_registered() {
+            match self.register_clip(app, &settings.clip_hotkey, settings.language) {
+                Ok(()) => self.clip_notify.on_success(),
+                Err(err) => {
+                    if self.clip_notify.on_failure() {
+                        emit_or_queue_notice(app, "error", &err, true);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn register_capture_startup(&self, app: &AppHandle, hotkey: &str, lang: Lang) {
+        match self.register_capture(app, hotkey, lang) {
+            Ok(()) => self.capture_notify.on_success(),
+            Err(err) => {
+                eprintln!("[hotkey] {err}");
+                if self.capture_notify.on_failure() {
+                    emit_or_queue_notice(app, "error", &err, true);
+                }
+            }
+        }
+    }
+
+    pub fn register_clip_startup(&self, app: &AppHandle, hotkey: &str, lang: Lang) {
+        match self.register_clip(app, hotkey, lang) {
+            Ok(()) => self.clip_notify.on_success(),
+            Err(err) => {
+                eprintln!("[hotkey] {err}");
+                if self.clip_notify.on_failure() {
+                    emit_or_queue_notice(app, "error", &err, true);
+                }
+            }
+        }
+    }
+
     pub fn register_capture(
         &self,
         app: &AppHandle,
@@ -60,8 +127,6 @@ impl HotkeyRegistry {
         let tauri_str = to_tauri_shortcut(normalized_hotkey);
         let gs = app.global_shortcut();
 
-        // Clear slot as soon as previous OS registration is removed so failed registration
-        // never leaves stale state claiming a shortcut is still active.
         let previous = self.capture_shortcut.lock().ok().and_then(|mut g| g.take());
         if let Some(ref prev) = previous {
             let prev_tauri = to_tauri_shortcut(prev);
@@ -91,9 +156,13 @@ impl HotkeyRegistry {
         if let Ok(mut g) = self.capture_shortcut.lock() {
             *g = Some(normalized_hotkey.to_string());
         }
+        self.capture_notify.on_success();
         Ok(())
     }
 
+    /// Changes the capture hotkey. On failure, attempts to restore the previous hotkey; if
+    /// restoring the previous hotkey ALSO fails, emits an error notice for the lost previous key
+    /// too (matching `app/src/main/system/hotkey-slot.ts:36-42`).
     pub fn change_capture(
         &self,
         app: &AppHandle,
@@ -116,7 +185,9 @@ impl HotkeyRegistry {
             Ok(()) => Ok(()),
             Err(err) => {
                 if let Some(prev) = current {
-                    let _ = self.register_capture(app, &prev, lang);
+                    if let Err(rollback_err) = self.register_capture(app, &prev, lang) {
+                        emit_or_queue_notice(app, "error", &rollback_err, true);
+                    }
                 }
                 Err(err)
             }
@@ -162,6 +233,7 @@ impl HotkeyRegistry {
         if let Ok(mut g) = self.clip_shortcut.lock() {
             *g = Some(normalized_hotkey.to_string());
         }
+        self.clip_notify.on_success();
         Ok(())
     }
 
@@ -187,7 +259,9 @@ impl HotkeyRegistry {
             Ok(()) => Ok(()),
             Err(err) => {
                 if let Some(prev) = current {
-                    let _ = self.register_clip(app, &prev, lang);
+                    if let Err(rollback_err) = self.register_clip(app, &prev, lang) {
+                        emit_or_queue_notice(app, "error", &rollback_err, true);
+                    }
                 }
                 Err(err)
             }

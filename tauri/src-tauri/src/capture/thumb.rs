@@ -1,15 +1,20 @@
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 
 use crate::db::ShioriDb;
-use crate::system::paths::AppPaths;
+use crate::system::paths::{normalized_path_key, AppPaths};
 use crate::types::{RepairThumbsResult, Settings};
 use crate::video::ffmpeg::ffmpeg_command;
 
 const THUMB_TARGET_WIDTH: u32 = 480;
 const THUMB_JPEG_QUALITY: u8 = 85;
+
+/// Shared mutual-exclusion lock between startup `backfill_missing_thumbnails` and manual
+/// `repair_all_thumbnails` (matching `exclusiveTask()` in `ipc-images.ts:36-37`).
+static THUMB_GEN_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn thumb_path_for(paths: &AppPaths, original_path: &Path, ext: &str) -> PathBuf {
     let stem = original_path
@@ -103,7 +108,54 @@ fn generate_thumb_for_row(
     }
 }
 
+/// One-time migration moving legacy `*_t.jpg`/`*_t.png` thumbnails stored alongside originals in
+/// `captures/` into `thumbnails/`, matching `app/src/main/capture/migrate-thumbnails.ts`.
+/// Skips moving production files in dev-isolated mode (`is_owned_path` guard).
+pub fn migrate_thumbnails_to_own_dir(db: &ShioriDb) {
+    let marker = db.paths.data_dir.join(".thumbnails-migrated");
+    if marker.is_file() {
+        return;
+    }
+    let Ok(rows) = db.list_images_for_thumb_check() else {
+        return;
+    };
+    let thumbs_key = normalized_path_key(&db.paths.thumbnails_dir);
+    let _ = std::fs::create_dir_all(&db.paths.thumbnails_dir);
+
+    for (id, _filepath, thumb_opt, _media_type) in rows {
+        let Some(old_str) = thumb_opt else {
+            continue;
+        };
+        let old_path = PathBuf::from(&old_str);
+        let old_key = normalized_path_key(&old_path);
+        if old_key.starts_with(&format!("{thumbs_key}\\")) {
+            continue;
+        }
+        if !old_path.is_file() {
+            continue;
+        }
+        if db.paths.is_dev_isolated && !db.paths.is_owned_path(&old_path) {
+            continue;
+        }
+        let Some(fname) = old_path.file_name() else {
+            continue;
+        };
+        let dest = db.paths.thumbnails_dir.join(fname);
+        if dest.is_file() || std::fs::rename(&old_path, &dest).is_ok() {
+            let _ = db.set_thumb_path(id, &dest.to_string_lossy());
+        } else if std::fs::copy(&old_path, &dest).is_ok() {
+            if db.set_thumb_path(id, &dest.to_string_lossy()).is_ok() {
+                let _ = std::fs::remove_file(&old_path);
+            }
+        }
+    }
+    let _ = std::fs::write(&marker, "1");
+}
+
 pub fn backfill_missing_thumbnails(db: &ShioriDb, settings: &Settings, ffmpeg: &Path) {
+    let Ok(_guard) = THUMB_GEN_LOCK.try_lock() else {
+        return;
+    };
     let Ok(rows) = db.list_images_missing_thumb() else {
         return;
     };
@@ -121,6 +173,9 @@ pub fn repair_all_thumbnails(
     settings: &Settings,
     ffmpeg: &Path,
 ) -> Result<RepairThumbsResult, String> {
+    let Ok(_guard) = THUMB_GEN_LOCK.lock() else {
+        return Err("Thumbnail generator lock poisoned".to_string());
+    };
     let rows = db.list_images_for_thumb_check()?;
     let bases = db.paths.allowed_media_bases(settings);
     let mut repaired: i32 = 0;

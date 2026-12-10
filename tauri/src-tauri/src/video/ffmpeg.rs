@@ -1,11 +1,17 @@
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 pub const MAX_ANALYZED_FRAMES: usize = 20_000;
 pub const SIGNATURE_GRID: usize = 32;
 pub const SIGNATURE_BYTES: usize = SIGNATURE_GRID * SIGNATURE_GRID;
+pub const RECORDING_AUDIO_BITRATE: &str = "192k";
+const FFPROBE_TIMEOUT: Duration = Duration::from_secs(60);
+const FFMPEG_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -28,13 +34,38 @@ pub struct DecodedSignatures {
     pub signatures: Vec<Vec<u8>>,
 }
 
-/// Extracts per-frame PTS (seconds) using `ffmpeg.exe -vf showinfo`.
-/// Enforces `-format_whitelist matroska,mov -protocol_whitelist file` matching Electron `ffmpeg.ts`.
+fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> Result<std::process::ExitStatus, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("ffmpeg timed out after {}s", timeout.as_secs()));
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => return Err(format!("Failed waiting for ffmpeg: {err}")),
+        }
+    }
+}
+
+fn parse_pts_line(line: &str) -> Option<f64> {
+    let pos = line.find("pts_time:")?;
+    let rest = &line[pos + 9..];
+    let token = rest.split_whitespace().next().unwrap_or("");
+    token.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Extracts per-frame PTS (seconds) using `ffmpeg.exe -vf showinfo` with streaming stderr,
+/// `MAX_ANALYZED_FRAMES` early-abort, and a 60s timeout matching Electron `ffmpeg.ts`.
 pub fn get_video_frame_pts(ffmpeg: &Path, video_path: &Path) -> Vec<f64> {
     if !ffmpeg.exists() || !video_path.is_file() {
         return Vec::new();
     }
-    let output = match ffmpeg_command(ffmpeg)
+    let Ok(mut child) = ffmpeg_command(ffmpeg)
         .args([
             "-hide_banner",
             "-format_whitelist",
@@ -50,14 +81,67 @@ pub fn get_video_frame_pts(ffmpeg: &Path, video_path: &Path) -> Vec<f64> {
             "null",
             "-",
         ])
-        .output()
-    {
-        Ok(o) => o,
-        Err(_) => return Vec::new(),
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return Vec::new();
     };
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    parse_pts_from_showinfo(&stderr)
+    let Some(stderr_pipe) = child.stderr.take() else {
+        let _ = child.kill();
+        return Vec::new();
+    };
+    let aborted = Arc::new(AtomicBool::new(false));
+    let aborted_reader = aborted.clone();
+    let reader_handle = thread::spawn(move || -> Vec<f64> {
+        let mut pts = Vec::new();
+        let reader = BufReader::new(stderr_pipe);
+        for line in reader.lines().map_while(Result::ok) {
+            if let Some(v) = parse_pts_line(&line) {
+                pts.push(v);
+                if pts.len() > MAX_ANALYZED_FRAMES {
+                    aborted_reader.store(true, Ordering::SeqCst);
+                    return Vec::new();
+                }
+            }
+        }
+        pts
+    });
+
+    let deadline = Instant::now() + FFPROBE_TIMEOUT;
+    let mut timed_out = false;
+    loop {
+        if aborted.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                break;
+            }
+        }
+    }
+
+    let pts = reader_handle.join().unwrap_or_default();
+    if timed_out || aborted.load(Ordering::Relaxed) {
+        Vec::new()
+    } else {
+        pts
+    }
 }
 
 /// Single-pass FFmpeg decode returning both per-frame PTS and 32x32 grayscale signatures.
@@ -90,39 +174,77 @@ pub fn get_frame_signatures(ffmpeg: &Path, video_path: &Path) -> Result<DecodedS
         .spawn()
         .map_err(|e| format!("Failed to spawn ffmpeg for signatures: {e}"))?;
 
-    let mut stderr_pipe = child.stderr.take().ok_or("missing stderr pipe")?;
-    let stderr_handle = thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stderr_pipe.read_to_string(&mut s);
-        s
+    let stderr_pipe = child.stderr.take().ok_or("missing stderr pipe")?;
+    let aborted = Arc::new(AtomicBool::new(false));
+    let aborted_stderr = aborted.clone();
+    let stderr_handle = thread::spawn(move || -> Vec<f64> {
+        let mut pts = Vec::new();
+        let reader = BufReader::new(stderr_pipe);
+        for line in reader.lines().map_while(Result::ok) {
+            if let Some(v) = parse_pts_line(&line) {
+                pts.push(v);
+                if pts.len() > MAX_ANALYZED_FRAMES {
+                    aborted_stderr.store(true, Ordering::SeqCst);
+                    return Vec::new();
+                }
+            }
+        }
+        pts
     });
 
     let max_bytes = MAX_ANALYZED_FRAMES * SIGNATURE_BYTES;
     let mut stdout_pipe = child.stdout.take().ok_or("missing stdout pipe")?;
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        match stdout_pipe.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if raw.len() + n > max_bytes {
-                    let _ = child.kill();
-                    return Err("Video exceeded MAX_ANALYZED_FRAMES limit".to_string());
-                }
-                raw.extend_from_slice(&buf[..n]);
+    let aborted_stdout = aborted.clone();
+    let stdout_handle = thread::spawn(move || -> Result<Vec<u8>, String> {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            if aborted_stdout.load(Ordering::Relaxed) {
+                return Err("Video exceeded MAX_ANALYZED_FRAMES limit".to_string());
             }
-            Err(_) => break,
+            match stdout_pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if raw.len() + n > max_bytes {
+                        aborted_stdout.store(true, Ordering::SeqCst);
+                        return Err("Video exceeded MAX_ANALYZED_FRAMES limit".to_string());
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                Err(_) => break,
+            }
         }
-    }
+        Ok(raw)
+    });
 
-    let status = child
-        .wait()
-        .map_err(|e| format!("Failed waiting for ffmpeg signatures: {e}"))?;
-    let stderr_str = stderr_handle.join().unwrap_or_default();
+    let deadline = Instant::now() + FFMPEG_TIMEOUT;
+    let status = loop {
+        if aborted.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Video exceeded MAX_ANALYZED_FRAMES limit".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("ffmpeg signature decode timed out".to_string());
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(format!("Failed waiting for ffmpeg signatures: {e}")),
+        }
+    };
+
+    let raw = stdout_handle
+        .join()
+        .map_err(|_| "stdout reader panicked".to_string())??;
+    let pts = stderr_handle.join().unwrap_or_default();
     if !status.success() {
         return Err(format!("ffmpeg signature decode failed: {status}"));
     }
-    let pts = parse_pts_from_showinfo(&stderr_str);
 
     let frame_count = raw.len() / SIGNATURE_BYTES;
     if frame_count != pts.len() {
@@ -140,8 +262,8 @@ pub fn get_frame_signatures(ffmpeg: &Path, video_path: &Path) -> Result<DecodedS
     Ok(DecodedSignatures { pts, signatures })
 }
 
-/// Remuxes a VP8/WebM video file with raw 32-bit float PCM audio into final `.webm` (Opus 128k).
-/// Zero video re-encoding (`-c:v copy`).
+/// Remuxes a VP8/WebM video file with raw 32-bit float PCM audio into final `.webm` (Opus 192k,
+/// matching Electron `RECORDING_AUDIO_BITS_PER_SECOND = 192_000`). Zero video re-encoding (`-c:v copy`).
 pub fn mux_video_and_pcm_audio(
     ffmpeg: &Path,
     video_webm: &Path,
@@ -152,7 +274,7 @@ pub fn mux_video_and_pcm_audio(
 ) -> Result<(), String> {
     let sr = sample_rate.to_string();
     let ch = channels.to_string();
-    let output = ffmpeg_command(ffmpeg)
+    let mut child = ffmpeg_command(ffmpeg)
         .args([
             "-hide_banner",
             "-loglevel",
@@ -177,35 +299,29 @@ pub fn mux_video_and_pcm_audio(
             "-c:a",
             "libopus",
             "-b:a",
-            "128k",
+            RECORDING_AUDIO_BITRATE,
             "-shortest",
             &out_webm.to_string_lossy(),
         ])
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("Failed to spawn ffmpeg mux: {e}"))?;
 
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("ffmpeg mux failed: {err}"));
+    let mut stderr_pipe = child.stderr.take();
+    let stderr_handle = thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(ref mut p) = stderr_pipe {
+            let _ = p.read_to_string(&mut s);
+        }
+        s
+    });
+
+    let status = wait_child_with_timeout(&mut child, FFMPEG_TIMEOUT)?;
+    let err_text = stderr_handle.join().unwrap_or_default();
+    if !status.success() {
+        return Err(format!("ffmpeg mux failed ({status}): {err_text}"));
     }
     Ok(())
-}
-
-fn parse_pts_from_showinfo(stderr: &str) -> Vec<f64> {
-    let mut pts = Vec::new();
-    for line in stderr.lines() {
-        if let Some(pos) = line.find("pts_time:") {
-            let rest = &line[pos + 9..];
-            let token = rest.split_whitespace().next().unwrap_or("");
-            if let Ok(v) = token.parse::<f64>() {
-                if v.is_finite() {
-                    pts.push(v);
-                    if pts.len() > MAX_ANALYZED_FRAMES {
-                        return Vec::new();
-                    }
-                }
-            }
-        }
-    }
-    pts
 }

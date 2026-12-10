@@ -14,9 +14,9 @@
       {
         "title": "Shiori",
         "width": 1280,
-        "height": 820,
-        "minWidth": 800,
-        "minHeight": 600,
+        "height": 800,
+        "minWidth": 960,
+        "minHeight": 480,
         "backgroundColor": "#0d0d10"
       }
     ],

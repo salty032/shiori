@@ -8,25 +8,39 @@ pub mod types;
 pub mod video;
 pub mod win32;
 
+use std::path::Path;
+use std::time::Duration;
+
+use chrono::{DateTime, Local};
 use specta_typescript::Typescript;
 use tauri::Manager;
 use tauri_specta::{collect_commands, Builder};
 
 use crate::browser::bridge::ExtensionBridge;
 use crate::browser::extension_updater::check_extension_update;
-use crate::browser::ws_server::WsHub;
+use crate::browser::ws_server::{WsHub, WS_PORTS};
 use crate::capture::pipeline::CaptureCoordinator;
 use crate::capture::sweep::sweep_orphan_thumbs_if_due;
-use crate::capture::thumb::backfill_missing_thumbnails;
+use crate::capture::thumb::{backfill_missing_thumbnails, migrate_thumbnails_to_own_dir};
 use crate::commands::AppState;
+use crate::db::schema::{
+    consume_restore_marker, list_backups, restore_database, set_aside_broken_database,
+    write_restore_marker, DbInitError,
+};
 use crate::db::ShioriDb;
+use crate::system::busy::{
+    acquire_single_instance_lock, show_confirm_dialog_default_no, show_error_dialog, BusyTasks,
+};
 use crate::system::hotkeys::HotkeyRegistry;
 use crate::system::paths::{resolve_ffmpeg_path, AppPaths};
 use crate::system::settings::SettingsStore;
+use crate::system::shutdown::run_shutdown_teardown;
 use crate::system::tray::create_tray;
-use crate::system::window::{attach_close_handler, emit_or_queue_notice, is_quitting};
+use crate::system::window::{
+    attach_close_handler, emit_or_queue_notice, is_quitting, wait_for_renderer_ready_or_timeout,
+};
 use crate::types::Lang;
-use crate::video::recorder::VideoRecorder;
+use crate::video::recorder::{recheck_marked_clips, VideoRecorder};
 
 pub fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new().commands(collect_commands![
@@ -65,6 +79,170 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
     ])
 }
 
+fn backup_date_label(path: &Path) -> String {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map(|mtime| {
+            let dt: DateTime<Local> = mtime.into();
+            dt.format("%Y/%m/%d %H:%M:%S").to_string()
+        })
+        .unwrap_or_else(|_| path.to_string_lossy().to_string())
+}
+
+/// Opens the database or guides the user through backup recovery matching `app/src/main/db/db-startup.ts`.
+fn open_database_or_recover(paths: &AppPaths, lang: Lang) -> Option<ShioriDb> {
+    match ShioriDb::open(paths.clone()) {
+        Ok(db) => Some(db),
+        Err(err) => {
+            eprintln!("[startup] initDb failed: {err}");
+            let db_path_str = paths.db_path.to_string_lossy();
+            match err {
+                DbInitError::VersionTooNew { stored, supported } => {
+                    let msg = match lang {
+                        Lang::Ja => format!(
+                            "このデータベースは新しい Shiori で更新済みのため、このバージョンでは開けません。\n\n\
+                             データを変更せず停止しました。Shiori を最新版へ戻してから起動してください。\n\n\
+                             データベースの版: {stored} / このアプリの対応版: {supported}"
+                        ),
+                        Lang::En => format!(
+                            "This database was updated by a newer version of Shiori and cannot be opened by this version.\n\n\
+                             Shiori stopped without changing your data. Install the latest version, then try again.\n\n\
+                             Database schema: {stored} / supported schema: {supported}"
+                        ),
+                    };
+                    show_error_dialog("Shiori", &msg);
+                    None
+                }
+                DbInitError::MigrationBackupFailed { .. } => {
+                    let msg = match lang {
+                        Lang::Ja => format!(
+                            "更新前のデータベースをバックアップできなかったため、データを変更せず起動を中止しました。\n\n\
+                             ディスクの空き容量とウイルス対策ソフトを確認してから、もう一度起動してください。\n\n\
+                             {db_path_str}"
+                        ),
+                        Lang::En => format!(
+                            "Shiori could not back up your database before updating its structure, so it stopped without changing your data.\n\n\
+                             Check free disk space and your antivirus software, then try again.\n\n\
+                             {db_path_str}"
+                        ),
+                    };
+                    show_error_dialog("Shiori", &msg);
+                    None
+                }
+                DbInitError::Other { .. } => {
+                    let msg = match lang {
+                        Lang::Ja => {
+                            "データベースを開けなかったため起動できませんでした。\n\n\
+                             他のプロセスがファイルをロックしていないか確認するか、PC を再起動してからもう一度お試しください。"
+                        }
+                        Lang::En => {
+                            "Shiori could not start because its database could not be opened.\n\n\
+                             Check that no other program is locking the file, or restart your PC and try again."
+                        }
+                    };
+                    show_error_dialog("Shiori", msg);
+                    None
+                }
+                DbInitError::Corrupt { .. } => {
+                    let backups = list_backups(&paths.db_path);
+                    let Some(newest) = backups.first() else {
+                        let msg = match lang {
+                            Lang::Ja => format!(
+                                "データベースが壊れており、戻せるバックアップがありませんでした。\n\n\
+                                 画像と動画そのものは別のファイルなので消えていません。タグ・メモ・タイムシートは\n\
+                                 失われます。次のファイルを別の場所へ移してから、Shiori をもう一度起動してください。\n\n\
+                                 {db_path_str}"
+                            ),
+                            Lang::En => format!(
+                                "Your database is damaged and there is no backup to restore.\n\n\
+                                 Your images and videos are separate files and are still there. Tags, memos and timesheet\n\
+                                 entries will be lost. Move the file below somewhere safe, then start Shiori again.\n\n\
+                                 {db_path_str}"
+                            ),
+                        };
+                        show_error_dialog("Shiori", &msg);
+                        return None;
+                    };
+                    let date_label = backup_date_label(newest);
+                    let (title, body) = match lang {
+                        Lang::Ja => (
+                            "データベースの復元",
+                            format!(
+                                "データベースが壊れています\n\n\
+                                 {date_label} のバックアップから復元できます。\n\n\
+                                 {date_label} より後に付けたタグ・メモ・タイムシートは失われます。壊れたファイルは消さずに\n\
+                                 backups フォルダへ残すので、後から中身を取り出すこともできます。\n\n\
+                                 画像と動画そのものは別のファイルなので、どちらを選んでも消えません。\n\n\
+                                 バックアップから復元しますか？"
+                            ),
+                        ),
+                        Lang::En => (
+                            "Restore the database",
+                            format!(
+                                "Your database is damaged\n\n\
+                                 Shiori can restore the backup taken on {date_label}.\n\n\
+                                 Tags, memos and timesheet entries added after that will be lost. The damaged file is kept\n\
+                                 in the backups folder, so it can still be examined later.\n\n\
+                                 Your images and videos are separate files and are not affected either way.\n\n\
+                                 Restore from backup?"
+                            ),
+                        ),
+                    };
+                    if !show_confirm_dialog_default_no(title, &body) {
+                        return None;
+                    }
+                    let restore_res = set_aside_broken_database(&paths.db_path)
+                        .and_then(|broken| {
+                            restore_database(&paths.db_path, newest)?;
+                            write_restore_marker(&paths.db_path, &date_label);
+                            eprintln!(
+                                "[startup] restored database from {} (broken file kept at {})",
+                                newest.display(),
+                                broken.display()
+                            );
+                            Ok(())
+                        });
+                    if let Err(detail) = restore_res {
+                        let msg = match lang {
+                            Lang::Ja => format!(
+                                "データベースをバックアップから戻せませんでした。\n\n\
+                                 ディスクの空きとウイルス対策ソフトを確認してから、もう一度起動してください。\n\n\
+                                 {detail}"
+                            ),
+                            Lang::En => format!(
+                                "Shiori could not restore the database from a backup.\n\n\
+                                 Check free disk space and your antivirus software, then start Shiori again.\n\n\
+                                 {detail}"
+                            ),
+                        };
+                        show_error_dialog("Shiori", &msg);
+                        return None;
+                    }
+                    match ShioriDb::open(paths.clone()) {
+                        Ok(db) => Some(db),
+                        Err(reopen_err) => {
+                            let msg = match lang {
+                                Lang::Ja => format!(
+                                    "データベースをバックアップから戻せませんでした。\n\n\
+                                     ディスクの空きとウイルス対策ソフトを確認してから、もう一度起動してください。\n\n\
+                                     {reopen_err}"
+                                ),
+                                Lang::En => format!(
+                                    "Shiori could not restore the database from a backup.\n\n\
+                                     Check free disk space and your antivirus software, then start Shiori again.\n\n\
+                                     {reopen_err}"
+                                ),
+                            };
+                            show_error_dialog("Shiori", &msg);
+                            None
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = specta_builder();
@@ -74,17 +252,46 @@ pub fn run() {
         .export(Typescript::default(), "../src/bindings.ts")
         .expect("Failed to export TypeScript bindings");
 
-    let mut paths = AppPaths::resolve_default().expect("Failed to resolve Shiori paths");
-    paths
-        .ensure_initialized()
-        .expect("Failed to initialize Shiori data directory");
+    let mut paths = match AppPaths::resolve_default() {
+        Ok(p) => p,
+        Err(err) => {
+            show_error_dialog("Shiori", &format!("Shiori could not resolve its data paths.\n\n{err}"));
+            return;
+        }
+    };
+
+    // Single-instance guard (distinct mutex for dev-isolated vs production)
+    let Some(_single_instance) = acquire_single_instance_lock(paths.is_dev_isolated) else {
+        return;
+    };
+
+    if let Err(err) = paths.ensure_initialized() {
+        show_error_dialog(
+            "Shiori",
+            &format!("Shiori could not initialize its data folder.\n\n{err}"),
+        );
+        return;
+    }
 
     let bundled_ext_ver = check_extension_update(&paths);
     let settings = SettingsStore::load(paths.settings_path.clone());
     let initial_settings = settings.get();
-    let db = ShioriDb::open(paths).expect("Failed to open Shiori database");
-    let http_port = media_server::spawn_local_media_server(db.clone(), settings.clone())
-        .expect("Failed to start media server");
+
+    let Some(db) = open_database_or_recover(&paths, initial_settings.language) else {
+        return;
+    };
+    let restored_from_date = consume_restore_marker(&paths.db_path);
+
+    let http_port = match media_server::spawn_local_media_server(db.clone(), settings.clone()) {
+        Ok(port) => port,
+        Err(err) => {
+            show_error_dialog(
+                "Shiori",
+                &format!("Shiori could not start its local media server.\n\n{err}"),
+            );
+            return;
+        }
+    };
     let ffmpeg_path = resolve_ffmpeg_path();
 
     let hub = WsHub::new(&initial_settings);
@@ -92,6 +299,7 @@ pub fn run() {
     let capture = CaptureCoordinator::default();
     let recorder = VideoRecorder::default();
     let hotkeys = HotkeyRegistry::default();
+    let busy = BusyTasks::default();
 
     let state = AppState {
         db: db.clone(),
@@ -100,8 +308,9 @@ pub fn run() {
         ffmpeg_path: ffmpeg_path.clone(),
         bridge: bridge.clone(),
         capture,
-        recorder,
+        recorder: recorder.clone(),
         hotkeys: hotkeys.clone(),
+        busy,
     };
 
     tauri::Builder::default()
@@ -111,15 +320,36 @@ pub fn run() {
         .setup(move |app| {
             builder.mount_events(app)?;
 
+            if let Some(date) = restored_from_date {
+                let msg = match initial_settings.language {
+                    Lang::Ja => format!(
+                        "データベースが壊れていたため、{date} のバックアップから復元しました。それより後に追加したタグ・メモ・タイムシートは含まれていません。"
+                    ),
+                    Lang::En => format!(
+                        "Your database was damaged, so Shiori restored the backup from {date}. Anything added after that is not included."
+                    ),
+                };
+                emit_or_queue_notice(app.handle(), "warning", &msg, true);
+            }
+
             // Start WebSocket server & extension bridge
             let app_ws = app.handle().clone();
             let ws_lang = initial_settings.language;
             hub.start(move || {
+                let ports = WS_PORTS
+                    .iter()
+                    .map(|p| p.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 let msg = match ws_lang {
-                    Lang::Ja => "ブラウザ拡張との接続ポートを確保できませんでした。別の Shiori が起動していないか確認してください。",
-                    Lang::En => "Could not bind any WebSocket port for the browser extension. Check if another Shiori instance is running.",
+                    Lang::Ja => format!(
+                        "ブラウザ拡張と接続できません。ポート {ports} は、すべて他のアプリが使用しているか、Windows によって予約されています。PC を再起動すると解消することがあります。"
+                    ),
+                    Lang::En => format!(
+                        "Shiori cannot connect to the browser extension. Ports {ports} are all taken by other apps or reserved by Windows. Restarting your PC often clears this."
+                    ),
                 };
-                emit_or_queue_notice(&app_ws, "error", msg, true);
+                emit_or_queue_notice(&app_ws, "error", &msg, true);
             });
             bridge.start_listener(app.handle().clone());
 
@@ -131,32 +361,57 @@ pub fn run() {
                 attach_close_handler(&win, app.handle().clone());
             }
 
-            // Register global capture & clip hotkeys (e.g. Alt+S, Alt+D)
-            if let Err(err) = hotkeys.register_capture(
+            // Register global capture & clip hotkeys (deduped via NotifyUntilFixed on focus reclaim)
+            hotkeys.register_capture_startup(
                 app.handle(),
                 &initial_settings.capture_hotkey,
                 initial_settings.language,
-            ) {
-                eprintln!("[hotkey] {err}");
-                emit_or_queue_notice(app.handle(), "error", &err, true);
-            }
-            if let Err(err) = hotkeys.register_clip(
+            );
+            hotkeys.register_clip_startup(
                 app.handle(),
                 &initial_settings.clip_hotkey,
                 initial_settings.language,
-            ) {
-                eprintln!("[hotkey] {err}");
-                emit_or_queue_notice(app.handle(), "error", &err, true);
-            }
+            );
 
-            // Background maintenance (delayed so initial library render stays snappy)
+            // Background thumbnail migration + missing thumbnail backfill (matches bootstrap.ts:150-152)
+            let db_thumb = db.clone();
+            let settings_thumb = settings.clone();
+            let ffmpeg_thumb = ffmpeg_path.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let st = settings_thumb.get();
+                migrate_thumbnails_to_own_dir(&db_thumb);
+                backfill_missing_thumbnails(&db_thumb, &st, &ffmpeg_thumb);
+            });
+
+            // Deferred follow-up maintenance after renderer ready (+5s grace, 30s safety timeout),
+            // running in lightest-first order (matches bootstrap.ts:313-347):
+            // 1. backfill_frame_counts (DB only)
+            // 2. recheck_marked_clips (yields while recording)
+            // 3. sweep_orphan_thumbs_if_due (disk scan, weekly throttled)
+            let app_bg = app.handle().clone();
             let db_bg = db.clone();
-            let settings_bg = settings.clone();
             let ffmpeg_bg = ffmpeg_path.clone();
+            let recorder_bg = recorder.clone();
             tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                wait_for_renderer_ready_or_timeout(
+                    Duration::from_secs(5),
+                    Duration::from_secs(30),
+                )
+                .await;
+
+                let db_counts = db_bg.clone();
+                let fixed = tauri::async_runtime::spawn_blocking(move || {
+                    db_counts.backfill_frame_counts()
+                })
+                .await
+                .unwrap_or(0);
+                if fixed > 0 {
+                    eprintln!("[frame-counts] recounted {fixed} clip(s) from the stored frame tables");
+                }
+
+                recheck_marked_clips(app_bg, db_bg.clone(), ffmpeg_bg, recorder_bg).await;
+
                 let _ = tauri::async_runtime::spawn_blocking(move || {
-                    backfill_missing_thumbnails(&db_bg, &settings_bg.get(), &ffmpeg_bg);
                     sweep_orphan_thumbs_if_due(&db_bg);
                 })
                 .await;
@@ -166,7 +421,7 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while building Shiori")
-        .run(|_app_handle, event| match event {
+        .run(|app_handle, event| match event {
             tauri::RunEvent::ExitRequested { api, .. } => {
                 if !is_quitting() {
                     // Keep Rust backend resident in system tray even when WebView2 window is destroyed
@@ -174,7 +429,7 @@ pub fn run() {
                 }
             }
             tauri::RunEvent::Exit => {
-                win32::drag::cleanup_drag_temp_dir();
+                run_shutdown_teardown(app_handle);
             }
             _ => {}
         });

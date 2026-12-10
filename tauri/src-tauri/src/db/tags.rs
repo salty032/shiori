@@ -33,17 +33,15 @@ pub fn prune_orphan_tags(conn: &Connection) -> Result<(), String> {
 }
 
 fn normalize_new_tag_name(raw: &str) -> Option<String> {
-    let normalized = raw
-        .trim()
-        .to_lowercase()
+    let trimmed: String = raw.trim().to_lowercase().chars().take(64).collect();
+    let normalized = trimmed
         .split_whitespace()
         .collect::<Vec<_>>()
         .join("_");
-    let capped: String = normalized.chars().take(64).collect();
-    if capped.is_empty() {
+    if normalized.is_empty() {
         None
     } else {
-        Some(capped)
+        Some(normalized)
     }
 }
 
@@ -259,15 +257,21 @@ pub fn get_image_tags(conn: &Connection, image_id: i64) -> Result<Vec<ImageTag>,
 }
 
 pub fn get_image_tags_bulk(conn: &Connection, ids: &[i64]) -> Result<Vec<ImageTagsEntry>, String> {
-    if ids.is_empty() {
+    let mut seen = std::collections::HashSet::new();
+    let unique_ids: Vec<i64> = ids
+        .iter()
+        .copied()
+        .filter(|&id| id > 0 && seen.insert(id))
+        .collect();
+    if unique_ids.is_empty() {
         return Ok(Vec::new());
     }
     let mut grouped: HashMap<i64, Vec<ImageTag>> = HashMap::new();
-    for &id in ids {
+    for &id in &unique_ids {
         grouped.entry(id).or_default();
     }
 
-    let placeholders = vec!["?"; ids.len()].join(",");
+    let placeholders = vec!["?"; unique_ids.len()].join(",");
     let sql = format!(
         "SELECT it.image_id, t.name, it.source
          FROM image_tags it
@@ -276,7 +280,7 @@ pub fn get_image_tags_bulk(conn: &Connection, ids: &[i64]) -> Result<Vec<ImageTa
          ORDER BY (it.source = 'manual') DESC, t.name ASC"
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    let params: Vec<Value> = ids.iter().map(|&id| Value::Integer(id)).collect();
+    let params: Vec<Value> = unique_ids.iter().map(|&id| Value::Integer(id)).collect();
     let rows = stmt
         .query_map(params_from_iter(params), |r| {
             let src: String = r.get(2)?;
@@ -294,11 +298,11 @@ pub fn get_image_tags_bulk(conn: &Connection, ids: &[i64]) -> Result<Vec<ImageTa
         grouped.entry(id).or_default().push(tag);
     }
 
-    Ok(ids
-        .iter()
-        .map(|&image_id| ImageTagsEntry {
+    Ok(unique_ids
+        .into_iter()
+        .map(|image_id| ImageTagsEntry {
             image_id: JsInt(image_id),
-            tags: grouped.remove(&image_id).unwrap_or_default(),
+            tags: grouped.get(&image_id).cloned().unwrap_or_default(),
         })
         .collect())
 }

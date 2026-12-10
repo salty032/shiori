@@ -1,0 +1,98 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use tauri::{AppHandle, Manager};
+
+use crate::browser::ws_server::AppToExtensionMessage;
+use crate::commands::AppState;
+use crate::system::busy::show_confirm_dialog_default_no;
+use crate::system::window::mark_quitting;
+use crate::types::Lang;
+
+static QUIT_CONFIRM_PENDING: AtomicBool = AtomicBool::new(false);
+static TEARDOWN_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Runs idempotent shutdown teardown: stops active recording (releasing browser UI), unregisters
+/// all global shortcuts, stops the local WebSocket server, and removes drag temp files.
+pub fn run_shutdown_teardown(app: &AppHandle) {
+    if TEARDOWN_DONE
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    if let Some(state) = app.try_state::<AppState>() {
+        if state.recorder.is_in_progress() {
+            state.recorder.stop_if_active();
+            state
+                .bridge
+                .hub()
+                .broadcast(&AppToExtensionMessage::PostCapture {
+                    immediate: Some(true),
+                });
+        }
+        state.hotkeys.unregister_all(app);
+        state.bridge.hub().stop();
+    }
+    crate::win32::drag::cleanup_drag_temp_dir();
+}
+
+/// Centralized quit flow matching `app/src/main/system/shutdown.ts`:
+/// - If any task or recording is active, asks for confirmation (default: Cancel).
+/// - Prevents concurrent confirmation dialogs.
+/// - On confirmation (or when idle), runs idempotent teardown and exits cleanly.
+pub fn request_quit(app: &AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        mark_quitting();
+        app.exit(0);
+        return;
+    };
+
+    let lang = state.settings.get().language;
+    let recording = state.recorder.is_in_progress();
+    let labels = state.busy.active_labels(lang, recording);
+
+    if labels.is_empty() {
+        mark_quitting();
+        run_shutdown_teardown(app);
+        app.exit(0);
+        return;
+    }
+
+    if QUIT_CONFIRM_PENDING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    let sep = match lang {
+        Lang::Ja => "・",
+        Lang::En => ", ",
+    };
+    let joined = labels.join(sep);
+    let (title, body) = match lang {
+        Lang::Ja => (
+            "終了の確認",
+            format!(
+                "{joined}が進行中です。\n\n終了すると、進行中の処理は中断されます。\n処理を中止して終了しますか？"
+            ),
+        ),
+        Lang::En => (
+            "Confirm quit",
+            format!(
+                "Still running: {joined}\n\nQuitting cancels anything in progress.\nStop and quit?"
+            ),
+        ),
+    };
+
+    let app_clone = app.clone();
+    std::thread::spawn(move || {
+        let proceed = show_confirm_dialog_default_no(title, &body);
+        QUIT_CONFIRM_PENDING.store(false, Ordering::SeqCst);
+        if proceed {
+            mark_quitting();
+            run_shutdown_teardown(&app_clone);
+            app_clone.exit(0);
+        }
+    });
+}

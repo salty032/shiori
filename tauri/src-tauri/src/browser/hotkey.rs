@@ -91,6 +91,7 @@ fn normalize_main_key(raw: &str) -> Option<String> {
     if (bytes.len() == 2 || bytes.len() == 3)
         && (bytes[0] == b'f' || bytes[0] == b'F')
         && raw[1..].bytes().all(|b| b.is_ascii_digit())
+        && !raw[1..].starts_with('0')
     {
         if let Ok(num) = raw[1..].parse::<u8>() {
             if (1..=24).contains(&num) {
@@ -137,7 +138,11 @@ mod tests {
         );
         assert_eq!(normalize_capture_hotkey("S"), None);
         assert_eq!(normalize_capture_hotkey("Ctrl+Alt"), None);
+        assert_eq!(normalize_capture_hotkey("Alt+F01"), None);
+        assert_eq!(normalize_capture_hotkey("Alt+Plus"), None);
+        assert_eq!(normalize_capture_hotkey("Alt+Alt+S").as_deref(), Some("Alt+S"));
         assert_eq!(capture_hotkey_main_key("Alt+S"), "S");
         assert_eq!(to_tauri_shortcut("Ctrl+Up"), "Control+ArrowUp");
+        assert_eq!(to_tauri_shortcut("CommandOrControl+S"), "Control+S");
     }
 }

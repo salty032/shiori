@@ -58,6 +58,7 @@ struct ExtensionStateInner {
     reload_requested_for: Option<String>,
     reload_requested_at: Option<Instant>,
     reload_notified: bool,
+    last_extension_version: Option<String>,
 }
 
 #[derive(Clone)]
@@ -117,6 +118,9 @@ impl ExtensionBridge {
             .unwrap_or(false);
 
         if let Ok(mut guard) = self.inner.lock() {
+            if let Some(ref ver) = msg.version {
+                guard.last_extension_version = Some(ver.clone());
+            }
             if msg.focused {
                 guard.last_focused_at = Some(now);
             }
@@ -228,8 +232,14 @@ impl ExtensionBridge {
 
     /// Atomically applies a fresh `TimecodeMessage` reply (metadata + browser window + video rect +
     /// fullscreen flag) so capture/recording callers never race with `start_listener`.
-    pub fn apply_timecode_target(&self, msg: &TimecodeMessage) {
+    /// When `clear_missing_video_rect` is true (still capture), a `None` `video_rect` clears any
+    /// stale previous rect; when false (recording), only replies carrying a `video_rect` update
+    /// target state (matching `recording.ts:309-314`).
+    pub fn apply_timecode_target(&self, msg: &TimecodeMessage, clear_missing_video_rect: bool) {
         if let Ok(mut guard) = self.inner.lock() {
+            if !clear_missing_video_rect && msg.video_rect.is_none() {
+                return;
+            }
             guard.last_timecode = Some(CaptureTimecode {
                 title: msg.title.clone(),
                 current_time: msg.current_time,
@@ -237,19 +247,24 @@ impl ExtensionBridge {
                 video_size: msg.video_size,
             });
             guard.last_timecode_at = Some(Instant::now());
-            if msg.video_rect.is_some() {
-                guard.browser_window = Some(BrowserWindowRect {
-                    left: msg.window_left,
-                    top: msg.window_top,
-                    width: msg.window_width,
-                    height: msg.window_height,
-                    inner_width: msg.inner_width,
-                    inner_height: msg.inner_height,
-                });
-                guard.video_rect = msg.video_rect;
-                guard.browser_fullscreen = msg.fullscreen;
-            }
+            guard.browser_window = Some(BrowserWindowRect {
+                left: msg.window_left,
+                top: msg.window_top,
+                width: msg.window_width,
+                height: msg.window_height,
+                inner_width: msg.inner_width,
+                inner_height: msg.inner_height,
+            });
+            guard.video_rect = msg.video_rect;
+            guard.browser_fullscreen = msg.fullscreen;
         }
+    }
+
+    pub fn last_extension_version(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.last_extension_version.clone())
     }
 
     pub fn set_suppress_target_updates(&self, suppress: bool) {
@@ -354,9 +369,15 @@ impl ExtensionBridge {
         });
     }
 
-    /// Requests a fresh timecode from the extension after `pre-capture` and waits up to
-    /// `timeout_ms` (preferring a focused tab, or accepting an unfocused reply after 100ms grace).
-    pub async fn request_preferred_timecode(&self, timeout_ms: u64) -> Option<TimecodeMessage> {
+    /// Requests a fresh timecode from the extension and waits up to `timeout_ms` (preferring a
+    /// focused tab, or accepting an unfocused reply after 100ms grace).
+    /// When `hide_player_ui` is true (still capture), broadcasts `pre-capture` first; when false
+    /// (recording target probe), sends `request-timecode { immediate: true }` without hiding UI.
+    pub async fn request_preferred_timecode(
+        &self,
+        timeout_ms: u64,
+        hide_player_ui: bool,
+    ) -> Option<TimecodeMessage> {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
@@ -364,13 +385,15 @@ impl ExtensionBridge {
         let request_id = format!("{now_ms}-{}", uuid::Uuid::new_v4());
         let mut rx = self.hub.subscribe();
 
-        self.hub.broadcast(&AppToExtensionMessage::PreCapture {
-            hold_ms: None,
-            video: None,
-        });
+        if hide_player_ui {
+            self.hub.broadcast(&AppToExtensionMessage::PreCapture {
+                hold_ms: None,
+                video: None,
+            });
+        }
         self.hub.broadcast(&AppToExtensionMessage::RequestTimecode {
             request_id: request_id.clone(),
-            immediate: None,
+            immediate: if hide_player_ui { None } else { Some(true) },
         });
 
         let overall_deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);

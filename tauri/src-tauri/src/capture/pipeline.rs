@@ -87,9 +87,14 @@ impl CaptureCoordinator {
         settings_store: SettingsStore,
         bridge: ExtensionBridge,
     ) {
-        // Do not capture when Shiori's own window is focused
+        // Do not capture when Shiori's own window is focused or a video recording is active
         if let Some(win) = app.get_webview_window("main") {
             if win.is_focused().unwrap_or(false) {
+                return;
+            }
+        }
+        if let Some(state) = app.try_state::<crate::commands::AppState>() {
+            if state.recorder.is_in_progress() {
                 return;
             }
         }
@@ -153,13 +158,13 @@ impl CaptureCoordinator {
             sent: false,
         };
         let latest = bridge
-            .request_preferred_timecode(CAPTURE_TIMECODE_TIMEOUT_MS)
+            .request_preferred_timecode(CAPTURE_TIMECODE_TIMEOUT_MS, true)
             .await;
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         let source_video_size: Option<VideoSize> = latest.as_ref().and_then(|m| m.video_size);
         if let Some(ref msg) = latest {
-            bridge.apply_timecode_target(msg);
+            bridge.apply_timecode_target(msg, true);
         }
 
         let (tc_opt, tc_age, browser_win_opt, video_rect_opt, browser_fs) =
@@ -178,8 +183,8 @@ impl CaptureCoordinator {
                 &app,
                 "warning",
                 match lang {
-                    Lang::Ja => "撮影できる動画が見つかりませんでした",
-                    Lang::En => "No active video target found to capture",
+                    Lang::Ja => "キャプチャ対象を検出できませんでした。対応サイトの動画ページを開き、ブラウザ拡張が有効になっているか確認してください。",
+                    Lang::En => "Nothing to capture. Open a video page on a supported site and check that the browser extension is enabled.",
                 },
                 true,
             );
@@ -231,8 +236,8 @@ impl CaptureCoordinator {
                     &app,
                     "warning",
                     match lang {
-                        Lang::Ja => "動画の上に別のウィンドウが重なっているため中止しました",
-                        Lang::En => "Capture aborted: another window is covering the video",
+                        Lang::Ja => "動画の上に別のウィンドウが重なっているので撮りませんでした",
+                        Lang::En => "Not captured because another window is covering the video",
                     },
                     true,
                 );
@@ -243,14 +248,14 @@ impl CaptureCoordinator {
         // 3. Check custom capture root reachability before capturing
         if let Some(ref custom_root) = settings.capture_root {
             if !PathBuf::from(custom_root).is_dir() {
-                bridge.send_watching_notice(
+                crate::system::window::emit_or_queue_notice(
                     &app,
                     "error",
                     match lang {
-                        Lang::Ja => "保存先フォルダが見つかりません",
-                        Lang::En => "Capture folder is not reachable",
+                        Lang::Ja => "保存先のフォルダに届きません。ドライブがつながっているか確認するか、設定 > データ で保存先を選び直してください。",
+                        Lang::En => "Shiori cannot reach the folder it saves to. Check that the drive is connected, or choose another folder in Settings > Data.",
                     },
-                    false,
+                    true,
                 );
                 return;
             }
@@ -463,6 +468,15 @@ impl CaptureCoordinator {
             }
             Err(err) => {
                 eprintln!("[capture] worker panicked: {err}");
+                bridge.send_watching_notice(
+                    &app,
+                    "error",
+                    match lang {
+                        Lang::Ja => "キャプチャに失敗しました。もう一度お試しください。",
+                        Lang::En => "Capture failed. Please try again.",
+                    },
+                    false,
+                );
             }
         }
     }

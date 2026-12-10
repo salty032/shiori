@@ -37,6 +37,16 @@ impl Type for FiniteF64 {
     }
 }
 
+impl FiniteF64 {
+    pub fn from_finite(v: f64) -> Option<Self> {
+        if v.is_finite() {
+            Some(Self(v))
+        } else {
+            None
+        }
+    }
+}
+
 impl From<f64> for FiniteF64 {
     fn from(v: f64) -> Self {
         Self(if v.is_finite() { v } else { 0.0 })

@@ -59,19 +59,22 @@ pub fn same_rect(a: DipRect, b: DipRect, tolerance: f64) -> bool {
 }
 
 pub fn display_at_point<'a>(displays: &'a [DisplayInfo], x_dip: f64, y_dip: f64) -> Option<&'a DisplayInfo> {
+    let rx = x_dip.round();
+    let ry = y_dip.round();
     if let Some(exact) = displays.iter().find(|d| {
-        x_dip >= d.dip.x
-            && x_dip < d.dip.x + d.dip.width
-            && y_dip >= d.dip.y
-            && y_dip < d.dip.y + d.dip.height
+        rx >= d.dip.x
+            && rx < d.dip.x + d.dip.width
+            && ry >= d.dip.y
+            && ry < d.dip.y + d.dip.height
     }) {
         return Some(exact);
     }
+    // Distance to nearest point on each display rectangle (matching Electron getDisplayNearestPoint)
     displays.iter().min_by(|a, b| {
         let dist = |d: &DisplayInfo| {
-            let cx = d.dip.x + d.dip.width / 2.0;
-            let cy = d.dip.y + d.dip.height / 2.0;
-            (x_dip - cx).hypot(y_dip - cy)
+            let nx = rx.clamp(d.dip.x, d.dip.x + d.dip.width);
+            let ny = ry.clamp(d.dip.y, d.dip.y + d.dip.height);
+            (rx - nx).hypot(ry - ny)
         };
         dist(a)
             .partial_cmp(&dist(b))
@@ -99,7 +102,18 @@ pub fn physical_to_dip_rect(displays: &[DisplayInfo], rect: PhysicalRect) -> Dip
                 && cy >= d.physical.y
                 && cy < d.physical.y + d.physical.height
         })
-        .or_else(|| displays.first());
+        .or_else(|| {
+            displays.iter().min_by(|a, b| {
+                let dist = |d: &DisplayInfo| {
+                    let nx = cx.clamp(d.physical.x, d.physical.x + d.physical.width) as f64;
+                    let ny = cy.clamp(d.physical.y, d.physical.y + d.physical.height) as f64;
+                    ((cx as f64) - nx).hypot((cy as f64) - ny)
+                };
+                dist(a)
+                    .partial_cmp(&dist(b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        });
     if let Some(d) = matched {
         DipRect {
             x: d.dip.x + (rect.x - d.physical.x) as f64 / d.scale_factor,
@@ -160,19 +174,21 @@ pub fn build_display_infos(raw: &[(PhysicalRect, f64, String)]) -> Vec<DisplayIn
                 let np = neighbor.physical;
                 let nd = neighbor.dip;
                 let ns = neighbor.scale_factor;
-                if phys.x == np.x + np.width {
+                let y_overlaps = phys.y < np.y + np.height && phys.y + phys.height > np.y;
+                let x_overlaps = phys.x < np.x + np.width && phys.x + phys.width > np.x;
+                if phys.x == np.x + np.width && y_overlaps {
                     found_origin = Some((nd.x + nd.width, nd.y + (phys.y - np.y) as f64 / ns));
                     break;
                 }
-                if phys.x + phys.width == np.x {
+                if phys.x + phys.width == np.x && y_overlaps {
                     found_origin = Some((nd.x - dip_w, nd.y + (phys.y - np.y) as f64 / ns));
                     break;
                 }
-                if phys.y == np.y + np.height {
+                if phys.y == np.y + np.height && x_overlaps {
                     found_origin = Some((nd.x + (phys.x - np.x) as f64 / ns, nd.y + nd.height));
                     break;
                 }
-                if phys.y + phys.height == np.y {
+                if phys.y + phys.height == np.y && x_overlaps {
                     found_origin = Some((nd.x + (phys.x - np.x) as f64 / ns, nd.y - dip_h));
                     break;
                 }

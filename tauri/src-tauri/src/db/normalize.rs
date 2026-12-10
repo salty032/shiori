@@ -72,18 +72,12 @@ pub fn search_terms(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// Extracts hostname from a URL (stripping leading `www.`). Matches `app/src/shared/url-host.ts`.
-pub fn url_host(url: &str) -> Option<String> {
-    let trimmed = url.trim();
-    let after_scheme = trimmed.split_once("://")?.1;
-    let authority = after_scheme.split(['/', '?', '#']).next()?;
-    let host_port = authority.rsplit('@').next()?;
-    let host = if let Some(rest) = host_port.strip_prefix('[') {
-        rest.split(']').next()?
-    } else {
-        host_port.split(':').next()?
-    };
-    let lower = host.trim().to_ascii_lowercase();
+/// Extracts hostname from a URL (stripping leading `www.`) using WHATWG URL parsing.
+/// Matches `app/src/shared/url-host.ts`.
+pub fn url_host(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    let host = parsed.host_str()?;
+    let lower = host.to_ascii_lowercase();
     if lower.is_empty() {
         return None;
     }
@@ -96,11 +90,21 @@ mod tests {
 
     #[test]
     fn normalizes_japanese_and_fullwidth_identically_to_js() {
-        assert_eq!(normalize_search_text("ｱﾆﾒ １２話！"), "あにめ12話");
+        // Canonical snapshot vectors from app/src/shared/normalize.test.ts (SEARCH_NORMALIZE_VERSION == 1)
+        assert_eq!(SEARCH_NORMALIZE_VERSION, 1);
+        assert_eq!(normalize_search_text("ﾄﾞｷﾄﾞｷ"), "どきどき");
+        assert_eq!(normalize_search_text("ＤＡＹＢＹＥ"), "daybye");
+        assert_eq!(normalize_search_text("【推しの子】第1話"), "推しの子第1話");
+        assert_eq!(normalize_search_text("春野 - DAYBYE (Music Video)"), "春野daybyemusicvideo");
         assert_eq!(normalize_search_text("サーバー"), "さーばー");
         assert_eq!(normalize_search_text("サーバ"), "さーば");
+        assert_eq!(normalize_search_text("🏴\u{200d}☠️"), "");
+        assert_eq!(normalize_search_text("ｱﾆﾒ １２話！"), "あにめ12話");
         assert_eq!(normalize_search_text("Re:ゼロ　第1話"), "reぜろ第1話");
         assert_eq!(normalize_search_text("★★★"), "");
+        // Idempotent
+        let sample = "【MV】春野 - DAYBYE ﾄﾞｷﾄﾞｷ １２話";
+        assert_eq!(normalize_search_text(&normalize_search_text(sample)), normalize_search_text(sample));
     }
 
     #[test]
@@ -119,6 +123,7 @@ mod tests {
             url_host("https://abema.tv/video/episode/1"),
             Some("abema.tv".to_string())
         );
+        assert_eq!(url_host("bad scheme://example.com"), None);
         assert_eq!(url_host("not a url"), None);
     }
 }

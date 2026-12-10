@@ -3,10 +3,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::video::ffmpeg::ffmpeg_command;
 use crate::win32::display::CapturedBitmap;
+
+/// Matches `app/src/shared/recorder-api.ts` (`RECORDING_KEYFRAME_INTERVAL_FRAMES = 10`).
+const KEYFRAME_INTERVAL_FRAMES: &str = "10";
+/// Matches `app/src/shared/recorder-api.ts` (`MAX_CAPTURE_FPS = 120` -> 8.333ms min interval).
+const MIN_CAPTURE_INTERVAL: Duration = Duration::from_micros(8333);
+const FFMPEG_FINALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy)]
 pub struct WgcCrop {
@@ -24,23 +30,46 @@ pub struct WgcRecordingResult {
     pub height: u32,
 }
 
+/// Shared recording gate allowing WGC to start capturing BEFORE `wait_for_steady_frames`
+/// (so settle checks observe real capture load) and begin encoding frames only once
+/// `clear_arming_overlay` publishes `(clean_after_ms, clean_deadline_ms)`.
+#[derive(Debug, Default)]
+pub struct WgcGateState {
+    pub armed: bool,
+    pub clean_after_ms: Option<f64>,
+    pub clean_deadline_ms: Option<f64>,
+}
+
 #[cfg(windows)]
-fn resolve_wgc_monitor(device_name: &str) -> Result<windows_capture::monitor::Monitor, String> {
+fn resolve_wgc_monitor(
+    device_name: &str,
+    allow_ambiguous_fallback: bool,
+) -> Result<(windows_capture::monitor::Monitor, bool), String> {
     use windows_capture::monitor::Monitor;
     if let Ok(monitors) = Monitor::enumerate() {
+        let count = monitors.len();
         for m in monitors {
             if let Ok(name) = m.device_name() {
                 if name.eq_ignore_ascii_case(device_name) {
-                    return Ok(m);
+                    return Ok((m, false));
                 }
             }
         }
+        if count > 1 && !allow_ambiguous_fallback {
+            return Err(format!(
+                "Target display {device_name} could not be matched among {count} monitors"
+            ));
+        }
+        let primary =
+            Monitor::primary().map_err(|e| format!("WGC monitor resolve failed: {e}"))?;
+        return Ok((primary, count > 1));
     }
-    Monitor::primary().map_err(|e| format!("WGC monitor resolve failed: {e}"))
+    let primary = Monitor::primary().map_err(|e| format!("WGC monitor resolve failed: {e}"))?;
+    Ok((primary, false))
 }
 
 /// Captures a single frame of a monitor via Windows Graphics Capture (WGC).
-/// Used as an automatic fallback if GDI BitBlt fails or returns a black frame.
+/// Refuses to guess among multiple monitors if `device_name` does not match (matching `capture.ts:361`).
 #[cfg(windows)]
 pub fn capture_display_wgc(device_name: &str) -> Result<CapturedBitmap, String> {
     use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
@@ -99,7 +128,7 @@ pub fn capture_display_wgc(device_name: &str) -> Result<CapturedBitmap, String> 
         }
     }
 
-    let monitor = resolve_wgc_monitor(device_name)?;
+    let (monitor, _) = resolve_wgc_monitor(device_name, false)?;
     let slot = Arc::new(Mutex::new(None));
     let settings = Settings::new(
         monitor,
@@ -127,13 +156,15 @@ pub fn capture_display_wgc(_device_name: &str) -> Result<CapturedBitmap, String>
 #[derive(Debug, Clone)]
 pub struct WgcRecordingConfig {
     pub video_bitrate_bps: u32,
-    pub clean_after_ms: Option<f64>,
-    pub clean_deadline_ms: Option<f64>,
 }
 
-/// Runs a Windows Graphics Capture session on `device_name`, cropping each frame on the GPU
-/// (`buffer_crop`) and piping raw BGRA frames directly into `ffmpeg.exe` (`libvpx` realtime WebM)
-/// until `stop_flag` is set. Returns exact per-frame `drawn_at` epoch-ms timestamps.
+/// Runs a Windows Graphics Capture session on `device_name`:
+/// 1. Starts WGC immediately (signaling `capture_ready` on startup) so `wait_for_steady_frames`
+///    observes real capture CPU/GPU load (matching `recording.ts:384-434`).
+/// 2. Drops frames until `gate.armed` is set and either `now_ms >= clean_after_ms` or
+///    `clean_deadline_ms` passes (setting `arming_unconfirmed = true` on deadline expiry).
+/// 3. Encodes GPU-cropped BGRA frames into `ffmpeg.exe` (`libvpx`, `-g 10`, calibrated bitrate,
+///    120fps cap) until `stop_flag` is set, with a 30s finalize timeout.
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 pub fn run_wgc_recording(
@@ -142,6 +173,9 @@ pub fn run_wgc_recording(
     config: WgcRecordingConfig,
     ffmpeg_path: &Path,
     out_video_webm: PathBuf,
+    gate: Arc<Mutex<WgcGateState>>,
+    capture_ready: Arc<AtomicBool>,
+    display_ambiguous: Arc<AtomicBool>,
     recording_started: Arc<AtomicBool>,
     arming_unconfirmed: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
@@ -153,6 +187,11 @@ pub fn run_wgc_recording(
         ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
         MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
     };
+
+    let (monitor, ambiguous) = resolve_wgc_monitor(device_name, true)?;
+    if ambiguous {
+        display_ambiguous.store(true, Ordering::SeqCst);
+    }
 
     // VP8/YUV420 requires even dimensions
     let even_w = (crop.width & !1).max(2);
@@ -187,7 +226,7 @@ pub fn run_wgc_recording(
             "-b:v",
             &bitrate_arg,
             "-g",
-            "30",
+            KEYFRAME_INTERVAL_FRAMES,
             "-an",
             &out_video_webm.to_string_lossy(),
         ])
@@ -208,8 +247,8 @@ pub fn run_wgc_recording(
         crop: WgcCrop,
         even_w: u32,
         even_h: u32,
-        clean_after_ms: Option<f64>,
-        clean_deadline_ms: Option<f64>,
+        gate: Arc<Mutex<WgcGateState>>,
+        capture_ready: Arc<AtomicBool>,
         recording_started: Arc<AtomicBool>,
         arming_unconfirmed: Arc<AtomicBool>,
         stop_flag: Arc<AtomicBool>,
@@ -221,8 +260,8 @@ pub fn run_wgc_recording(
         crop: WgcCrop,
         even_w: u32,
         even_h: u32,
-        clean_after_ms: Option<f64>,
-        clean_deadline_ms: Option<f64>,
+        gate: Arc<Mutex<WgcGateState>>,
+        capture_ready: Arc<AtomicBool>,
         boundary_passed: bool,
         recording_started: Arc<AtomicBool>,
         arming_unconfirmed: Arc<AtomicBool>,
@@ -237,20 +276,22 @@ pub fn run_wgc_recording(
         type Error = String;
 
         fn new(mut ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+            ctx.flags.capture_ready.store(true, Ordering::SeqCst);
             Ok(Self {
                 crop: ctx.flags.crop,
                 even_w: ctx.flags.even_w,
                 even_h: ctx.flags.even_h,
-                clean_after_ms: ctx.flags.clean_after_ms,
-                clean_deadline_ms: ctx.flags.clean_deadline_ms,
-                boundary_passed: ctx.flags.clean_after_ms.is_none()
-                    && ctx.flags.clean_deadline_ms.is_none(),
+                gate: ctx.flags.gate,
+                capture_ready: ctx.flags.capture_ready,
+                boundary_passed: false,
                 recording_started: ctx.flags.recording_started,
                 arming_unconfirmed: ctx.flags.arming_unconfirmed,
                 stop_flag: ctx.flags.stop_flag,
                 stdin: ctx.flags.stdin.take(),
                 drawn_at: ctx.flags.drawn_at,
-                scratch: Vec::with_capacity((ctx.flags.even_w as usize) * (ctx.flags.even_h as usize) * 4),
+                scratch: Vec::with_capacity(
+                    (ctx.flags.even_w as usize) * (ctx.flags.even_h as usize) * 4,
+                ),
             })
         }
 
@@ -259,6 +300,7 @@ pub fn run_wgc_recording(
             frame: &mut Frame,
             control: InternalCaptureControl,
         ) -> Result<(), Self::Error> {
+            self.capture_ready.store(true, Ordering::SeqCst);
             if self.stop_flag.load(Ordering::Relaxed) {
                 self.stdin.take();
                 control.stop();
@@ -271,28 +313,43 @@ pub fn run_wgc_recording(
                 .unwrap_or(0.0);
 
             if !self.boundary_passed {
-                if let Some(after) = self.clean_after_ms {
-                    if now_ms >= after {
-                        self.boundary_passed = true;
-                    } else if let Some(deadline) = self.clean_deadline_ms {
+                let (armed, clean_after, clean_deadline) = self
+                    .gate
+                    .lock()
+                    .map(|g| (g.armed, g.clean_after_ms, g.clean_deadline_ms))
+                    .unwrap_or((false, None, None));
+                if !armed {
+                    return Ok(());
+                }
+                match (clean_after, clean_deadline) {
+                    (Some(after), Some(deadline)) => {
+                        if now_ms >= deadline && now_ms < after {
+                            self.boundary_passed = true;
+                            self.arming_unconfirmed.store(true, Ordering::SeqCst);
+                        } else if now_ms >= after {
+                            self.boundary_passed = true;
+                        } else {
+                            return Ok(());
+                        }
+                    }
+                    (Some(after), None) => {
+                        if now_ms >= after {
+                            self.boundary_passed = true;
+                        } else {
+                            return Ok(());
+                        }
+                    }
+                    (None, Some(deadline)) => {
                         if now_ms >= deadline {
                             self.boundary_passed = true;
                             self.arming_unconfirmed.store(true, Ordering::SeqCst);
                         } else {
                             return Ok(());
                         }
-                    } else {
-                        return Ok(());
                     }
-                } else if let Some(deadline) = self.clean_deadline_ms {
-                    if now_ms >= deadline {
+                    (None, None) => {
                         self.boundary_passed = true;
-                        self.arming_unconfirmed.store(true, Ordering::SeqCst);
-                    } else {
-                        return Ok(());
                     }
-                } else {
-                    self.boundary_passed = true;
                 }
             }
 
@@ -335,22 +392,24 @@ pub fn run_wgc_recording(
         }
     }
 
-    let monitor = resolve_wgc_monitor(device_name)?;
     let stop_watch = stop_flag.clone();
+    let gate_watch = gate.clone();
+    let started_watch = recording_started.clone();
+    let unconfirmed_watch = arming_unconfirmed.clone();
     let settings = Settings::new(
         monitor,
         CursorCaptureSettings::WithoutCursor,
         DrawBorderSettings::WithoutBorder,
         SecondaryWindowSettings::Default,
-        MinimumUpdateIntervalSettings::Default,
+        MinimumUpdateIntervalSettings::Custom(MIN_CAPTURE_INTERVAL),
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
         RecordFlags {
             crop,
             even_w,
             even_h,
-            clean_after_ms: config.clean_after_ms,
-            clean_deadline_ms: config.clean_deadline_ms,
+            gate,
+            capture_ready,
             recording_started,
             arming_unconfirmed,
             stop_flag,
@@ -363,7 +422,23 @@ pub fn run_wgc_recording(
         .map_err(|e| format!("WGC recording failed to start: {e}"))?;
 
     while !stop_watch.load(Ordering::Relaxed) && !control.is_finished() {
-        std::thread::sleep(std::time::Duration::from_millis(15));
+        // Active deadline check for static screens where no WGC frame arrives before deadline
+        if !started_watch.load(Ordering::Relaxed) {
+            if let Ok(g) = gate_watch.lock() {
+                if g.armed {
+                    if let Some(deadline) = g.clean_deadline_ms {
+                        let now_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs_f64() * 1000.0)
+                            .unwrap_or(0.0);
+                        if now_ms >= deadline {
+                            unconfirmed_watch.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
     }
 
     let stop_res = control.stop();
@@ -386,15 +461,27 @@ pub fn run_wgc_recording(
 }
 
 #[cfg(windows)]
-fn wait_ffmpeg_child(child: Child) -> Result<(), String> {
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("Failed waiting for ffmpeg encoder: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("ffmpeg encoder exited with error: {stderr}"));
+fn wait_ffmpeg_child(mut child: Child) -> Result<(), String> {
+    let deadline = Instant::now() + FFMPEG_FINALIZE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return Err(format!("ffmpeg encoder exited with status: {status}"));
+                }
+                return Ok(());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("ffmpeg encoder timed out during finalize".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => return Err(format!("Failed waiting for ffmpeg encoder: {e}")),
+        }
     }
-    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -405,6 +492,9 @@ pub fn run_wgc_recording(
     _config: WgcRecordingConfig,
     _ffmpeg_path: &Path,
     _out_video_webm: PathBuf,
+    _gate: Arc<Mutex<WgcGateState>>,
+    _capture_ready: Arc<AtomicBool>,
+    _display_ambiguous: Arc<AtomicBool>,
     _recording_started: Arc<AtomicBool>,
     _arming_unconfirmed: Arc<AtomicBool>,
     _stop_flag: Arc<AtomicBool>,

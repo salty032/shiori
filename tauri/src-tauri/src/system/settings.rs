@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -20,12 +21,15 @@ const MAX_EXTENSION_IDS: usize = 100;
 pub struct SettingsStore {
     path: PathBuf,
     inner: Arc<Mutex<SettingsState>>,
+    /// Dedicated I/O lock so disk retries never stall in-memory `SettingsStore::get()` readers.
+    io_lock: Arc<Mutex<()>>,
 }
 
 struct SettingsState {
     settings: Settings,
     write_blocked: bool,
     load_problem: Option<SettingsLoadProblem>,
+    persist_failed_notified: bool,
 }
 
 impl SettingsStore {
@@ -37,7 +41,9 @@ impl SettingsStore {
                 settings,
                 write_blocked,
                 load_problem,
+                persist_failed_notified: false,
             })),
+            io_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -48,85 +54,115 @@ impl SettingsStore {
             .unwrap_or_default()
     }
 
-    pub fn load_problem(&self) -> Option<SettingsLoadProblem> {
-        self.inner.lock().ok().and_then(|g| g.load_problem)
+    /// One-shot consumer for startup settings load problems (so low-memory window reopen does not
+    /// re-emit the same warning repeatedly).
+    pub fn consume_load_problem(&self) -> Option<SettingsLoadProblem> {
+        self.inner.lock().ok().and_then(|mut g| g.load_problem.take())
+    }
+
+    /// Persists `snapshot` without holding `self.inner`, and applies the dedup latch matching
+    /// Electron `settings.ts:287-302,358-363`: returns `true` ONLY on the first failure (or when
+    /// `write_blocked` is active) until a subsequent write succeeds.
+    fn persist_snapshot(&self, snapshot: &Settings, write_blocked: bool) -> bool {
+        let failed = if write_blocked {
+            true
+        } else {
+            let _io = self.io_lock.lock();
+            persist_to_disk(&self.path, snapshot).is_err()
+        };
+        if let Ok(mut guard) = self.inner.lock() {
+            if failed {
+                if !guard.persist_failed_notified {
+                    guard.persist_failed_notified = true;
+                    return true;
+                }
+                return false;
+            }
+            guard.persist_failed_notified = false;
+        }
+        false
     }
 
     /// Applies a typed non-dedicated patch and persists atomically to disk.
-    /// Returns `(updated_settings, persist_failed)` so callers can surface a non-fatal warning
-    /// if the disk write failed (matching Electron's `notice.settingsPersistFailed`).
+    /// Returns `(updated_settings, should_notify_persist_failed)`.
     pub fn apply_patch(&self, patch: SettingsPatch) -> Result<(Settings, bool), String> {
-        let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
-        let s = &mut guard.settings;
-        if let Some(v) = patch.thumbnail_size {
-            s.thumbnail_size = v.clamp(80, 360);
-        }
-        if let Some(v) = patch.clip_max_seconds {
-            s.clip_max_seconds = v.clamp(5, 30);
-        }
-        if let Some(v) = patch.clip_notify {
-            s.clip_notify = v;
-        }
-        if let Some(v) = patch.capture_notify {
-            s.capture_notify = v;
-        }
-        if let Some(v) = patch.low_memory_mode {
-            s.low_memory_mode = v;
-        }
-        if let Some(v) = patch.show_ai_tags {
-            s.show_ai_tags = v;
-        }
-        if let Some(v) = patch.theme {
-            s.theme = v;
-        }
-        if let Some(v) = patch.language {
-            s.language = v;
-        }
-        if let Some(v) = patch.video_export_format {
-            s.video_export_format = v;
-        }
-        if let Some(v) = patch.capture_resize {
-            s.capture_resize = v;
-        }
-        if let Some(v) = patch.last_run_version {
-            s.last_run_version = v.and_then(|t| clean_nullable_text(&t));
-        }
-        let clone = s.clone();
-        let persist_failed = if guard.write_blocked {
-            false
-        } else {
-            persist_to_disk(&self.path, &clone).is_err()
+        let (clone, write_blocked) = {
+            let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
+            let s = &mut guard.settings;
+            if let Some(v) = patch.thumbnail_size {
+                s.thumbnail_size = v.clamp(80, 360);
+            }
+            if let Some(v) = patch.clip_max_seconds {
+                s.clip_max_seconds = v.clamp(5, 30);
+            }
+            if let Some(v) = patch.clip_notify {
+                s.clip_notify = v;
+            }
+            if let Some(v) = patch.capture_notify {
+                s.capture_notify = v;
+            }
+            if let Some(v) = patch.low_memory_mode {
+                s.low_memory_mode = v;
+            }
+            if let Some(v) = patch.show_ai_tags {
+                s.show_ai_tags = v;
+            }
+            if let Some(v) = patch.theme {
+                s.theme = v;
+            }
+            if let Some(v) = patch.language {
+                s.language = v;
+            }
+            if let Some(v) = patch.video_export_format {
+                s.video_export_format = v;
+            }
+            if let Some(v) = patch.capture_resize {
+                s.capture_resize = v;
+            }
+            if let Some(v) = patch.last_run_version {
+                s.last_run_version = v.and_then(|t| clean_nullable_text(&t));
+            }
+            (s.clone(), guard.write_blocked)
         };
-        Ok((clone, persist_failed))
+        let should_notify = self.persist_snapshot(&clone, write_blocked);
+        Ok((clone, should_notify))
     }
 
     pub fn set_capture_hotkey(&self, raw: &str) -> Result<(bool, bool), String> {
         let Some(clean) = normalize_hotkey(raw) else {
             return Ok((false, false));
         };
-        let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
-        guard.settings.capture_hotkey = clean;
-        let persist_failed = if guard.write_blocked {
-            false
-        } else {
-            persist_to_disk(&self.path, &guard.settings).is_err()
+        let (clone, write_blocked) = {
+            let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
+            guard.settings.capture_hotkey = clean;
+            (guard.settings.clone(), guard.write_blocked)
         };
-        Ok((true, persist_failed))
+        let should_notify = self.persist_snapshot(&clone, write_blocked);
+        Ok((true, should_notify))
     }
 
     pub fn set_clip_hotkey(&self, raw: &str) -> Result<(bool, bool), String> {
         let Some(clean) = normalize_hotkey(raw) else {
             return Ok((false, false));
         };
-        let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
-        guard.settings.clip_hotkey = clean;
-        let persist_failed = if guard.write_blocked {
-            false
-        } else {
-            persist_to_disk(&self.path, &guard.settings).is_err()
+        let (clone, write_blocked) = {
+            let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
+            guard.settings.clip_hotkey = clean;
+            (guard.settings.clone(), guard.write_blocked)
         };
-        Ok((true, persist_failed))
+        let should_notify = self.persist_snapshot(&clone, write_blocked);
+        Ok((true, should_notify))
     }
+}
+
+/// Returns true only for transient Windows/POSIX lock errors (`EPERM`, `EACCES`, `EBUSY`,
+/// `ERROR_SHARING_VIOLATION` = 32, `ERROR_LOCK_VIOLATION` = 33). Non-transient errors like
+/// `ENOSPC` / `EROFS` must NOT be retried or worked around by truncating the live file.
+fn is_transient_io_err(err: &std::io::Error) -> bool {
+    if matches!(err.kind(), ErrorKind::PermissionDenied | ErrorKind::WouldBlock) {
+        return true;
+    }
+    matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
 fn load_from_disk(path: &Path) -> (Settings, bool, Option<SettingsLoadProblem>) {
@@ -136,8 +172,8 @@ fn load_from_disk(path: &Path) -> (Settings, bool, Option<SettingsLoadProblem>) 
         return (defaults, false, None);
     }
 
-    let text = match read_with_retry(path) {
-        Ok(t) => t,
+    let bytes = match read_bytes_with_retry(path) {
+        Ok(b) => b,
         Err(err) => {
             eprintln!("[settings] could not read settings.json, leaving untouched: {err}");
             return (
@@ -148,10 +184,15 @@ fn load_from_disk(path: &Path) -> (Settings, bool, Option<SettingsLoadProblem>) 
         }
     };
 
-    match serde_json::from_str::<Value>(&text) {
-        Ok(val) => (normalize_settings_value(&val), false, None),
-        Err(err) => {
-            eprintln!("[settings] settings.json is corrupt, preserving backup: {err}");
+    // Match Node's readFileSync('utf-8') semantics: invalid UTF-8 bytes are corruption (quarantine),
+    // NOT an unreadable/locked file.
+    let parsed = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    match parsed {
+        Some(val) => (normalize_settings_value(&val), false, None),
+        None => {
+            eprintln!("[settings] settings.json is corrupt, preserving backup");
             let ts = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis())
@@ -196,22 +237,27 @@ fn os_default_lang() -> Lang {
     }
 }
 
-fn read_with_retry(path: &Path) -> std::io::Result<String> {
+fn read_bytes_with_retry(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut last_err = None;
     for attempt in 1..=4u64 {
-        match std::fs::read_to_string(path) {
-            Ok(s) => return Ok(s),
+        match std::fs::read(path) {
+            Ok(b) => return Ok(b),
             Err(e) => {
+                let retryable = is_transient_io_err(&e);
                 last_err = Some(e);
-                if attempt < 4 {
-                    thread::sleep(Duration::from_millis(80 * attempt));
+                if !retryable || attempt == 4 {
+                    break;
                 }
+                thread::sleep(Duration::from_millis(80 * attempt));
             }
         }
     }
     Err(last_err.unwrap())
 }
 
+/// Atomic temp-file + rename persistence matching `app/src/main/system/settings.ts:328-347`.
+/// Retries ONLY transient lock errors; NEVER truncates/overwrites `settings.json` directly on
+/// non-transient errors (e.g. disk full `ENOSPC`), preserving the last intact settings file.
 fn persist_to_disk(path: &Path, settings: &Settings) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -219,21 +265,36 @@ fn persist_to_disk(path: &Path, settings: &Settings) -> Result<(), String> {
     let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
     let tmp = PathBuf::from(format!("{}.tmp", path.display()));
 
+    let mut last_err: Option<std::io::Error> = None;
     for attempt in 1..=5u64 {
-        let res = std::fs::write(&tmp, &json).and_then(|()| std::fs::rename(&tmp, path));
-        if res.is_ok() {
-            return Ok(());
-        }
-        let _ = std::fs::remove_file(&tmp);
-        if attempt == 5 {
-            if std::fs::write(path, &json).is_ok() {
-                return Ok(());
+        match std::fs::write(&tmp, &json).and_then(|()| std::fs::rename(&tmp, path)) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp);
+                let retryable = is_transient_io_err(&err);
+                last_err = Some(err);
+                if !retryable {
+                    break;
+                }
+                if attempt < 5 {
+                    thread::sleep(Duration::from_millis(80 * attempt));
+                }
             }
-            return Err(format!("Failed to persist settings to {}", path.display()));
         }
-        thread::sleep(Duration::from_millis(80 * attempt));
     }
-    Ok(())
+
+    // Only attempt direct-write fallback when the atomic rename itself was blocked by a transient
+    // lock (e.g. antivirus holding the destination path), never on ENOSPC/non-transient errors.
+    if last_err.as_ref().is_some_and(is_transient_io_err) && std::fs::write(path, &json).is_ok() {
+        return Ok(());
+    }
+    Err(format!(
+        "Failed to persist settings to {}: {}",
+        path.display(),
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown error".to_string())
+    ))
 }
 
 fn default_with_extension_id() -> Settings {
@@ -248,16 +309,26 @@ fn default_with_extension_id() -> Settings {
 pub fn normalize_settings_value(value: &Value) -> Settings {
     let defaults = default_with_extension_id();
     let Some(obj) = value.as_object() else {
-        return defaults;
+        return Settings {
+            theme: Theme::Dark,
+            ..defaults
+        };
     };
 
-    let thumb_raw = obj.get("thumbnailSize").and_then(Value::as_f64);
-    let thumbnail_size = match thumb_raw.filter(|v| v.is_finite()).map(|v| v.trunc() as i32) {
-        Some(120 | 180) => 150,
-        Some(160 | 260) => 230,
-        Some(220 | 360) => 320,
-        Some(n) => n.clamp(80, 360),
-        None => defaults.thumbnail_size,
+    // Match Electron settings.ts: check LEGACY_THUMB_SIZES BEFORE Math.trunc (so 180.9 -> 180).
+    let thumbnail_size = match obj.get("thumbnailSize").and_then(Value::as_f64) {
+        Some(v) if v.is_finite() => {
+            if v == 120.0 || v == 180.0 {
+                150
+            } else if v == 160.0 || v == 260.0 {
+                230
+            } else if v == 220.0 || v == 360.0 {
+                320
+            } else {
+                (v.trunc() as i32).clamp(80, 360)
+            }
+        }
+        _ => defaults.thumbnail_size,
     };
 
     let clip_max_seconds = obj
@@ -284,11 +355,15 @@ pub fn normalize_settings_value(value: &Value) -> Settings {
     let low_memory_mode = obj.get("lowMemoryMode").and_then(Value::as_bool) == Some(true);
     let show_ai_tags = obj.get("showAiTags").and_then(Value::as_bool) == Some(true);
 
-    let theme = match obj.get("theme").and_then(Value::as_str) {
-        Some("dark") => Theme::Dark,
-        Some("light") => Theme::Light,
-        Some("system") => Theme::System,
-        _ => Theme::Dark,
+    // Match loadSettings spreading DEFAULTS (theme: 'system') before normalizeSettings (invalid -> 'dark')
+    let theme = match obj.get("theme") {
+        None => defaults.theme,
+        Some(v) => match v.as_str() {
+            Some("dark") => Theme::Dark,
+            Some("light") => Theme::Light,
+            Some("system") => Theme::System,
+            _ => Theme::Dark,
+        },
     };
 
     let language = match obj.get("language").and_then(Value::as_str) {
@@ -358,7 +433,7 @@ fn clean_nullable_text(raw: &str) -> Option<String> {
 
 fn clean_absolute_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_PATH_LEN {
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_PATH_LEN {
         return None;
     }
     if Path::new(trimmed).is_absolute() {
@@ -429,6 +504,16 @@ mod tests {
         assert_eq!(s.language, Lang::En);
         assert_eq!(s.video_export_format, VideoExportFormat::H264);
         assert_eq!(s.capture_resize, CaptureResize::Fhd);
+
+        // Float 180.9 must NOT map to legacy 180 -> 150
+        let f = normalize_settings_value(&serde_json::json!({ "thumbnailSize": 180.9 }));
+        assert_eq!(f.thumbnail_size, 180);
+        assert_eq!(f.theme, Theme::System);
+
+        // Japanese captureRoot > 400 UTF-8 bytes but <= 400 chars must be accepted
+        let jp_path = format!("C:\\{}", "あ".repeat(150));
+        let jp = normalize_settings_value(&serde_json::json!({ "captureRoot": jp_path }));
+        assert_eq!(jp.capture_root.as_deref(), Some(jp_path.as_str()));
     }
 
     #[test]
@@ -440,14 +525,25 @@ mod tests {
     }
 
     #[test]
-    fn preserves_corrupt_settings_and_reports_load_problem() {
+    fn preserves_corrupt_and_invalid_utf8_settings_and_consumes_problem_once() {
         let tmp = tempdir().unwrap();
         let path = tmp.path().join("settings.json");
-        std::fs::write(&path, "{not valid json").unwrap();
+        std::fs::write(&path, [0xFFu8, 0xFE, 0x00, 0x80]).unwrap();
 
         let store = SettingsStore::load(path.clone());
-        assert_eq!(store.load_problem(), Some(SettingsLoadProblem::Corrupt));
+        assert_eq!(store.consume_load_problem(), Some(SettingsLoadProblem::Corrupt));
+        assert_eq!(store.consume_load_problem(), None);
         assert!(!path.exists());
+
+        // Still writable after quarantining corrupt file
+        let (_, failed) = store
+            .apply_patch(SettingsPatch {
+                thumbnail_size: Some(320),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!failed);
+        assert!(path.is_file());
     }
 
     #[test]

@@ -22,6 +22,14 @@ pub fn drag_temp_dir() -> PathBuf {
     std::env::temp_dir().join("shiori-drag")
 }
 
+/// Returns true if `candidate` resides inside Shiori's drag temp directory (`%TEMP%\shiori-drag`),
+/// used by M4 file import to prevent dropping a dragged copy back into the library as a duplicate.
+pub fn is_drag_temp_path(candidate: &Path) -> bool {
+    let base = crate::system::paths::normalized_path_key(&drag_temp_dir());
+    let target = crate::system::paths::normalized_path_key(candidate);
+    target == base || target.starts_with(&format!("{base}\\"))
+}
+
 pub fn cleanup_drag_temp_dir() {
     let _ = std::fs::remove_dir_all(drag_temp_dir());
 }
@@ -99,7 +107,7 @@ fn unique_name(used: &mut HashSet<String>, preferred: &str) -> String {
         } else {
             format!("{base} ({i}){ext}")
         };
-        if used.insert(candidate.to_ascii_lowercase()) {
+        if used.insert(candidate.to_lowercase()) {
             return candidate;
         }
     }
@@ -175,6 +183,23 @@ pub fn stage_drag_files(
     })
 }
 
+/// Validates and sanitizes an external `http:`/`https:` URL (max 2048 chars, strips embedded
+/// username/password credentials to prevent NTLM/credential leaks), matching `safeExternalUrl`
+/// in `app/src/main/system/windows.ts`.
+pub fn safe_external_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 2048 {
+        return None;
+    }
+    let mut parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    Some(parsed.to_string())
+}
+
 /// Opens an `http://` or `https://` URL using Win32 `ShellExecuteW` directly, avoiding
 /// `cmd.exe` shell escaping issues (e.g. `&` or `%` in streaming query parameters).
 #[cfg(windows)]
@@ -183,13 +208,10 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows_core::{w, HSTRING, PCWSTR};
 
-    let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
-        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return Err("http/https URL のみ開けます".to_string());
-    }
-    let url_w = HSTRING::from(trimmed);
+    let Some(clean) = safe_external_url(url) else {
+        return Ok(());
+    };
+    let url_w = HSTRING::from(clean.as_str());
     let res = unsafe {
         ShellExecuteW(
             None,
@@ -454,5 +476,24 @@ mod tests {
         assert_eq!(unique_name(&mut used, "Clip.mp4"), "Clip.mp4");
         assert_eq!(unique_name(&mut used, "clip.mp4"), "clip (2).mp4");
         assert_eq!(unique_name(&mut used, "CLIP.mp4"), "CLIP (3).mp4");
+    }
+
+    #[test]
+    fn validates_external_urls_and_detects_drag_temp_paths() {
+        assert_eq!(
+            safe_external_url("HTTPS://user:secret@example.com/watch?a=1&b=2").as_deref(),
+            Some("https://example.com/watch?a=1&b=2")
+        );
+        assert_eq!(safe_external_url("file:///C:/Windows/win.ini"), None);
+        assert_eq!(safe_external_url("javascript:alert(1)"), None);
+        assert_eq!(
+            safe_external_url(&format!("https://example.com/{}", "a".repeat(2100))),
+            None
+        );
+
+        let inside = drag_temp_dir().join("clip.png");
+        let sibling = std::env::temp_dir().join("shiori-drag-other").join("clip.png");
+        assert!(is_drag_temp_path(&inside));
+        assert!(!is_drag_temp_path(&sibling));
     }
 }

@@ -41,36 +41,54 @@ pub fn guess_mime(path: &Path) -> &'static str {
     }
 }
 
-pub fn parse_byte_range(range_header: &str, total_len: u64) -> Option<(u64, u64)> {
-    if total_len == 0 {
-        return None;
-    }
-    let spec = range_header.strip_prefix("bytes=")?;
-    let first_range = spec.split(',').next()?.trim();
-    let (start_str, end_str) = first_range.split_once('-')?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ByteRangeParse {
+    Valid(u64, u64),
+    Unsatisfiable,
+    Malformed,
+}
+
+pub fn parse_byte_range(range_header: &str, total_len: u64) -> ByteRangeParse {
+    let Some(spec) = range_header.strip_prefix("bytes=") else {
+        return ByteRangeParse::Malformed;
+    };
+    let Some(first_range) = spec.split(',').next().map(str::trim) else {
+        return ByteRangeParse::Malformed;
+    };
+    let Some((start_str, end_str)) = first_range.split_once('-') else {
+        return ByteRangeParse::Malformed;
+    };
 
     if start_str.is_empty() {
-        let suffix: u64 = end_str.parse().ok()?;
-        if suffix == 0 {
-            return None;
+        let Ok(suffix) = end_str.parse::<u64>() else {
+            return ByteRangeParse::Malformed;
+        };
+        if suffix == 0 || total_len == 0 {
+            return ByteRangeParse::Unsatisfiable;
         }
         let start = total_len.saturating_sub(suffix);
-        return Some((start, total_len - 1));
+        return ByteRangeParse::Valid(start, total_len - 1);
     }
 
-    let start: u64 = start_str.parse().ok()?;
-    if start >= total_len {
-        return None;
-    }
-    let end = if end_str.is_empty() {
-        total_len - 1
-    } else {
-        end_str.parse::<u64>().ok()?.min(total_len - 1)
+    let Ok(start) = start_str.parse::<u64>() else {
+        return ByteRangeParse::Malformed;
     };
-    if end < start {
-        return None;
+    let parsed_end = if end_str.is_empty() {
+        None
+    } else {
+        match end_str.parse::<u64>() {
+            Ok(v) => Some(v),
+            Err(_) => return ByteRangeParse::Malformed,
+        }
+    };
+    if total_len == 0 || start >= total_len {
+        return ByteRangeParse::Unsatisfiable;
     }
-    Some((start, end))
+    let end = parsed_end.map_or(total_len - 1, |e| e.min(total_len - 1));
+    if end < start {
+        return ByteRangeParse::Unsatisfiable;
+    }
+    ByteRangeParse::Valid(start, end)
 }
 
 /// Spawns the single-boundary local HTTP Range (206) server for Shiori media.
@@ -146,12 +164,24 @@ fn handle_http_client(
         }
     }
 
+    if !(method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")) {
+        stream.write_all(
+            b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )?;
+        return Ok(());
+    }
+
     let resolved_path = if target == "/capfile" {
         let q = parse_query_params(query_str);
-        let id = q.get("id").and_then(|s| s.parse::<i64>().ok());
+        let id = q
+            .get("id")
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|&v| v > 0);
         let kind = q.get("kind").map(String::as_str).unwrap_or("media");
-        let bases = db.paths.allowed_media_bases(&settings.get());
-        id.and_then(|image_id| db.resolve_media_path(image_id, kind, &bases))
+        id.and_then(|image_id| {
+            let bases = db.paths.allowed_media_bases(&settings.get());
+            db.resolve_media_path(image_id, kind, &bases)
+        })
     } else {
         None
     };
@@ -177,8 +207,9 @@ fn handle_http_client(
 
     let (status_line, start, end) = if let Some(ref rh) = range_header {
         match parse_byte_range(rh, total) {
-            Some((s, e)) => ("HTTP/1.1 206 Partial Content", s, e),
-            None => {
+            ByteRangeParse::Valid(s, e) => ("HTTP/1.1 206 Partial Content", s, e),
+            ByteRangeParse::Malformed => ("HTTP/1.1 200 OK", 0, total.saturating_sub(1)),
+            ByteRangeParse::Unsatisfiable => {
                 let hdr = format!(
                     "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 );
@@ -232,10 +263,12 @@ mod tests {
 
     #[test]
     fn parses_standard_and_suffix_byte_ranges() {
-        assert_eq!(parse_byte_range("bytes=0-99", 1000), Some((0, 99)));
-        assert_eq!(parse_byte_range("bytes=500-", 1000), Some((500, 999)));
-        assert_eq!(parse_byte_range("bytes=-200", 1000), Some((800, 999)));
-        assert_eq!(parse_byte_range("bytes=1000-", 1000), None);
-        assert_eq!(parse_byte_range("bytes=500-400", 1000), None);
+        assert_eq!(parse_byte_range("bytes=0-99", 1000), ByteRangeParse::Valid(0, 99));
+        assert_eq!(parse_byte_range("bytes=500-", 1000), ByteRangeParse::Valid(500, 999));
+        assert_eq!(parse_byte_range("bytes=-200", 1000), ByteRangeParse::Valid(800, 999));
+        assert_eq!(parse_byte_range("bytes=1000-", 1000), ByteRangeParse::Unsatisfiable);
+        assert_eq!(parse_byte_range("bytes=500-400", 1000), ByteRangeParse::Unsatisfiable);
+        assert_eq!(parse_byte_range("items=0-5", 1000), ByteRangeParse::Malformed);
+        assert_eq!(parse_byte_range("bytes=abc-def", 1000), ByteRangeParse::Malformed);
     }
 }

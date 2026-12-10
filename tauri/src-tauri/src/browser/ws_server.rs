@@ -7,9 +7,10 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::browser::hotkey::capture_hotkey_main_key;
@@ -179,11 +180,13 @@ pub struct WsHub {
     clients: Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<String>>>>,
     next_client_id: Arc<AtomicU64>,
     incoming_tx: broadcast::Sender<ExtensionMessage>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl WsHub {
     pub fn new(settings: &Settings) -> Self {
         let (incoming_tx, _) = broadcast::channel(512);
+        let (shutdown_tx, _) = watch::channel(false);
         Self {
             active_port: Arc::new(AtomicU16::new(0)),
             allowed_ids: Arc::new(Mutex::new(settings.allowed_extension_ids.clone())),
@@ -191,6 +194,15 @@ impl WsHub {
             clients: Arc::new(Mutex::new(HashMap::new())),
             next_client_id: Arc::new(AtomicU64::new(1)),
             incoming_tx,
+            shutdown_tx,
+        }
+    }
+
+    pub fn stop(&self) {
+        let _ = self.shutdown_tx.send(true);
+        self.active_port.store(0, Ordering::Relaxed);
+        if let Ok(mut map) = self.clients.lock() {
+            map.clear();
         }
     }
 
@@ -258,14 +270,24 @@ impl WsHub {
             hub.active_port.store(port, Ordering::Relaxed);
             eprintln!("[WS] listening on 127.0.0.1:{port}");
 
+            let mut shutdown_rx = hub.shutdown_tx.subscribe();
             loop {
-                let Ok((stream, _peer)) = listener.accept().await else {
-                    continue;
-                };
-                let hub_clone = hub.clone();
-                tauri::async_runtime::spawn(async move {
-                    handle_connection(stream, hub_clone).await;
-                });
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        let Ok((stream, _peer)) = accepted else {
+                            continue;
+                        };
+                        let hub_clone = hub.clone();
+                        tauri::async_runtime::spawn(async move {
+                            handle_connection(stream, hub_clone).await;
+                        });
+                    }
+                }
             }
         });
     }
@@ -315,20 +337,27 @@ async fn handle_connection(mut stream: TcpStream, hub: WsHub) {
     }
 
     let hub_check = hub.clone();
-    let ws_res = tokio_tungstenite::accept_hdr_async(stream, move |req: &Request, resp: Response| {
-        let origin = req
-            .headers()
-            .get("origin")
-            .and_then(|v| v.to_str().ok());
-        if hub_check.is_allowed_origin(origin) {
-            Ok(resp)
-        } else {
-            eprintln!("[WS] rejected connection with origin: {:?}", origin);
-            let mut err = ErrorResponse::new(Some("Forbidden".to_string()));
-            *err.status_mut() = StatusCode::FORBIDDEN;
-            Err(err)
-        }
-    })
+    let mut ws_cfg = WebSocketConfig::default();
+    ws_cfg.max_message_size = Some(MAX_WS_PAYLOAD_BYTES);
+    ws_cfg.max_frame_size = Some(MAX_WS_PAYLOAD_BYTES);
+    let ws_res = tokio_tungstenite::accept_hdr_async_with_config(
+        stream,
+        move |req: &Request, resp: Response| {
+            let origin = req
+                .headers()
+                .get("origin")
+                .and_then(|v| v.to_str().ok());
+            if hub_check.is_allowed_origin(origin) {
+                Ok(resp)
+            } else {
+                eprintln!("[WS] rejected connection with origin: {:?}", origin);
+                let mut err = ErrorResponse::new(Some("Forbidden".to_string()));
+                *err.status_mut() = StatusCode::FORBIDDEN;
+                Err(err)
+            }
+        },
+        Some(ws_cfg),
+    )
     .await;
 
     let Ok(ws_stream) = ws_res else {
@@ -439,15 +468,31 @@ fn bounded_f64(val: Option<&Value>, min: f64, max: f64) -> Option<f64> {
 }
 
 fn safe_url(val: Option<&Value>) -> Option<String> {
-    let s = val?.as_str()?;
-    if s.len() > MAX_URL_LENGTH {
+    let s = val?.as_str()?.trim();
+    if s.is_empty() || s.chars().count() > MAX_URL_LENGTH {
         return None;
     }
-    if s.starts_with("http://") || s.starts_with("https://") {
+    let parsed = url::Url::parse(s).ok()?;
+    if matches!(parsed.scheme(), "http" | "https") {
         Some(s.to_string())
     } else {
         None
     }
+}
+
+fn is_valid_base64_thumb(s: &str) -> bool {
+    if s.len() != FRAME_THUMB_BASE64_LENGTH {
+        return false;
+    }
+    let mut seen_pad = false;
+    for b in s.bytes() {
+        if b == b'=' {
+            seen_pad = true;
+        } else if seen_pad || !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')) {
+            return false;
+        }
+    }
+    true
 }
 
 fn safe_rect(val: Option<&Value>) -> Option<VideoRect> {
@@ -535,11 +580,7 @@ pub fn parse_extension_message(raw: &str) -> Option<ExtensionMessage> {
             let thumb = obj
                 .get("thumb")
                 .and_then(Value::as_str)
-                .filter(|s| {
-                    s.len() == FRAME_THUMB_BASE64_LENGTH
-                        && s.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
-                })
+                .filter(|s| is_valid_base64_thumb(s))
                 .map(str::to_string);
             Some(ExtensionMessage::Frame {
                 media_time,
@@ -551,9 +592,10 @@ pub fn parse_extension_message(raw: &str) -> Option<ExtensionMessage> {
             })
         }
         "timecode" => {
-            let current_time = match obj.get("currentTime") {
-                None | Some(Value::Null) => None,
-                other => Some(bounded_f64(other, 0.0, MAX_TIMECODE_SECONDS)?),
+            // Electron ws-server.ts:239,249 requires the `currentTime` key to exist (null or number).
+            let current_time = match obj.get("currentTime")? {
+                Value::Null => None,
+                other => Some(bounded_f64(Some(other), 0.0, MAX_TIMECODE_SECONDS)?),
             };
             let window_left = bounded_f64(obj.get("windowLeft"), MIN_SCREEN_COORD, MAX_SCREEN_COORD)?;
             let window_top = bounded_f64(obj.get("windowTop"), MIN_SCREEN_COORD, MAX_SCREEN_COORD)?;

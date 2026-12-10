@@ -69,8 +69,27 @@ fn capture_loopback_thread(
         COINIT_MULTITHREADED,
     };
 
+    const WAVE_FORMAT_PCM: u16 = 1;
     const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
     const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+    // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = {00000003-0000-0010-8000-00aa00389b71}
+    const GUID_IEEE_FLOAT: [u8; 16] = [
+        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b,
+        0x71,
+    ];
+    // KSDATAFORMAT_SUBTYPE_PCM = {00000001-0000-0010-8000-00aa00389b71}
+    const GUID_PCM: [u8; 16] = [
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b,
+        0x71,
+    ];
+
+    #[derive(Clone, Copy)]
+    enum SampleFmt {
+        Float32,
+        Int16,
+        Int24,
+        Int32,
+    }
 
     struct ComGuard(bool);
     impl Drop for ComGuard {
@@ -122,18 +141,54 @@ fn capture_loopback_thread(
         let channels = (*mix_ptr).nChannels;
         let bits = (*mix_ptr).wBitsPerSample;
         let format_tag = (*mix_ptr).wFormatTag;
-        let is_float32 = bits == 32
-            && (format_tag == WAVE_FORMAT_IEEE_FLOAT || format_tag == WAVE_FORMAT_EXTENSIBLE);
+        let cb_size = (*mix_ptr).cbSize;
 
-        let init_res = audio_client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK,
-            1_000_000, // 100ms buffer
-            0,
-            mix_ptr,
-            None,
-        );
+        // Inspect WAVEFORMATEXTENSIBLE::SubFormat (at byte offset 24, 16 bytes) when extensible
+        let sample_fmt = if format_tag == WAVE_FORMAT_IEEE_FLOAT && bits == 32 {
+            Some(SampleFmt::Float32)
+        } else if format_tag == WAVE_FORMAT_PCM {
+            match bits {
+                16 => Some(SampleFmt::Int16),
+                24 => Some(SampleFmt::Int24),
+                32 => Some(SampleFmt::Int32),
+                _ => None,
+            }
+        } else if format_tag == WAVE_FORMAT_EXTENSIBLE && cb_size >= 22 {
+            let ext_bytes = std::slice::from_raw_parts(mix_ptr as *const u8, 40);
+            let sub_guid = &ext_bytes[24..40];
+            if sub_guid == GUID_IEEE_FLOAT && bits == 32 {
+                Some(SampleFmt::Float32)
+            } else if sub_guid == GUID_PCM {
+                match bits {
+                    16 => Some(SampleFmt::Int16),
+                    24 => Some(SampleFmt::Int24),
+                    32 => Some(SampleFmt::Int32),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let init_res = if sample_fmt.is_some() {
+            audio_client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK,
+                1_000_000, // 100ms buffer
+                0,
+                mix_ptr,
+                None,
+            )
+        } else {
+            Err(windows_core::Error::empty())
+        };
         CoTaskMemFree(Some(mix_ptr as *const std::ffi::c_void));
+        let Some(fmt) = sample_fmt else {
+            init_failed.store(true, Ordering::SeqCst);
+            return None;
+        };
         if init_res.is_err() || sample_rate == 0 || channels == 0 {
             init_failed.store(true, Ordering::SeqCst);
             return None;
@@ -187,21 +242,55 @@ fn capture_loopback_thread(
                         if writer.write_all(&zeros).is_ok() {
                             total_bytes += zeros.len() as u64;
                         }
-                    } else if is_float32 {
-                        let bytes = std::slice::from_raw_parts(data_ptr, sample_count * 4);
-                        if writer.write_all(bytes).is_ok() {
-                            total_bytes += bytes.len() as u64;
-                        }
-                    } else if bits == 16 {
-                        let pcm16 =
-                            std::slice::from_raw_parts(data_ptr as *const i16, sample_count);
-                        let mut out = Vec::with_capacity(sample_count * 4);
-                        for &s in pcm16 {
-                            let f = f32::from(s) / 32768.0;
-                            out.extend_from_slice(&f.to_le_bytes());
-                        }
-                        if writer.write_all(&out).is_ok() {
-                            total_bytes += out.len() as u64;
+                    } else {
+                        match fmt {
+                            SampleFmt::Float32 => {
+                                let bytes = std::slice::from_raw_parts(data_ptr, sample_count * 4);
+                                if writer.write_all(bytes).is_ok() {
+                                    total_bytes += bytes.len() as u64;
+                                }
+                            }
+                            SampleFmt::Int16 => {
+                                let pcm16 = std::slice::from_raw_parts(
+                                    data_ptr as *const i16,
+                                    sample_count,
+                                );
+                                let mut out = Vec::with_capacity(sample_count * 4);
+                                for &s in pcm16 {
+                                    let f = f32::from(s) / 32768.0;
+                                    out.extend_from_slice(&f.to_le_bytes());
+                                }
+                                if writer.write_all(&out).is_ok() {
+                                    total_bytes += out.len() as u64;
+                                }
+                            }
+                            SampleFmt::Int24 => {
+                                let raw = std::slice::from_raw_parts(data_ptr, sample_count * 3);
+                                let mut out = Vec::with_capacity(sample_count * 4);
+                                for chunk in raw.chunks_exact(3) {
+                                    let sign = if (chunk[2] & 0x80) != 0 { 0xFF } else { 0x00 };
+                                    let v = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], sign]);
+                                    let f = (v as f32) / 8_388_608.0;
+                                    out.extend_from_slice(&f.to_le_bytes());
+                                }
+                                if writer.write_all(&out).is_ok() {
+                                    total_bytes += out.len() as u64;
+                                }
+                            }
+                            SampleFmt::Int32 => {
+                                let pcm32 = std::slice::from_raw_parts(
+                                    data_ptr as *const i32,
+                                    sample_count,
+                                );
+                                let mut out = Vec::with_capacity(sample_count * 4);
+                                for &s in pcm32 {
+                                    let f = (s as f32) / 2_147_483_648.0;
+                                    out.extend_from_slice(&f.to_le_bytes());
+                                }
+                                if writer.write_all(&out).is_ok() {
+                                    total_bytes += out.len() as u64;
+                                }
+                            }
                         }
                     }
                 }
