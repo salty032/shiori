@@ -4,9 +4,24 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::thread;
+use std::time::Duration;
 
 use crate::db::ShioriDb;
 use crate::system::settings::SettingsStore;
+
+const SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_HTTP_HEADERS: usize = 64;
+
+fn is_allowed_media_origin(origin: &str) -> bool {
+    matches!(
+        origin,
+        "http://tauri.localhost"
+            | "https://tauri.localhost"
+            | "tauri://localhost"
+            | "http://127.0.0.1:1420"
+            | "http://localhost:1420"
+    )
+}
 
 pub fn guess_mime(path: &Path) -> &'static str {
     match path
@@ -96,6 +111,8 @@ fn handle_http_client(
     db: &ShioriDb,
     settings: &SettingsStore,
 ) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line)? == 0 {
@@ -113,7 +130,8 @@ fn handle_http_client(
     };
 
     let mut range_header: Option<String> = None;
-    loop {
+    let mut origin_header: Option<String> = None;
+    for _ in 0..MAX_HTTP_HEADERS {
         let mut line = String::new();
         let n = reader.read_line(&mut line)?;
         if n == 0 || line == "\r\n" || line == "\n" {
@@ -122,6 +140,8 @@ fn handle_http_client(
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("range") {
                 range_header = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("origin") {
+                origin_header = Some(v.trim().to_string());
             }
         }
     }
@@ -172,8 +192,15 @@ fn handle_http_client(
 
     let content_len = if total == 0 { 0 } else { end - start + 1 };
     let mut headers = format!(
-        "{status_line}\r\nContent-Type: {mime}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: private, max-age=3600\r\nContent-Length: {content_len}\r\nConnection: close\r\n"
+        "{status_line}\r\nContent-Type: {mime}\r\nAccept-Ranges: bytes\r\nCache-Control: private, max-age=3600\r\nContent-Length: {content_len}\r\nConnection: close\r\n"
     );
+    if let Some(ref origin) = origin_header {
+        if is_allowed_media_origin(origin) {
+            headers.push_str(&format!(
+                "Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n"
+            ));
+        }
+    }
     if status_line.contains("206") {
         headers.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
     }

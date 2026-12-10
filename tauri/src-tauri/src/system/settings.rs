@@ -53,76 +53,79 @@ impl SettingsStore {
     }
 
     /// Applies a typed non-dedicated patch and persists atomically to disk.
-    /// Dedicated keys (`captureHotkey`, `clipHotkey`, `captureRoot`, `previousCaptureRoots`,
-    /// `allowedExtensionIds`) are excluded at compile time via `SettingsPatch`.
-    pub fn apply_patch(&self, patch: SettingsPatch) -> Result<Settings, String> {
-        let updated = {
-            let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
-            let s = &mut guard.settings;
-            if let Some(v) = patch.thumbnail_size {
-                s.thumbnail_size = v.clamp(80, 360);
-            }
-            if let Some(v) = patch.clip_max_seconds {
-                s.clip_max_seconds = v.clamp(5, 30);
-            }
-            if let Some(v) = patch.clip_notify {
-                s.clip_notify = v;
-            }
-            if let Some(v) = patch.capture_notify {
-                s.capture_notify = v;
-            }
-            if let Some(v) = patch.low_memory_mode {
-                s.low_memory_mode = v;
-            }
-            if let Some(v) = patch.show_ai_tags {
-                s.show_ai_tags = v;
-            }
-            if let Some(v) = patch.theme {
-                s.theme = v;
-            }
-            if let Some(v) = patch.language {
-                s.language = v;
-            }
-            if let Some(v) = patch.video_export_format {
-                s.video_export_format = v;
-            }
-            if let Some(v) = patch.capture_resize {
-                s.capture_resize = v;
-            }
-            if let Some(v) = patch.last_run_version {
-                s.last_run_version = v.and_then(|t| clean_nullable_text(&t));
-            }
-            let clone = s.clone();
-            if !guard.write_blocked {
-                let _ = persist_to_disk(&self.path, &clone);
-            }
-            clone
+    /// Returns `(updated_settings, persist_failed)` so callers can surface a non-fatal warning
+    /// if the disk write failed (matching Electron's `notice.settingsPersistFailed`).
+    pub fn apply_patch(&self, patch: SettingsPatch) -> Result<(Settings, bool), String> {
+        let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
+        let s = &mut guard.settings;
+        if let Some(v) = patch.thumbnail_size {
+            s.thumbnail_size = v.clamp(80, 360);
+        }
+        if let Some(v) = patch.clip_max_seconds {
+            s.clip_max_seconds = v.clamp(5, 30);
+        }
+        if let Some(v) = patch.clip_notify {
+            s.clip_notify = v;
+        }
+        if let Some(v) = patch.capture_notify {
+            s.capture_notify = v;
+        }
+        if let Some(v) = patch.low_memory_mode {
+            s.low_memory_mode = v;
+        }
+        if let Some(v) = patch.show_ai_tags {
+            s.show_ai_tags = v;
+        }
+        if let Some(v) = patch.theme {
+            s.theme = v;
+        }
+        if let Some(v) = patch.language {
+            s.language = v;
+        }
+        if let Some(v) = patch.video_export_format {
+            s.video_export_format = v;
+        }
+        if let Some(v) = patch.capture_resize {
+            s.capture_resize = v;
+        }
+        if let Some(v) = patch.last_run_version {
+            s.last_run_version = v.and_then(|t| clean_nullable_text(&t));
+        }
+        let clone = s.clone();
+        let persist_failed = if guard.write_blocked {
+            false
+        } else {
+            persist_to_disk(&self.path, &clone).is_err()
         };
-        Ok(updated)
+        Ok((clone, persist_failed))
     }
 
-    pub fn set_capture_hotkey(&self, raw: &str) -> Result<bool, String> {
+    pub fn set_capture_hotkey(&self, raw: &str) -> Result<(bool, bool), String> {
         let Some(clean) = normalize_hotkey(raw) else {
-            return Ok(false);
+            return Ok((false, false));
         };
         let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
         guard.settings.capture_hotkey = clean;
-        if !guard.write_blocked {
-            let _ = persist_to_disk(&self.path, &guard.settings);
-        }
-        Ok(true)
+        let persist_failed = if guard.write_blocked {
+            false
+        } else {
+            persist_to_disk(&self.path, &guard.settings).is_err()
+        };
+        Ok((true, persist_failed))
     }
 
-    pub fn set_clip_hotkey(&self, raw: &str) -> Result<bool, String> {
+    pub fn set_clip_hotkey(&self, raw: &str) -> Result<(bool, bool), String> {
         let Some(clean) = normalize_hotkey(raw) else {
-            return Ok(false);
+            return Ok((false, false));
         };
         let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
         guard.settings.clip_hotkey = clean;
-        if !guard.write_blocked {
-            let _ = persist_to_disk(&self.path, &guard.settings);
-        }
-        Ok(true)
+        let persist_failed = if guard.write_blocked {
+            false
+        } else {
+            persist_to_disk(&self.path, &guard.settings).is_err()
+        };
+        Ok((true, persist_failed))
     }
 }
 
@@ -453,7 +456,7 @@ mod tests {
         let path = tmp.path().join("settings.json");
         let store = SettingsStore::load(path.clone());
 
-        let updated = store
+        let (updated, persist_failed) = store
             .apply_patch(SettingsPatch {
                 thumbnail_size: Some(320),
                 show_ai_tags: Some(true),
@@ -461,6 +464,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
+        assert!(!persist_failed);
         assert_eq!(updated.thumbnail_size, 320);
         assert!(updated.show_ai_tags);
 

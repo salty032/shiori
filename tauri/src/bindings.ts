@@ -92,6 +92,7 @@ export type BootInfo_Deserialize = {
 	settingsLoadProblem?: SettingsLoadProblem | null,
 	dbBackupFailed: boolean,
 	pendingNotices: PendingNotice[],
+	openSettingsOnBoot: boolean,
 };
 
 export type BootInfo_Serialize = {
@@ -107,6 +108,7 @@ export type BootInfo_Serialize = {
 	settingsLoadProblem: SettingsLoadProblem | null,
 	dbBackupFailed: boolean,
 	pendingNotices: PendingNotice[],
+	openSettingsOnBoot: boolean,
 };
 
 export type CaptureResize = "source" | "fhd" | "hd" | "screen";

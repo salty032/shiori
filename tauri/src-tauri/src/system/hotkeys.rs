@@ -5,11 +5,35 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 use crate::browser::hotkey::to_tauri_shortcut;
 use crate::commands::AppState;
+use crate::types::Lang;
 
 #[derive(Clone, Default)]
 pub struct HotkeyRegistry {
+    /// Stores the normalized hotkey (e.g. `"Alt+S"`) ONLY while actively registered with the OS.
     capture_shortcut: Arc<Mutex<Option<String>>>,
     clip_shortcut: Arc<Mutex<Option<String>>>,
+}
+
+fn capture_register_err(lang: Lang, hotkey: &str) -> String {
+    match lang {
+        Lang::Ja => format!(
+            "ホットキー {hotkey} を登録できませんでした。他のアプリで使われている可能性があります。"
+        ),
+        Lang::En => format!(
+            "Could not register the {hotkey} hotkey. Another app may already be using it."
+        ),
+    }
+}
+
+fn clip_register_err(lang: Lang, hotkey: &str) -> String {
+    match lang {
+        Lang::Ja => format!(
+            "録画ホットキー {hotkey} を登録できませんでした。他のアプリで使われている可能性があります。"
+        ),
+        Lang::En => format!(
+            "Could not register the {hotkey} recording hotkey. Another app may already be using it."
+        ),
+    }
 }
 
 impl HotkeyRegistry {
@@ -27,17 +51,25 @@ impl HotkeyRegistry {
             .unwrap_or(false)
     }
 
-    pub fn register_capture(&self, app: &AppHandle, normalized_hotkey: &str) -> Result<(), String> {
+    pub fn register_capture(
+        &self,
+        app: &AppHandle,
+        normalized_hotkey: &str,
+        lang: Lang,
+    ) -> Result<(), String> {
         let tauri_str = to_tauri_shortcut(normalized_hotkey);
         let gs = app.global_shortcut();
 
-        let previous = self.capture_shortcut.lock().ok().and_then(|g| g.clone());
+        // Clear slot as soon as previous OS registration is removed so failed registration
+        // never leaves stale state claiming a shortcut is still active.
+        let previous = self.capture_shortcut.lock().ok().and_then(|mut g| g.take());
         if let Some(ref prev) = previous {
-            let _ = gs.unregister(prev.as_str());
+            let prev_tauri = to_tauri_shortcut(prev);
+            let _ = gs.unregister(prev_tauri.as_str());
         }
 
         let app_clone = app.clone();
-        gs.on_shortcut(tauri_str.as_str(), move |_app, _shortcut, event| {
+        if let Err(err) = gs.on_shortcut(tauri_str.as_str(), move |_app, _shortcut, event| {
             if event.state == ShortcutState::Pressed {
                 if let Some(state) = app_clone.try_state::<AppState>() {
                     if state.recorder.is_in_progress() {
@@ -51,39 +83,63 @@ impl HotkeyRegistry {
                     );
                 }
             }
-        })
-        .map_err(|e| format!("ホットキー ({normalized_hotkey}) の登録に失敗しました: {e}"))?;
+        }) {
+            eprintln!("[hotkey] capture register failed ({normalized_hotkey}): {err}");
+            return Err(capture_register_err(lang, normalized_hotkey));
+        }
 
         if let Ok(mut g) = self.capture_shortcut.lock() {
-            *g = Some(tauri_str);
+            *g = Some(normalized_hotkey.to_string());
         }
         Ok(())
     }
 
-    pub fn change_capture(&self, app: &AppHandle, new_normalized: &str) -> Result<(), String> {
-        let previous = self.capture_shortcut.lock().ok().and_then(|g| g.clone());
-        match self.register_capture(app, new_normalized) {
+    pub fn change_capture(
+        &self,
+        app: &AppHandle,
+        new_normalized: &str,
+        lang: Lang,
+    ) -> Result<(), String> {
+        let current = self.capture_shortcut.lock().ok().and_then(|g| g.clone());
+        if current.as_deref() == Some(new_normalized) {
+            return Ok(());
+        }
+        let other = self.clip_shortcut.lock().ok().and_then(|g| g.clone());
+        if other
+            .as_deref()
+            .is_some_and(|o| o.eq_ignore_ascii_case(new_normalized))
+        {
+            return Err(capture_register_err(lang, new_normalized));
+        }
+
+        match self.register_capture(app, new_normalized, lang) {
             Ok(()) => Ok(()),
             Err(err) => {
-                if let Some(prev) = previous {
-                    let _ = self.register_capture(app, &prev);
+                if let Some(prev) = current {
+                    let _ = self.register_capture(app, &prev, lang);
                 }
                 Err(err)
             }
         }
     }
 
-    pub fn register_clip(&self, app: &AppHandle, normalized_hotkey: &str) -> Result<(), String> {
+    pub fn register_clip(
+        &self,
+        app: &AppHandle,
+        normalized_hotkey: &str,
+        lang: Lang,
+    ) -> Result<(), String> {
         let tauri_str = to_tauri_shortcut(normalized_hotkey);
         let gs = app.global_shortcut();
 
-        let previous = self.clip_shortcut.lock().ok().and_then(|g| g.clone());
+        let previous = self.clip_shortcut.lock().ok().and_then(|mut g| g.take());
         if let Some(ref prev) = previous {
-            let _ = gs.unregister(prev.as_str());
+            let prev_tauri = to_tauri_shortcut(prev);
+            let _ = gs.unregister(prev_tauri.as_str());
         }
 
         let app_clone = app.clone();
-        gs.on_shortcut(tauri_str.as_str(), move |_app, _shortcut, event| {
+        if let Err(err) = gs.on_shortcut(tauri_str.as_str(), move |_app, _shortcut, event| {
             if event.state == ShortcutState::Pressed {
                 if let Some(state) = app_clone.try_state::<AppState>() {
                     if state.capture.is_capturing() {
@@ -98,22 +154,40 @@ impl HotkeyRegistry {
                     );
                 }
             }
-        })
-        .map_err(|e| format!("録画ホットキー ({normalized_hotkey}) の登録に失敗しました: {e}"))?;
+        }) {
+            eprintln!("[hotkey] clip register failed ({normalized_hotkey}): {err}");
+            return Err(clip_register_err(lang, normalized_hotkey));
+        }
 
         if let Ok(mut g) = self.clip_shortcut.lock() {
-            *g = Some(tauri_str);
+            *g = Some(normalized_hotkey.to_string());
         }
         Ok(())
     }
 
-    pub fn change_clip(&self, app: &AppHandle, new_normalized: &str) -> Result<(), String> {
-        let previous = self.clip_shortcut.lock().ok().and_then(|g| g.clone());
-        match self.register_clip(app, new_normalized) {
+    pub fn change_clip(
+        &self,
+        app: &AppHandle,
+        new_normalized: &str,
+        lang: Lang,
+    ) -> Result<(), String> {
+        let current = self.clip_shortcut.lock().ok().and_then(|g| g.clone());
+        if current.as_deref() == Some(new_normalized) {
+            return Ok(());
+        }
+        let other = self.capture_shortcut.lock().ok().and_then(|g| g.clone());
+        if other
+            .as_deref()
+            .is_some_and(|o| o.eq_ignore_ascii_case(new_normalized))
+        {
+            return Err(clip_register_err(lang, new_normalized));
+        }
+
+        match self.register_clip(app, new_normalized, lang) {
             Ok(()) => Ok(()),
             Err(err) => {
-                if let Some(prev) = previous {
-                    let _ = self.register_clip(app, &prev);
+                if let Some(prev) = current {
+                    let _ = self.register_clip(app, &prev, lang);
                 }
                 Err(err)
             }

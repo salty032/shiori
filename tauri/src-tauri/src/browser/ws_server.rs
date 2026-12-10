@@ -157,12 +157,12 @@ pub struct StepLabels {
 pub fn extension_settings_message(settings: &Settings) -> AppToExtensionMessage {
     let step_labels = match settings.language {
         Lang::Ja => StepLabels {
-            blocked: "この配信ではコマ送りできません",
-            dropped: "コマ落ちを検出しました",
+            blocked: "これ以上進めません",
+            dropped: "入力が速すぎたため、{count}回分を省略しました",
         },
         Lang::En => StepLabels {
-            blocked: "Frame stepping is not available on this stream",
-            dropped: "Dropped frame detected",
+            blocked: "Cannot step any further",
+            dropped: "Too fast — dropped {count}",
         },
     };
     AppToExtensionMessage::Settings {

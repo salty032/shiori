@@ -7,6 +7,22 @@ pub const MAX_ANALYZED_FRAMES: usize = 20_000;
 pub const SIGNATURE_GRID: usize = 32;
 pub const SIGNATURE_BYTES: usize = SIGNATURE_GRID * SIGNATURE_GRID;
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Creates an `ffmpeg.exe` `Command` with `CREATE_NO_WINDOW` on Windows so GUI release builds
+/// never flash a black Command Prompt window when extracting thumbnails, PTS, or recording.
+pub fn ffmpeg_command(ffmpeg: &Path) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(ffmpeg);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 pub struct DecodedSignatures {
     pub pts: Vec<f64>,
     pub signatures: Vec<Vec<u8>>,
@@ -18,7 +34,7 @@ pub fn get_video_frame_pts(ffmpeg: &Path, video_path: &Path) -> Vec<f64> {
     if !ffmpeg.exists() || !video_path.is_file() {
         return Vec::new();
     }
-    let output = match Command::new(ffmpeg)
+    let output = match ffmpeg_command(ffmpeg)
         .args([
             "-hide_banner",
             "-format_whitelist",
@@ -50,7 +66,7 @@ pub fn get_frame_signatures(ffmpeg: &Path, video_path: &Path) -> Result<DecodedS
         return Err("ffmpeg or video file not found".to_string());
     }
 
-    let mut child = Command::new(ffmpeg)
+    let mut child = ffmpeg_command(ffmpeg)
         .args([
             "-hide_banner",
             "-format_whitelist",
@@ -99,11 +115,22 @@ pub fn get_frame_signatures(ffmpeg: &Path, video_path: &Path) -> Result<DecodedS
         }
     }
 
-    let _ = child.wait();
+    let status = child
+        .wait()
+        .map_err(|e| format!("Failed waiting for ffmpeg signatures: {e}"))?;
     let stderr_str = stderr_handle.join().unwrap_or_default();
+    if !status.success() {
+        return Err(format!("ffmpeg signature decode failed: {status}"));
+    }
     let pts = parse_pts_from_showinfo(&stderr_str);
 
     let frame_count = raw.len() / SIGNATURE_BYTES;
+    if frame_count != pts.len() {
+        return Err(format!(
+            "Frame signature count ({frame_count}) did not match showinfo PTS count ({})",
+            pts.len()
+        ));
+    }
     let mut signatures = Vec::with_capacity(frame_count);
     for i in 0..frame_count {
         let start = i * SIGNATURE_BYTES;
@@ -125,7 +152,7 @@ pub fn mux_video_and_pcm_audio(
 ) -> Result<(), String> {
     let sr = sample_rate.to_string();
     let ch = channels.to_string();
-    let output = Command::new(ffmpeg)
+    let output = ffmpeg_command(ffmpeg)
         .args([
             "-hide_banner",
             "-loglevel",

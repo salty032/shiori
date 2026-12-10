@@ -1,10 +1,11 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::video::ffmpeg::ffmpeg_command;
 use crate::win32::display::CapturedBitmap;
 
 #[derive(Debug, Clone, Copy)]
@@ -159,7 +160,7 @@ pub fn run_wgc_recording(
     let size_arg = format!("{even_w}x{even_h}");
     let bitrate_arg = config.video_bitrate_bps.max(1_000_000).to_string();
 
-    let mut child = Command::new(ffmpeg_path)
+    let mut child = ffmpeg_command(ffmpeg_path)
         .args([
             "-hide_banner",
             "-loglevel",

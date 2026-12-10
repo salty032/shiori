@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
@@ -7,6 +6,7 @@ use image::imageops::FilterType;
 use crate::db::ShioriDb;
 use crate::system::paths::AppPaths;
 use crate::types::{RepairThumbsResult, Settings};
+use crate::video::ffmpeg::ffmpeg_command;
 
 const THUMB_TARGET_WIDTH: u32 = 480;
 const THUMB_JPEG_QUALITY: u8 = 85;
@@ -23,23 +23,22 @@ pub fn thumb_path_for(paths: &AppPaths, original_path: &Path, ext: &str) -> Path
 pub fn create_image_thumb(src: &Path, dst: &Path) -> Result<(), String> {
     let img = image::open(src).map_err(|e| format!("Failed to open image {}: {e}", src.display()))?;
     let (w, h) = (img.width(), img.height());
-    let target_h = if w > 0 {
-        ((u64::from(h) * u64::from(THUMB_TARGET_WIDTH)) as f64 / f64::from(w))
+    let rgb = if w > THUMB_TARGET_WIDTH {
+        let target_h = ((u64::from(h) * u64::from(THUMB_TARGET_WIDTH)) as f64 / f64::from(w))
             .round()
-            .max(1.0) as u32
+            .max(1.0) as u32;
+        img.resize_exact(THUMB_TARGET_WIDTH, target_h, FilterType::Triangle)
+            .to_rgb8()
     } else {
-        270
+        img.to_rgb8()
     };
-    let resized = img
-        .resize_exact(THUMB_TARGET_WIDTH, target_h, FilterType::Triangle)
-        .to_rgb8();
 
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let mut buf = Vec::new();
     let mut enc = JpegEncoder::new_with_quality(&mut buf, THUMB_JPEG_QUALITY);
-    enc.encode_image(&resized)
+    enc.encode_image(&rgb)
         .map_err(|e| format!("JPEG encode failed: {e}"))?;
     std::fs::write(dst, buf).map_err(|e| format!("Failed to write thumb {}: {e}", dst.display()))
 }
@@ -52,12 +51,16 @@ pub fn extract_video_thumb(ffmpeg: &Path, video_path: &Path, dst: &Path) -> Resu
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let status = Command::new(ffmpeg)
+    let status = ffmpeg_command(ffmpeg)
         .args([
             "-hide_banner",
             "-loglevel",
             "error",
             "-y",
+            "-format_whitelist",
+            "matroska,mov",
+            "-protocol_whitelist",
+            "file",
             "-i",
             &video_path.to_string_lossy(),
             "-vframes",

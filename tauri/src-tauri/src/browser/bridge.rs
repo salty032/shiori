@@ -198,6 +198,32 @@ impl ExtensionBridge {
         }
     }
 
+    /// Atomically applies a fresh `TimecodeMessage` reply (metadata + browser window + video rect +
+    /// fullscreen flag) so capture/recording callers never race with `start_listener`.
+    pub fn apply_timecode_target(&self, msg: &TimecodeMessage) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.last_timecode = Some(CaptureTimecode {
+                title: msg.title.clone(),
+                current_time: msg.current_time,
+                url: msg.url.clone(),
+                video_size: msg.video_size,
+            });
+            guard.last_timecode_at = Some(Instant::now());
+            if msg.video_rect.is_some() {
+                guard.browser_window = Some(BrowserWindowRect {
+                    left: msg.window_left,
+                    top: msg.window_top,
+                    width: msg.window_width,
+                    height: msg.window_height,
+                    inner_width: msg.inner_width,
+                    inner_height: msg.inner_height,
+                });
+                guard.video_rect = msg.video_rect;
+                guard.browser_fullscreen = msg.fullscreen;
+            }
+        }
+    }
+
     pub fn set_suppress_target_updates(&self, suppress: bool) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.suppress_target_updates = suppress;

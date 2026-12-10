@@ -345,4 +345,5 @@ pub struct BootInfo {
     pub settings_load_problem: Option<SettingsLoadProblem>,
     pub db_backup_failed: bool,
     pub pending_notices: Vec<PendingNotice>,
+    pub open_settings_on_boot: bool,
 }

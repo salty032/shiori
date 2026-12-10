@@ -15,11 +15,13 @@ use crate::system::hotkeys::HotkeyRegistry;
 use crate::system::settings::SettingsStore;
 use crate::system::storage::collect_storage_info;
 use crate::system::tray::rebuild_tray_menu;
-use crate::system::window::{drain_pending_notices, emit_or_queue_notice};
+use crate::system::window::{
+    drain_pending_notices, emit_or_queue_notice, take_pending_open_settings,
+};
 use crate::types::{
     BootInfo, ClipFrames, DeleteImageOutcome, DragResult, ImageListRequest, ImageQuery, ImageRow,
-    ImageTag, ImageTagSource, ImageTagsEntry, JsInt, RepairThumbsResult, Settings, SettingsPatch,
-    StorageInfo, TagWithCount,
+    ImageTag, ImageTagSource, ImageTagsEntry, JsInt, Lang, RepairThumbsResult, Settings,
+    SettingsPatch, StorageInfo, TagWithCount,
 };
 use crate::video::recorder::VideoRecorder;
 use crate::win32::drag::{open_external_url, run_win32_file_drag, stage_drag_files};
@@ -53,6 +55,7 @@ pub fn boot_info(state: State<'_, AppState>) -> Result<BootInfo, String> {
         settings_load_problem: state.settings.load_problem(),
         db_backup_failed: state.db.backup_failed_on_init,
         pending_notices: drain_pending_notices(),
+        open_settings_on_boot: take_pending_open_settings(),
     })
 }
 
@@ -284,6 +287,13 @@ pub fn get_settings(state: State<'_, AppState>) -> Result<Settings, String> {
     Ok(state.settings.get())
 }
 
+fn settings_persist_failed_msg(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Ja => "設定をファイルに保存できませんでした。この変更は Shiori を終了すると失われます。ウイルス対策ソフトやディスクの空き容量を確認してください。",
+        Lang::En => "Shiori could not write your settings to disk. This change will be lost when you quit. Check your antivirus software and free disk space.",
+    }
+}
+
 #[tauri::command]
 pub fn set_settings(
     app: AppHandle,
@@ -291,7 +301,15 @@ pub fn set_settings(
     patch: SettingsPatch,
 ) -> Result<Settings, String> {
     let prev_lang = state.settings.get().language;
-    let updated = state.settings.apply_patch(patch)?;
+    let (updated, persist_failed) = state.settings.apply_patch(patch)?;
+    if persist_failed {
+        emit_or_queue_notice(
+            &app,
+            "warning",
+            settings_persist_failed_msg(updated.language),
+            true,
+        );
+    }
     if updated.language != prev_lang {
         rebuild_tray_menu(&app, updated.language);
     }
@@ -308,11 +326,15 @@ pub fn set_capture_hotkey(
     let Some(normalized) = normalize_capture_hotkey(&hotkey) else {
         return Ok(false);
     };
-    if let Err(err) = state.hotkeys.change_capture(&app, &normalized) {
+    let lang = state.settings.get().language;
+    if let Err(err) = state.hotkeys.change_capture(&app, &normalized, lang) {
         emit_or_queue_notice(&app, "error", &err, false);
         return Ok(false);
     }
-    let ok = state.settings.set_capture_hotkey(&normalized)?;
+    let (ok, persist_failed) = state.settings.set_capture_hotkey(&normalized)?;
+    if persist_failed {
+        emit_or_queue_notice(&app, "warning", settings_persist_failed_msg(lang), true);
+    }
     if ok {
         state.bridge.hub().update_settings(&state.settings.get());
     }
@@ -328,11 +350,16 @@ pub fn set_clip_hotkey(
     let Some(normalized) = normalize_capture_hotkey(&hotkey) else {
         return Ok(false);
     };
-    if let Err(err) = state.hotkeys.change_clip(&app, &normalized) {
+    let lang = state.settings.get().language;
+    if let Err(err) = state.hotkeys.change_clip(&app, &normalized, lang) {
         emit_or_queue_notice(&app, "error", &err, false);
         return Ok(false);
     }
-    state.settings.set_clip_hotkey(&normalized)
+    let (ok, persist_failed) = state.settings.set_clip_hotkey(&normalized)?;
+    if persist_failed {
+        emit_or_queue_notice(&app, "warning", settings_persist_failed_msg(lang), true);
+    }
+    Ok(ok)
 }
 
 #[tauri::command]

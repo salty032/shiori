@@ -9,7 +9,7 @@ use image::{ImageBuffer, Rgba};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::browser::bridge::{BrowserWindowRect, CaptureTimecode, ExtensionBridge};
+use crate::browser::bridge::{BrowserWindowRect, ExtensionBridge};
 use crate::browser::ws_server::{AppToExtensionMessage, VideoRect, VideoSize};
 use crate::capture::thumb::{create_image_thumb, thumb_path_for};
 use crate::capture::unscale::{unscale_bilinear, UNSCALE_MAX_RESIDUAL};
@@ -148,23 +148,18 @@ impl CaptureCoordinator {
         let lang = settings.language;
 
         // 1. Hide player UI and request fresh timecode from browser extension
-        let latest = bridge
-            .request_preferred_timecode(CAPTURE_TIMECODE_TIMEOUT_MS)
-            .await;
         let mut post_guard = PostCaptureGuard {
             bridge: bridge.clone(),
             sent: false,
         };
+        let latest = bridge
+            .request_preferred_timecode(CAPTURE_TIMECODE_TIMEOUT_MS)
+            .await;
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         let source_video_size: Option<VideoSize> = latest.as_ref().and_then(|m| m.video_size);
         if let Some(ref msg) = latest {
-            bridge.set_last_timecode(CaptureTimecode {
-                title: msg.title.clone(),
-                current_time: msg.current_time,
-                url: msg.url.clone(),
-                video_size: msg.video_size,
-            });
+            bridge.apply_timecode_target(msg);
         }
 
         let (tc_opt, tc_age, browser_win_opt, video_rect_opt, browser_fs) =
@@ -286,6 +281,13 @@ impl CaptureCoordinator {
                     return Ok(bmp);
                 }
                 eprintln!("[capture] GDI looked black, falling back to WGC");
+                return match capture_display_wgc(&dev_name) {
+                    Ok(wgc_bmp) => Ok(wgc_bmp),
+                    Err(err) => {
+                        eprintln!("[capture] WGC fallback failed ({err}), keeping GDI bitmap");
+                        Ok(bmp)
+                    }
+                };
             }
             capture_display_wgc(&dev_name)
         })
@@ -441,8 +443,8 @@ impl CaptureCoordinator {
                     bridge.send_browser_notice(
                         "success",
                         match lang {
-                            Lang::Ja => "保存しました",
-                            Lang::En => "Saved",
+                            Lang::Ja => "キャプチャを保存しました",
+                            Lang::En => "Capture saved",
                         },
                     );
                 }

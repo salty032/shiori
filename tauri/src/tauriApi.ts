@@ -72,6 +72,7 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
   const onExtensionTimecode = tauriEventChannel<ExtensionTimecode>('shiori://extension-timecode')
   const onOpenSettingsRaw = tauriEventChannel<unknown>('shiori://open-settings')
   const onFramesVerified = tauriEventChannel<FramesVerified>('shiori://frames-verified')
+  let pendingOpenSettings = boot.openSettingsOnBoot
 
   function pendingMilestoneNotice(action: string, milestone: string): void {
     notice.emit({
@@ -239,7 +240,14 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
     onAppNotice: notice.on,
     onImagesDragTruncated: dragTruncated.on,
     onCapture,
-    onOpenSettings: (cb) => onOpenSettingsRaw(() => cb()),
+    onOpenSettings: (cb) => {
+      const unsub = onOpenSettingsRaw(() => cb())
+      if (pendingOpenSettings) {
+        pendingOpenSettings = false
+        queueMicrotask(() => cb())
+      }
+      return unsub
+    },
     onExtensionTimecode,
     onWhatsNew: noop.on,
     onExportProgress: noop.on,
@@ -256,23 +264,30 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
   window.api = api
 
   setTimeout(() => {
+    const isEn = boot.settings.language === 'en'
     if (boot.settingsLoadProblem === 'corrupt') {
       notice.emit({
         level: 'warning',
-        message: '設定ファイルが破損していたため退避し、初期設定で起動しました。',
+        message: isEn
+          ? 'Your settings file was damaged, so Shiori started with default settings.'
+          : '設定ファイルが破損していたため、デフォルト設定で起動しました。',
         sticky: true,
       })
     } else if (boot.settingsLoadProblem === 'unreadable') {
       notice.emit({
         level: 'warning',
-        message: '設定ファイルを読めなかったため初期設定で起動しました（元の設定は上書きしません）。',
+        message: isEn
+          ? 'Shiori could not read your settings file, so it started with default settings.\nTo protect the original file, settings changed during this session will not be saved. Restart Shiori.'
+          : '設定ファイルを読み込めなかったため、デフォルト設定で起動しました。\n元の設定ファイルを守るため、この起動中に変更した設定はファイルへ保存されません。Shiori を再起動してください。',
         sticky: true,
       })
     }
     if (boot.dbBackupFailed) {
       notice.emit({
         level: 'warning',
-        message: 'データベースの日次バックアップに失敗しました。空き容量や権限を確認してください。',
+        message: isEn
+          ? 'Shiori could not back up your database before changing its structure, so it cannot be rolled back. Check your free disk space.'
+          : 'データベースをバックアップできませんでした。次に問題が発生した場合、最後に成功したバックアップ以降の変更を復元できない可能性があります。ディスクの空き容量を確認してください。',
       })
     }
     for (const p of boot.pendingNotices) {

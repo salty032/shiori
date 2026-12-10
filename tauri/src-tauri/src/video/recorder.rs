@@ -7,7 +7,7 @@ use chrono::Local;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::browser::bridge::{CaptureTimecode, ExtensionBridge};
+use crate::browser::bridge::ExtensionBridge;
 use crate::browser::ws_server::{AppToExtensionMessage, ExtensionMessage};
 use crate::capture::pipeline::{compute_video_crop, CaptureDoneEvent};
 use crate::capture::thumb::{extract_video_thumb, thumb_path_for};
@@ -246,12 +246,7 @@ impl VideoRecorder {
             return;
         }
         if let Some(ref msg) = latest {
-            bridge.set_last_timecode(CaptureTimecode {
-                title: msg.title.clone(),
-                current_time: msg.current_time,
-                url: msg.url.clone(),
-                video_size: msg.video_size,
-            });
+            bridge.apply_timecode_target(msg);
         }
 
         let (tc_opt, tc_age, browser_win_opt, video_rect_opt, browser_fs) =

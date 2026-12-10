@@ -54,7 +54,8 @@ pub fn to_tauri_shortcut(hotkey: &str) -> String {
     hotkey
         .split('+')
         .map(|part| match part {
-            "Ctrl" => "Control",
+            "Ctrl" | "CommandOrControl" => "Control",
+            "Command" => "Super",
             "Up" => "ArrowUp",
             "Down" => "ArrowDown",
             "Left" => "ArrowLeft",

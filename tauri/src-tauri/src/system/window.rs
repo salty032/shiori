@@ -8,6 +8,7 @@ use crate::types::PendingNotice;
 
 static IS_QUITTING: AtomicBool = AtomicBool::new(false);
 static PENDING_NOTICES: Mutex<Vec<PendingNotice>> = Mutex::new(Vec::new());
+static PENDING_OPEN_SETTINGS: AtomicBool = AtomicBool::new(false);
 
 pub fn mark_quitting() {
     IS_QUITTING.store(true, Ordering::SeqCst);
@@ -57,6 +58,10 @@ pub fn mark_renderer_closed() {
     RENDERER_READY.store(false, Ordering::SeqCst);
 }
 
+pub fn take_pending_open_settings() -> bool {
+    PENDING_OPEN_SETTINGS.swap(false, Ordering::SeqCst)
+}
+
 /// Attaches the close-to-tray / low-memory WebView teardown handler to the main window.
 pub fn attach_close_handler(win: &WebviewWindow, app: AppHandle) {
     let win_clone = win.clone();
@@ -65,10 +70,10 @@ pub fn attach_close_handler(win: &WebviewWindow, app: AppHandle) {
             if let Some(state) = app.try_state::<AppState>() {
                 let st = state.settings.get();
                 if !state.hotkeys.is_capture_registered() {
-                    let _ = state.hotkeys.register_capture(&app, &st.capture_hotkey);
+                    let _ = state.hotkeys.register_capture(&app, &st.capture_hotkey, st.language);
                 }
                 if !state.hotkeys.is_clip_registered() {
-                    let _ = state.hotkeys.register_clip(&app, &st.clip_hotkey);
+                    let _ = state.hotkeys.register_clip(&app, &st.clip_hotkey, st.language);
                 }
             }
         }
@@ -107,21 +112,20 @@ pub fn show_or_create_main_window(app: &AppHandle, open_settings_after: bool) {
         return;
     }
 
+    if open_settings_after {
+        PENDING_OPEN_SETTINGS.store(true, Ordering::SeqCst);
+    }
     if let Ok(win) = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
         .title("Shiori")
         .inner_size(1280.0, 820.0)
         .min_inner_size(800.0, 600.0)
+        .background_color(tauri::window::Color(0x0d, 0x0d, 0x10, 0xff))
         .build()
     {
         attach_close_handler(&win, app.clone());
         let _ = win.show();
         let _ = win.set_focus();
-        if open_settings_after {
-            let app_clone = app.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-                let _ = app_clone.emit("shiori://open-settings", ());
-            });
-        }
+    } else if open_settings_after {
+        PENDING_OPEN_SETTINGS.store(false, Ordering::SeqCst);
     }
 }
