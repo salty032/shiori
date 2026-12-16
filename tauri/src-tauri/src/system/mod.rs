@@ -1,4 +1,5 @@
 pub mod busy;
+pub mod diag_log;
 pub mod hotkeys;
 pub mod move_captures;
 pub mod paths;

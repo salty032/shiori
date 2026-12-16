@@ -73,7 +73,9 @@ impl AutoUpdater {
             tauri::async_runtime::spawn(async move {
                 loop {
                     if let Err(err) = updater.check_once(&app, &current_version).await {
-                        eprintln!("[updater] checkForUpdates failed: {err}");
+                        crate::system::diag_log::log_warn(&format!(
+                            "[updater] checkForUpdates failed: {err}"
+                        ));
                     }
                     tokio::time::sleep(CHECK_INTERVAL).await;
                 }

@@ -32,6 +32,7 @@ use crate::db::ShioriDb;
 use crate::system::busy::{
     acquire_single_instance_lock, show_confirm_dialog_default_no, show_error_dialog, BusyTasks,
 };
+use crate::system::diag_log::{backup_pre_v2_if_needed, init_diag_log, log_error, log_lifecycle};
 use crate::system::hotkeys::HotkeyRegistry;
 use crate::system::paths::{resolve_ffmpeg_path, AppPaths};
 use crate::system::settings::SettingsStore;
@@ -304,14 +305,27 @@ pub fn run() {
         return;
     }
 
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    init_diag_log(&paths.data_dir, &current_version, is_startup_launch());
+
     let bundled_ext_ver = check_extension_update(&paths);
     let settings = SettingsStore::load(paths.settings_path.clone());
     let initial_settings = settings.get();
+
+    // One-time safety snapshot of Shiori.db + settings.json before v2 ever opens a v1.9.x DB
+    backup_pre_v2_if_needed(
+        &paths.db_path,
+        &paths.settings_path,
+        &paths.backups_dir,
+        initial_settings.last_run_version.as_deref(),
+        &current_version,
+    );
 
     // Migrate legacy Windows Run entries (missing --hidden or Electron key) in release builds only
     migrate_startup_args();
 
     let Some(db) = open_database_or_recover(&paths, initial_settings.language) else {
+        log_error("[startup] open_database_or_recover returned None; aborting launch");
         return;
     };
     let restored_from_date = consume_restore_marker(&paths.db_path);
@@ -319,6 +333,7 @@ pub fn run() {
     let http_port = match media_server::spawn_local_media_server(db.clone(), settings.clone()) {
         Ok(port) => port,
         Err(err) => {
+            log_error(&format!("[startup] local media server failed: {err}"));
             show_error_dialog(
                 "Shiori",
                 &format!("Shiori could not start its local media server.\n\n{err}"),
@@ -329,11 +344,14 @@ pub fn run() {
 
     // Detect upgrade from a previous run version and persist current version AFTER DB & media
     // server init succeed (bootstrap.ts:376-386) without tripping `persist_failed_notified`.
-    let current_version = env!("CARGO_PKG_VERSION").to_string();
     if initial_settings.last_run_version.as_deref() != Some(current_version.as_str()) {
         if let Some(updated_to) =
             upgraded_to_version(initial_settings.last_run_version.as_deref(), &current_version)
         {
+            log_lifecycle(&format!(
+                "[startup] upgraded {:?} -> {updated_to}",
+                initial_settings.last_run_version
+            ));
             set_pending_updated_version(updated_to);
         }
         settings.record_last_run_version(&current_version);
@@ -497,6 +515,7 @@ pub fn run() {
                 }
             }
             tauri::RunEvent::Exit => {
+                log_lifecycle("[shutdown] app exiting");
                 run_shutdown_teardown(app_handle);
             }
             _ => {}

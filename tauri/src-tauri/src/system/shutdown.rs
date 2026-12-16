@@ -88,7 +88,9 @@ fn finalize_quit_and_exit(app: &AppHandle, wait_for_tasks: bool) {
             if let Err(err) =
                 crate::system::updater::spawn_silent_installer(&downloaded.installer_path, false)
             {
-                eprintln!("[updater] autoInstallOnAppQuit failed: {err}");
+                crate::system::diag_log::log_error(&format!(
+                    "[updater] autoInstallOnAppQuit failed: {err}"
+                ));
             }
         }
     }
