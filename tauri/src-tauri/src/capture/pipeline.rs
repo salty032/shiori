@@ -18,10 +18,10 @@ use crate::db::ShioriDb;
 use crate::system::settings::SettingsStore;
 use crate::types::{CaptureResize, Lang};
 use crate::win32::display::{
-    capture_display_gdi, display_at_point, enumerate_displays, is_video_covered, DipRect,
-    DisplayInfo,
+    capture_display_gdi, display_at_point, enumerate_displays, find_browser_window_at_video,
+    video_coverage, DipRect, DisplayInfo, PhysicalRect, VideoCoverage,
 };
-use crate::win32::wgc::capture_display_wgc;
+use crate::win32::wgc::{capture_display_wgc, capture_window_wgc_cropped, WgcWindowTarget};
 
 const CAPTURE_TIMECODE_TIMEOUT_MS: u64 = 900;
 const CAPTURE_FALLBACK_MAX_AGE_MS: u64 = 1500;
@@ -213,6 +213,7 @@ impl CaptureCoordinator {
             return;
         };
 
+        let mut partial_window_capture: Option<(WgcWindowTarget, CropRect)> = None;
         if let Some(dip_crop) = compute_video_crop(
             browser_win,
             video_rect,
@@ -233,17 +234,63 @@ impl CaptureCoordinator {
                 width: browser_win.width,
                 height: browser_win.height,
             };
-            if is_video_covered(&displays, video_dip, browser_dip) == Some(true) {
-                bridge.send_watching_notice(
-                    &app,
-                    "warning",
-                    match lang {
-                        Lang::Ja => "動画の上に別のウィンドウが重なっているので撮りませんでした",
-                        Lang::En => "Not captured because another window is covering the video",
-                    },
-                    true,
-                );
-                return;
+            match video_coverage(&displays, video_dip, browser_dip) {
+                Some(VideoCoverage::Full) => {
+                    bridge.send_watching_notice(
+                        &app,
+                        "warning",
+                        match lang {
+                            Lang::Ja => "動画の上に別のウィンドウが重なっているので撮りませんでした",
+                            Lang::En => "Not captured because another window is covering the video",
+                        },
+                        true,
+                    );
+                    return;
+                }
+                Some(VideoCoverage::Partial) => {
+                    // Notification toast or small window covers part of the video: rescue via
+                    // direct WGC browser-window capture so the overlay never appears in the shot.
+                    let rescue = compute_video_crop(
+                        browser_win,
+                        video_rect,
+                        browser_fs,
+                        display.physical.width as u32,
+                        display.physical.height as u32,
+                        display.clone(),
+                    )
+                    .and_then(|phys_crop| {
+                        find_browser_window_at_video(&displays, video_dip, browser_dip).map(|w| {
+                            (
+                                WgcWindowTarget {
+                                    hwnd: w.hwnd,
+                                    video_screen_rect: PhysicalRect {
+                                        x: display.physical.x + phys_crop.x as i32,
+                                        y: display.physical.y + phys_crop.y as i32,
+                                        width: phys_crop.w as i32,
+                                        height: phys_crop.h as i32,
+                                    },
+                                    window_rect: w.window_rect,
+                                    extended_bounds: w.extended_bounds,
+                                },
+                                phys_crop,
+                            )
+                        })
+                    });
+                    if rescue.is_none() {
+                        bridge.send_watching_notice(
+                            &app,
+                            "warning",
+                            match lang {
+                                Lang::Ja => "動画の上に別のウィンドウが重なっているので撮りませんでした",
+                                Lang::En => "Not captured because another window is covering the video",
+                            },
+                            true,
+                        );
+                        return;
+                    }
+                    partial_window_capture = rescue;
+                }
+                Some(VideoCoverage::Clear) | None => {}
             }
         }
 
@@ -263,78 +310,131 @@ impl CaptureCoordinator {
             }
         }
 
-        // 4. BitBlt capture (~15-20ms) with automatic WGC fallback if BitBlt fails or looks black
-        let phys = display.physical;
-        let dev_name = display.device_name.clone();
-        let display_for_check = display.clone();
-        let captured = match tauri::async_runtime::spawn_blocking(move || {
-            let gdi = capture_display_gdi(phys).ok();
-            let gdi_looks_black = gdi.as_ref().is_some_and(|bmp| {
-                compute_video_crop(
-                    browser_win,
-                    video_rect,
-                    browser_fs,
-                    bmp.width,
-                    bmp.height,
-                    display_for_check.clone(),
-                )
-                .is_some_and(|c| {
-                    let sub = crop_bgra(&bmp.bgra, bmp.width, c);
-                    is_likely_black_frame(&sub, c.w, c.h)
-                })
-            });
-            if let Some(bmp) = gdi {
-                if !gdi_looks_black {
-                    return Ok(bmp);
+        // 4. BitBlt capture (~15-20ms) with WGC fallback, or direct browser-window WGC when
+        //    partially occluded by a notification or small window.
+        let (captured, pre_cropped_inset) = if let Some((wt, phys_crop)) = partial_window_capture {
+            match tauri::async_runtime::spawn_blocking(move || {
+                capture_window_wgc_cropped(wt, phys_crop.w, phys_crop.h)
+            })
+            .await
+            {
+                Ok(Ok(bmp)) => (bmp, Some(phys_crop.inset)),
+                Ok(Err(err)) => {
+                    crate::system::diag_log::log_warn(&format!(
+                        "[capture] partial-occlusion window WGC failed: {err}"
+                    ));
+                    bridge.send_watching_notice(
+                        &app,
+                        "warning",
+                        match lang {
+                            Lang::Ja => "動画の上に別のウィンドウが重なっているので撮りませんでした",
+                            Lang::En => "Not captured because another window is covering the video",
+                        },
+                        true,
+                    );
+                    return;
                 }
-                crate::system::diag_log::log_warn("[capture] GDI looked black, falling back to WGC");
-                return match capture_display_wgc(&dev_name) {
-                    Ok(wgc_bmp) => Ok(wgc_bmp),
-                    Err(err) => {
-                        crate::system::diag_log::log_warn(&format!("[capture] WGC fallback failed ({err}), keeping GDI bitmap"));
-                        Ok(bmp)
-                    }
-                };
+                Err(_) => {
+                    bridge.send_watching_notice(
+                        &app,
+                        "warning",
+                        match lang {
+                            Lang::Ja => "動画の上に別のウィンドウが重なっているので撮りませんでした",
+                            Lang::En => "Not captured because another window is covering the video",
+                        },
+                        true,
+                    );
+                    return;
+                }
             }
-            capture_display_wgc(&dev_name)
-        })
-        .await
-        {
-            Ok(Ok(bmp)) => bmp,
-            _ => {
-                bridge.send_watching_notice(
-                    &app,
-                    "error",
-                    match lang {
-                        Lang::Ja => "画面のキャプチャに失敗しました",
-                        Lang::En => "Failed to capture screen",
-                    },
-                    false,
-                );
-                return;
+        } else {
+            let phys = display.physical;
+            let dev_name = display.device_name.clone();
+            let display_for_check = display.clone();
+            match tauri::async_runtime::spawn_blocking(move || {
+                let gdi = capture_display_gdi(phys).ok();
+                let gdi_looks_black = gdi.as_ref().is_some_and(|bmp| {
+                    compute_video_crop(
+                        browser_win,
+                        video_rect,
+                        browser_fs,
+                        bmp.width,
+                        bmp.height,
+                        display_for_check.clone(),
+                    )
+                    .is_some_and(|c| {
+                        let sub = crop_bgra(&bmp.bgra, bmp.width, c);
+                        is_likely_black_frame(&sub, c.w, c.h)
+                    })
+                });
+                if let Some(bmp) = gdi {
+                    if !gdi_looks_black {
+                        return Ok(bmp);
+                    }
+                    crate::system::diag_log::log_warn(
+                        "[capture] GDI looked black, falling back to WGC",
+                    );
+                    return match capture_display_wgc(&dev_name) {
+                        Ok(wgc_bmp) => Ok(wgc_bmp),
+                        Err(err) => {
+                            crate::system::diag_log::log_warn(&format!(
+                                "[capture] WGC fallback failed ({err}), keeping GDI bitmap"
+                            ));
+                            Ok(bmp)
+                        }
+                    };
+                }
+                capture_display_wgc(&dev_name)
+            })
+            .await
+            {
+                Ok(Ok(bmp)) => (bmp, None),
+                _ => {
+                    bridge.send_watching_notice(
+                        &app,
+                        "error",
+                        match lang {
+                            Lang::Ja => "画面のキャプチャに失敗しました",
+                            Lang::En => "Failed to capture screen",
+                        },
+                        false,
+                    );
+                    return;
+                }
             }
         };
         post_guard.fire();
 
         // 5. Crop video region
-        let Some(crop) = compute_video_crop(
-            browser_win,
-            video_rect,
-            browser_fs,
-            captured.width,
-            captured.height,
-            display,
-        ) else {
-            bridge.send_watching_notice(
-                &app,
-                "error",
-                match lang {
-                    Lang::Ja => "動画の切り出し領域が不正です",
-                    Lang::En => "Invalid video crop region",
-                },
-                false,
-            );
-            return;
+        let crop = if let Some(inset) = pre_cropped_inset {
+            CropRect {
+                x: 0,
+                y: 0,
+                w: captured.width,
+                h: captured.height,
+                inset,
+            }
+        } else {
+            let Some(c) = compute_video_crop(
+                browser_win,
+                video_rect,
+                browser_fs,
+                captured.width,
+                captured.height,
+                display,
+            ) else {
+                bridge.send_watching_notice(
+                    &app,
+                    "error",
+                    match lang {
+                        Lang::Ja => "動画の切り出し領域が不正です",
+                        Lang::En => "Invalid video crop region",
+                    },
+                    false,
+                );
+                return;
+            };
+            c
         };
 
         // Release capture lock now so rapid consecutive presses are accepted cleanly

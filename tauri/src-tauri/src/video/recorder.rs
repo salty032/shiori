@@ -27,10 +27,12 @@ use crate::video::frames::{
 };
 use crate::video::rematch::{rematch_from_pictures, RematchRefinement};
 use crate::win32::display::{
-    display_at_point, enumerate_displays, find_browser_pid_at_video, DipRect,
+    display_at_point, enumerate_displays, find_browser_window_at_video, DipRect, PhysicalRect,
 };
 use crate::win32::wasapi::start_wasapi_loopback;
-use crate::win32::wgc::{run_wgc_recording, WgcCrop, WgcGateState, WgcRecordingConfig};
+use crate::win32::wgc::{
+    run_wgc_recording, WgcCrop, WgcGateState, WgcRecordingConfig, WgcWindowTarget,
+};
 
 const RECORDING_TARGET_TIMEOUT_MS: u64 = 700;
 const RECORDING_FALLBACK_MAX_AGE_MS: u64 = 1500;
@@ -407,7 +409,7 @@ impl VideoRecorder {
         let temp_video = temp_dir.join(format!("shiori-rec-{run_id}.webm"));
         let temp_pcm = temp_dir.join(format!("shiori-rec-{run_id}.pcm"));
 
-        let browser_pid = compute_video_crop(
+        let browser_window = compute_video_crop(
             browser_win,
             video_rect,
             browser_fs,
@@ -428,7 +430,19 @@ impl VideoRecorder {
                 width: browser_win.width,
                 height: browser_win.height,
             };
-            find_browser_pid_at_video(&displays, video_dip, browser_dip)
+            find_browser_window_at_video(&displays, video_dip, browser_dip)
+        });
+        let browser_pid = browser_window.map(|w| w.pid);
+        let wgc_window_target = browser_window.map(|w| WgcWindowTarget {
+            hwnd: w.hwnd,
+            video_screen_rect: PhysicalRect {
+                x: display.physical.x + phys_crop.x as i32,
+                y: display.physical.y + phys_crop.y as i32,
+                width: phys_crop.w as i32,
+                height: phys_crop.h as i32,
+            },
+            window_rect: w.window_rect,
+            extended_bounds: w.extended_bounds,
         });
 
         let wasapi_handle = start_wasapi_loopback(
@@ -477,6 +491,7 @@ impl VideoRecorder {
             let res = run_wgc_recording(
                 &dev_name,
                 wgc_crop,
+                wgc_window_target,
                 wgc_cfg,
                 &ff_wgc,
                 temp_video_wgc,

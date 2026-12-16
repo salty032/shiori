@@ -6,9 +6,9 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::system::diag_log::log_info;
+use crate::system::diag_log::{log_info, log_warn};
 use crate::video::ffmpeg::ffmpeg_command_low_priority;
-use crate::win32::display::CapturedBitmap;
+use crate::win32::display::{CapturedBitmap, PhysicalRect};
 
 /// Matches `app/src/shared/recorder-api.ts` (`RECORDING_KEYFRAME_INTERVAL_FRAMES = 10`).
 const KEYFRAME_INTERVAL_FRAMES: &str = "10";
@@ -31,6 +31,94 @@ pub struct WgcCrop {
     pub y: u32,
     pub width: u32,
     pub height: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WgcWindowTarget {
+    pub hwnd: usize,
+    pub video_screen_rect: PhysicalRect,
+    pub window_rect: PhysicalRect,
+    pub extended_bounds: PhysicalRect,
+}
+
+/// Resolves the exact `(x, y)` crop origin inside a WGC window capture frame (`frame_w x frame_h`)
+/// by matching the delivered frame dimensions against `extended_bounds` (DWM visual bounds, used
+/// for maximized/fullscreen and most modern windows) and `window_rect` (`GetWindowRect`).
+/// Returns `None` if the frame dimensions no longer match (e.g. window resized) or the video lies
+/// outside the window bounds.
+pub fn resolve_window_crop(
+    frame_w: u32,
+    frame_h: u32,
+    crop_w: u32,
+    crop_h: u32,
+    target: WgcWindowTarget,
+) -> Option<(u32, u32, &'static str)> {
+    if crop_w == 0 || crop_h == 0 || crop_w > frame_w || crop_h > frame_h {
+        return None;
+    }
+    const SIZE_TOLERANCE: i32 = 2;
+    const EDGE_TOLERANCE: i32 = 4;
+
+    let candidates = [
+        (target.extended_bounds, "extended"),
+        (target.window_rect, "window"),
+    ];
+    for (bounds, label) in candidates {
+        if bounds.width <= 0 || bounds.height <= 0 {
+            continue;
+        }
+        let dw = (bounds.width - frame_w as i32).abs();
+        let dh = (bounds.height - frame_h as i32).abs();
+        if dw > SIZE_TOLERANCE || dh > SIZE_TOLERANCE {
+            continue;
+        }
+        let rel_x = target.video_screen_rect.x - bounds.x;
+        let rel_y = target.video_screen_rect.y - bounds.y;
+        if rel_x < -EDGE_TOLERANCE || rel_y < -EDGE_TOLERANCE {
+            continue;
+        }
+        let sx = rel_x.max(0) as u32;
+        let sy = rel_y.max(0) as u32;
+        if sx + crop_w > frame_w + EDGE_TOLERANCE as u32
+            || sy + crop_h > frame_h + EDGE_TOLERANCE as u32
+        {
+            continue;
+        }
+        let clamped_x = sx.min(frame_w - crop_w);
+        let clamped_y = sy.min(frame_h - crop_h);
+        return Some((clamped_x, clamped_y, label));
+    }
+    None
+}
+
+/// Pre-flight check confirming at least one of the window's known rectangles can contain the
+/// requested video crop before starting WGC window capture.
+pub fn window_target_can_contain_video(
+    target: WgcWindowTarget,
+    crop_w: u32,
+    crop_h: u32,
+) -> bool {
+    let ext_ok = target.extended_bounds.width > 0
+        && target.extended_bounds.height > 0
+        && resolve_window_crop(
+            target.extended_bounds.width as u32,
+            target.extended_bounds.height as u32,
+            crop_w,
+            crop_h,
+            target,
+        )
+        .is_some();
+    let win_ok = target.window_rect.width > 0
+        && target.window_rect.height > 0
+        && resolve_window_crop(
+            target.window_rect.width as u32,
+            target.window_rect.height as u32,
+            crop_w,
+            crop_h,
+            target,
+        )
+        .is_some();
+    ext_ok || win_ok
 }
 
 #[derive(Debug, Clone)]
@@ -375,6 +463,130 @@ pub fn capture_display_wgc(_device_name: &str) -> Result<CapturedBitmap, String>
     Err("WGC capture is only supported on Windows".to_string())
 }
 
+/// Captures a single cropped video frame directly from a browser window (`HWND`) via WGC so
+/// overlapping notifications or small windows above the video are excluded from the screenshot.
+#[cfg(windows)]
+pub fn capture_window_wgc_cropped(
+    target: WgcWindowTarget,
+    crop_w: u32,
+    crop_h: u32,
+) -> Result<CapturedBitmap, String> {
+    use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
+    use windows_capture::frame::Frame;
+    use windows_capture::graphics_capture_api::InternalCaptureControl;
+    use windows_capture::settings::{
+        ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
+        MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+    };
+    use windows_capture::window::Window;
+
+    if !window_target_can_contain_video(target, crop_w, crop_h) {
+        return Err("Video crop lies outside browser window bounds".to_string());
+    }
+    let win = Window::from_raw_hwnd(target.hwnd as *mut std::ffi::c_void);
+    if !win.is_valid() {
+        return Err("Browser window is no longer valid for WGC capture".to_string());
+    }
+
+    struct OneShotWinFlags {
+        target: WgcWindowTarget,
+        crop_w: u32,
+        crop_h: u32,
+        slot: Arc<Mutex<Option<CapturedBitmap>>>,
+    }
+    struct OneShotWinHandler {
+        target: WgcWindowTarget,
+        crop_w: u32,
+        crop_h: u32,
+        slot: Arc<Mutex<Option<CapturedBitmap>>>,
+        scratch: Vec<u8>,
+    }
+    impl GraphicsCaptureApiHandler for OneShotWinHandler {
+        type Flags = OneShotWinFlags;
+        type Error = String;
+
+        fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+            Ok(Self {
+                target: ctx.flags.target,
+                crop_w: ctx.flags.crop_w,
+                crop_h: ctx.flags.crop_h,
+                slot: ctx.flags.slot,
+                scratch: Vec::new(),
+            })
+        }
+
+        fn on_frame_arrived(
+            &mut self,
+            frame: &mut Frame,
+            control: InternalCaptureControl,
+        ) -> Result<(), Self::Error> {
+            let fw = frame.width();
+            let fh = frame.height();
+            if let Some((sx, sy, label)) =
+                resolve_window_crop(fw, fh, self.crop_w, self.crop_h, self.target)
+            {
+                if let Ok(buf) = frame.buffer_crop(sx, sy, sx + self.crop_w, sy + self.crop_h) {
+                    let raw = buf.as_nopadding_buffer(&mut self.scratch);
+                    let mut pixels = raw.to_vec();
+                    for chunk in pixels.chunks_exact_mut(4) {
+                        chunk[3] = 255;
+                    }
+                    log_info(&format!(
+                        "[wgc] still window capture active (frame={fw}x{fh}, origin={label}, crop={sx},{sy}+{}x{})",
+                        self.crop_w, self.crop_h
+                    ));
+                    if let Ok(mut g) = self.slot.lock() {
+                        *g = Some(CapturedBitmap {
+                            bgra: pixels,
+                            width: self.crop_w,
+                            height: self.crop_h,
+                        });
+                    }
+                }
+            }
+            control.stop();
+            Ok(())
+        }
+
+        fn on_closed(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    let slot = Arc::new(Mutex::new(None));
+    let settings = Settings::new(
+        win,
+        CursorCaptureSettings::WithoutCursor,
+        DrawBorderSettings::WithoutBorder,
+        SecondaryWindowSettings::Default,
+        MinimumUpdateIntervalSettings::Default,
+        DirtyRegionSettings::Default,
+        ColorFormat::Bgra8,
+        OneShotWinFlags {
+            target,
+            crop_w,
+            crop_h,
+            slot: slot.clone(),
+        },
+    );
+
+    OneShotWinHandler::start(settings)
+        .map_err(|e| format!("WGC one-shot window capture failed: {e}"))?;
+    let mut guard = slot.lock().map_err(|e| e.to_string())?;
+    guard
+        .take()
+        .ok_or_else(|| "WGC one-shot window capture returned no usable frame".to_string())
+}
+
+#[cfg(not(windows))]
+pub fn capture_window_wgc_cropped(
+    _target: WgcWindowTarget,
+    _crop_w: u32,
+    _crop_h: u32,
+) -> Result<CapturedBitmap, String> {
+    Err("WGC window capture is only supported on Windows".to_string())
+}
+
 #[derive(Debug, Clone)]
 pub struct WgcRecordingConfig {
     pub video_bitrate_bps: u32,
@@ -393,6 +605,7 @@ pub struct WgcRecordingConfig {
 pub fn run_wgc_recording(
     device_name: &str,
     crop: WgcCrop,
+    window_target: Option<WgcWindowTarget>,
     config: WgcRecordingConfig,
     ffmpeg_path: &Path,
     out_video_webm: PathBuf,
@@ -410,11 +623,7 @@ pub fn run_wgc_recording(
         ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
         MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
     };
-
-    let (monitor, ambiguous) = resolve_wgc_monitor(device_name, true)?;
-    if ambiguous {
-        display_ambiguous.store(true, Ordering::SeqCst);
-    }
+    use windows_capture::window::Window;
 
     // VP8/YUV420 requires even dimensions
     let even_w = (crop.width & !1).max(2);
@@ -424,109 +633,9 @@ pub fn run_wgc_recording(
     let enc_threads = encoder_threads_for(even_w, even_h);
     let threads_arg = enc_threads.to_string();
 
-    let mut child = ffmpeg_command_low_priority(ffmpeg_path)
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-f",
-            "matroska",
-            "-i",
-            "pipe:0",
-            "-fps_mode",
-            "passthrough",
-            "-enc_time_base",
-            "1/1000",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:v",
-            "libvpx",
-            "-deadline",
-            "realtime",
-            "-cpu-used",
-            "12",
-            "-threads",
-            &threads_arg,
-            "-b:v",
-            &bitrate_arg,
-            "-g",
-            KEYFRAME_INTERVAL_FRAMES,
-            "-an",
-            &out_video_webm.to_string_lossy(),
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Failed to spawn ffmpeg encoder: {e}"))?;
-
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "Failed to open ffmpeg stdin".to_string())?;
-
-    // Drain ffmpeg's stderr on a background thread so the ~4 KB Windows pipe buffer can never fill
-    // and deadlock ffmpeg -> stdin -> writer thread during long or warning-heavy recordings.
-    let stderr_tail = child.stderr.take().map(|stderr| {
-        std::thread::spawn(move || {
-            use std::io::Read;
-            let mut reader = stderr;
-            let mut buf = [0u8; 4096];
-            let mut tail = Vec::<u8>::new();
-            const MAX_TAIL: usize = 8192;
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        tail.extend_from_slice(&buf[..n]);
-                        if tail.len() > MAX_TAIL * 2 {
-                            let drop_n = tail.len() - MAX_TAIL;
-                            tail.drain(..drop_n);
-                        }
-                    }
-                }
-            }
-            if tail.len() > MAX_TAIL {
-                let drop_n = tail.len() - MAX_TAIL;
-                tail.drain(..drop_n);
-            }
-            String::from_utf8_lossy(&tail).into_owned()
-        })
-    });
-
-    // Decouple WGC capture from FFmpeg pipe I/O with a bounded channel and recycled frame buffers.
-    let (frame_tx, frame_rx) = sync_channel::<(f64, Vec<u8>)>(FRAME_QUEUE_CAPACITY);
-    let (free_tx, free_rx) = sync_channel::<Vec<u8>>(FRAME_QUEUE_CAPACITY + 2);
-    for _ in 0..INITIAL_POOL_BUFFERS {
-        let _ = free_tx.try_send(Vec::with_capacity(frame_bytes));
-    }
-
-    let dropped_queue_full = Arc::new(AtomicUsize::new(0));
-    let writer_handle = std::thread::Builder::new()
-        .name("shiori-wgc-writer".to_string())
-        .spawn(move || -> Vec<f64> {
-            let buffered = BufWriter::with_capacity(256 * 1024, stdin);
-            let Ok(mut mkv) = MatroskaRawBgraWriter::new(buffered, even_w, even_h) else {
-                return Vec::new();
-            };
-            let mut drawn_at = Vec::with_capacity(512);
-            while let Ok((captured_ms, buf)) = frame_rx.recv() {
-                if mkv.write_frame(captured_ms, &buf).is_err() {
-                    let _ = free_tx.try_send(buf);
-                    break;
-                }
-                drawn_at.push(captured_ms);
-                let _ = free_tx.try_send(buf);
-            }
-            let _ = mkv.flush();
-            // `mkv` (and FFmpeg's stdin) drops here, signaling clean EOF to FFmpeg.
-            drawn_at
-        })
-        .map_err(|e| format!("Failed to spawn WGC writer thread: {e}"))?;
-
     struct RecordFlags {
         crop: WgcCrop,
+        window_target: Option<WgcWindowTarget>,
         even_w: u32,
         even_h: u32,
         frame_bytes: usize,
@@ -535,13 +644,16 @@ pub fn run_wgc_recording(
         recording_started: Arc<AtomicBool>,
         arming_unconfirmed: Arc<AtomicBool>,
         stop_flag: Arc<AtomicBool>,
-        frame_tx: Option<SyncSender<(f64, Vec<u8>)>>,
-        free_rx: Receiver<Vec<u8>>,
+        frame_tx_slot: Arc<Mutex<Option<SyncSender<(f64, Vec<u8>)>>>>,
+        free_rx: Arc<Mutex<Option<Receiver<Vec<u8>>>>>,
         dropped_queue_full: Arc<AtomicUsize>,
     }
 
     struct RecordHandler {
         crop: WgcCrop,
+        window_target: Option<WgcWindowTarget>,
+        last_window_crop: Option<(u32, u32)>,
+        window_logged: bool,
         even_w: u32,
         even_h: u32,
         frame_bytes: usize,
@@ -551,18 +663,39 @@ pub fn run_wgc_recording(
         recording_started: Arc<AtomicBool>,
         arming_unconfirmed: Arc<AtomicBool>,
         stop_flag: Arc<AtomicBool>,
+        frame_tx_slot: Arc<Mutex<Option<SyncSender<(f64, Vec<u8>)>>>>,
         frame_tx: Option<SyncSender<(f64, Vec<u8>)>>,
-        free_rx: Receiver<Vec<u8>>,
+        free_rx_slot: Arc<Mutex<Option<Receiver<Vec<u8>>>>>,
+        free_rx: Option<Receiver<Vec<u8>>>,
         allocated_buffers: usize,
         dropped_queue_full: Arc<AtomicUsize>,
         scratch: Vec<u8>,
     }
 
     impl RecordHandler {
+        fn ensure_channels(&mut self) {
+            if self.frame_tx.is_none() {
+                if let Ok(mut g) = self.frame_tx_slot.lock() {
+                    if let Some(tx) = g.take() {
+                        self.frame_tx = Some(tx);
+                    }
+                }
+            }
+            if self.free_rx.is_none() {
+                if let Ok(mut g) = self.free_rx_slot.lock() {
+                    if let Some(rx) = g.take() {
+                        self.free_rx = Some(rx);
+                    }
+                }
+            }
+        }
+
         fn acquire_buffer(&mut self) -> Option<Vec<u8>> {
-            if let Ok(mut buf) = self.free_rx.try_recv() {
-                buf.clear();
-                return Some(buf);
+            if let Some(rx) = self.free_rx.as_ref() {
+                if let Ok(mut buf) = rx.try_recv() {
+                    buf.clear();
+                    return Some(buf);
+                }
             }
             if self.allocated_buffers < FRAME_QUEUE_CAPACITY + 2 {
                 self.allocated_buffers += 1;
@@ -576,11 +709,14 @@ pub fn run_wgc_recording(
         type Flags = RecordFlags;
         type Error = String;
 
-        fn new(mut ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+        fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
             ctx.flags.capture_ready.store(true, Ordering::SeqCst);
             let frame_bytes = ctx.flags.frame_bytes;
             Ok(Self {
                 crop: ctx.flags.crop,
+                window_target: ctx.flags.window_target,
+                last_window_crop: None,
+                window_logged: false,
                 even_w: ctx.flags.even_w,
                 even_h: ctx.flags.even_h,
                 frame_bytes,
@@ -590,8 +726,10 @@ pub fn run_wgc_recording(
                 recording_started: ctx.flags.recording_started,
                 arming_unconfirmed: ctx.flags.arming_unconfirmed,
                 stop_flag: ctx.flags.stop_flag,
-                frame_tx: ctx.flags.frame_tx.take(),
-                free_rx: ctx.flags.free_rx,
+                frame_tx_slot: ctx.flags.frame_tx_slot,
+                frame_tx: None,
+                free_rx_slot: ctx.flags.free_rx,
+                free_rx: None,
                 allocated_buffers: INITIAL_POOL_BUFFERS,
                 dropped_queue_full: ctx.flags.dropped_queue_full,
                 scratch: Vec::with_capacity(frame_bytes),
@@ -658,14 +796,37 @@ pub fn run_wgc_recording(
 
             let fw = frame.width();
             let fh = frame.height();
-            let sx = self.crop.x.min(fw.saturating_sub(2));
-            let sy = self.crop.y.min(fh.saturating_sub(2));
+            let (sx, sy) = if let Some(wt) = self.window_target {
+                if let Some((rx, ry, label)) =
+                    resolve_window_crop(fw, fh, self.even_w, self.even_h, wt)
+                {
+                    self.last_window_crop = Some((rx, ry));
+                    if !self.window_logged {
+                        self.window_logged = true;
+                        log_info(&format!(
+                            "[wgc] window capture active (frame={fw}x{fh}, origin={label}, crop={rx},{ry}+{}x{})",
+                            self.even_w, self.even_h
+                        ));
+                    }
+                    (rx, ry)
+                } else if let Some((px, py)) = self.last_window_crop {
+                    (px.min(fw.saturating_sub(2)), py.min(fh.saturating_sub(2)))
+                } else {
+                    return Ok(());
+                }
+            } else {
+                (
+                    self.crop.x.min(fw.saturating_sub(2)),
+                    self.crop.y.min(fh.saturating_sub(2)),
+                )
+            };
             let ex = (sx + self.even_w).min(fw);
             let ey = (sy + self.even_h).min(fh);
             if ex <= sx || ey <= sy || (ex - sx) != self.even_w || (ey - sy) != self.even_h {
                 return Ok(());
             }
 
+            self.ensure_channels();
             if self.frame_tx.is_some() {
                 let Ok(buf) = frame.buffer_crop(sx, sy, ex, ey) else {
                     return Ok(());
@@ -709,51 +870,223 @@ pub fn run_wgc_recording(
         }
     }
 
-    let stop_watch = stop_flag.clone();
-    let gate_watch = gate.clone();
-    let started_watch = recording_started.clone();
-    let unconfirmed_watch = arming_unconfirmed.clone();
-    let settings = Settings::new(
-        monitor,
-        CursorCaptureSettings::WithoutCursor,
-        DrawBorderSettings::WithoutBorder,
-        SecondaryWindowSettings::Default,
-        MinimumUpdateIntervalSettings::Custom(MIN_CAPTURE_INTERVAL),
-        DirtyRegionSettings::Default,
-        ColorFormat::Bgra8,
-        RecordFlags {
-            crop,
-            even_w,
-            even_h,
-            frame_bytes,
-            gate,
-            capture_ready,
-            recording_started,
-            arming_unconfirmed,
-            stop_flag,
-            frame_tx: Some(frame_tx),
-            free_rx,
-            dropped_queue_full: dropped_queue_full.clone(),
-        },
-    );
+    let dropped_queue_full = Arc::new(AtomicUsize::new(0));
+    let frame_tx_slot = Arc::new(Mutex::new(None::<SyncSender<(f64, Vec<u8>)>>));
+    let free_rx_slot = Arc::new(Mutex::new(None::<Receiver<Vec<u8>>>));
 
-    let control = match RecordHandler::start_free_threaded(settings) {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = writer_handle.join();
-            if let Some(h) = stderr_tail {
-                let _ = h.join();
+    let make_flags = |wt: Option<WgcWindowTarget>| RecordFlags {
+        crop,
+        window_target: wt,
+        even_w,
+        even_h,
+        frame_bytes,
+        gate: gate.clone(),
+        capture_ready: capture_ready.clone(),
+        recording_started: recording_started.clone(),
+        arming_unconfirmed: arming_unconfirmed.clone(),
+        stop_flag: stop_flag.clone(),
+        frame_tx_slot: frame_tx_slot.clone(),
+        free_rx: free_rx_slot.clone(),
+        dropped_queue_full: dropped_queue_full.clone(),
+    };
+
+    // Prefer direct browser-window WGC capture so overlapping notifications or other apps never
+    // appear in the clip. Fall back cleanly to monitor capture if unavailable.
+    let mut capture_mode = "monitor";
+    let control = if let Some(wt) =
+        window_target.filter(|wt| window_target_can_contain_video(*wt, even_w, even_h))
+    {
+        let win = Window::from_raw_hwnd(wt.hwnd as *mut std::ffi::c_void);
+        if win.is_valid() {
+            let win_settings = Settings::new(
+                win,
+                CursorCaptureSettings::WithoutCursor,
+                DrawBorderSettings::WithoutBorder,
+                SecondaryWindowSettings::Default,
+                MinimumUpdateIntervalSettings::Custom(MIN_CAPTURE_INTERVAL),
+                DirtyRegionSettings::Default,
+                ColorFormat::Bgra8,
+                make_flags(Some(wt)),
+            );
+            match RecordHandler::start_free_threaded(win_settings) {
+                Ok(c) => {
+                    capture_mode = "window";
+                    Some(c)
+                }
+                Err(e) => {
+                    log_warn(&format!(
+                        "[wgc] browser window capture unavailable ({e}), falling back to monitor capture"
+                    ));
+                    capture_ready.store(false, Ordering::SeqCst);
+                    None
+                }
             }
-            return Err(format!("WGC recording failed to start: {e}"));
+        } else {
+            log_warn("[wgc] browser window handle invalid, falling back to monitor capture");
+            None
+        }
+    } else {
+        None
+    };
+
+    let control = match control {
+        Some(c) => c,
+        None => {
+            let (monitor, ambiguous) = resolve_wgc_monitor(device_name, true)?;
+            if ambiguous {
+                display_ambiguous.store(true, Ordering::SeqCst);
+            }
+            let mon_settings = Settings::new(
+                monitor,
+                CursorCaptureSettings::WithoutCursor,
+                DrawBorderSettings::WithoutBorder,
+                SecondaryWindowSettings::Default,
+                MinimumUpdateIntervalSettings::Custom(MIN_CAPTURE_INTERVAL),
+                DirtyRegionSettings::Default,
+                ColorFormat::Bgra8,
+                make_flags(None),
+            );
+            RecordHandler::start_free_threaded(mon_settings)
+                .map_err(|e| format!("WGC recording failed to start: {e}"))?
         }
     };
 
-    while !stop_watch.load(Ordering::Relaxed) && !control.is_finished() {
+    let mut child = match ffmpeg_command_low_priority(ffmpeg_path)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "matroska",
+            "-i",
+            "pipe:0",
+            "-fps_mode",
+            "passthrough",
+            "-enc_time_base",
+            "1/1000",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "libvpx",
+            "-deadline",
+            "realtime",
+            "-cpu-used",
+            "12",
+            "-threads",
+            &threads_arg,
+            "-b:v",
+            &bitrate_arg,
+            "-g",
+            KEYFRAME_INTERVAL_FRAMES,
+            "-an",
+            &out_video_webm.to_string_lossy(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            stop_flag.store(true, Ordering::SeqCst);
+            let _ = control.stop();
+            return Err(format!("Failed to spawn ffmpeg encoder: {e}"));
+        }
+    };
+
+    let stdin = match child.stdin.take() {
+        Some(s) => s,
+        None => {
+            stop_flag.store(true, Ordering::SeqCst);
+            let _ = control.stop();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Failed to open ffmpeg stdin".to_string());
+        }
+    };
+
+    // Drain ffmpeg's stderr on a background thread so the ~4 KB Windows pipe buffer can never fill
+    // and deadlock ffmpeg -> stdin -> writer thread during long or warning-heavy recordings.
+    let stderr_tail = child.stderr.take().map(|stderr| {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut reader = stderr;
+            let mut buf = [0u8; 4096];
+            let mut tail = Vec::<u8>::new();
+            const MAX_TAIL: usize = 8192;
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        tail.extend_from_slice(&buf[..n]);
+                        if tail.len() > MAX_TAIL * 2 {
+                            let drop_n = tail.len() - MAX_TAIL;
+                            tail.drain(..drop_n);
+                        }
+                    }
+                }
+            }
+            if tail.len() > MAX_TAIL {
+                let drop_n = tail.len() - MAX_TAIL;
+                tail.drain(..drop_n);
+            }
+            String::from_utf8_lossy(&tail).into_owned()
+        })
+    });
+
+    // Decouple WGC capture from FFmpeg pipe I/O with a bounded channel and recycled frame buffers.
+    let (frame_tx, frame_rx) = sync_channel::<(f64, Vec<u8>)>(FRAME_QUEUE_CAPACITY);
+    let (free_tx, free_rx) = sync_channel::<Vec<u8>>(FRAME_QUEUE_CAPACITY + 2);
+    for _ in 0..INITIAL_POOL_BUFFERS {
+        let _ = free_tx.try_send(Vec::with_capacity(frame_bytes));
+    }
+
+    if let Ok(mut g) = frame_tx_slot.lock() {
+        *g = Some(frame_tx);
+    }
+    if let Ok(mut g) = free_rx_slot.lock() {
+        *g = Some(free_rx);
+    }
+
+    let writer_handle = match std::thread::Builder::new()
+        .name("shiori-wgc-writer".to_string())
+        .spawn(move || -> Vec<f64> {
+            let buffered = BufWriter::with_capacity(256 * 1024, stdin);
+            let Ok(mut mkv) = MatroskaRawBgraWriter::new(buffered, even_w, even_h) else {
+                return Vec::new();
+            };
+            let mut drawn_at = Vec::with_capacity(512);
+            while let Ok((captured_ms, buf)) = frame_rx.recv() {
+                if mkv.write_frame(captured_ms, &buf).is_err() {
+                    let _ = free_tx.try_send(buf);
+                    break;
+                }
+                drawn_at.push(captured_ms);
+                let _ = free_tx.try_send(buf);
+            }
+            let _ = mkv.flush();
+            // `mkv` (and FFmpeg's stdin) drops here, signaling clean EOF to FFmpeg.
+            drawn_at
+        }) {
+        Ok(h) => h,
+        Err(e) => {
+            stop_flag.store(true, Ordering::SeqCst);
+            let _ = frame_tx_slot.lock().map(|mut g| g.take());
+            let _ = control.stop();
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(sh) = stderr_tail {
+                let _ = sh.join();
+            }
+            return Err(format!("Failed to spawn WGC writer thread: {e}"));
+        }
+    };
+
+    while !stop_flag.load(Ordering::Relaxed) && !control.is_finished() {
         // Active deadline check for static screens where no WGC frame arrives before deadline
-        if !started_watch.load(Ordering::Relaxed) {
-            if let Ok(g) = gate_watch.lock() {
+        if !recording_started.load(Ordering::Relaxed) {
+            if let Ok(g) = gate.lock() {
                 if g.armed {
                     if let Some(deadline) = g.clean_deadline_ms {
                         let now_ms = SystemTime::now()
@@ -761,7 +1094,7 @@ pub fn run_wgc_recording(
                             .map(|d| d.as_secs_f64() * 1000.0)
                             .unwrap_or(0.0);
                         if now_ms >= deadline {
-                            unconfirmed_watch.store(true, Ordering::SeqCst);
+                            arming_unconfirmed.store(true, Ordering::SeqCst);
                         }
                     }
                 }
@@ -770,6 +1103,8 @@ pub fn run_wgc_recording(
         std::thread::sleep(Duration::from_millis(15));
     }
 
+    // Drop any unclaimed sender so the writer thread sees EOF even if zero frames arrived.
+    let _ = frame_tx_slot.lock().map(|mut g| g.take());
     let stop_res = control.stop();
     let drawn_at = writer_handle.join().unwrap_or_default();
     let wait_res = wait_ffmpeg_child(child);
@@ -794,7 +1129,7 @@ pub fn run_wgc_recording(
         return Err(err);
     }
     if let Err(e) = stop_res {
-        crate::system::diag_log::log_warn(&format!("[wgc] capture stop note: {e}"));
+        log_warn(&format!("[wgc] capture stop note: {e}"));
     }
 
     let dropped = dropped_queue_full.load(Ordering::Relaxed);
@@ -809,7 +1144,7 @@ pub fn run_wgc_recording(
         0.0
     };
     log_info(&format!(
-        "[wgc] encoded {} frames ({even_w}x{even_h}, {dur_sec:.2}s, {avg_fps:.1} fps, libvpx threads={enc_threads}, queue_dropped={dropped})",
+        "[wgc] encoded {} frames ({even_w}x{even_h}, {dur_sec:.2}s, {avg_fps:.1} fps, mode={capture_mode}, libvpx threads={enc_threads}, queue_dropped={dropped})",
         drawn_at.len()
     ));
 
@@ -850,6 +1185,7 @@ fn wait_ffmpeg_child(mut child: Child) -> Result<(), String> {
 pub fn run_wgc_recording(
     _device_name: &str,
     _crop: WgcCrop,
+    _window_target: Option<WgcWindowTarget>,
     _config: WgcRecordingConfig,
     _ffmpeg_path: &Path,
     _out_video_webm: PathBuf,
@@ -920,5 +1256,72 @@ mod tests {
     fn encoder_threads_respects_bounds() {
         assert!((2..=4).contains(&encoder_threads_for(1180, 662)));
         assert!((2..=6).contains(&encoder_threads_for(1920, 1080)));
+    }
+
+    #[test]
+    fn resolve_window_crop_matches_extended_bounds_and_window_rect() {
+        // Maximized browser on 1920x1080: GetWindowRect overhangs by 8px on each side,
+        // DWM extended bounds are exact 0..1920 x 0..1080.
+        let maximized = WgcWindowTarget {
+            hwnd: 1,
+            video_screen_rect: PhysicalRect {
+                x: 100,
+                y: 120,
+                width: 1280,
+                height: 720,
+            },
+            window_rect: PhysicalRect {
+                x: -8,
+                y: -8,
+                width: 1936,
+                height: 1096,
+            },
+            extended_bounds: PhysicalRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        };
+        assert_eq!(
+            resolve_window_crop(1920, 1080, 1280, 720, maximized),
+            Some((100, 120, "extended"))
+        );
+        // If WGC instead delivers the full GetWindowRect texture (1936x1096), origin shifts by +8px
+        assert_eq!(
+            resolve_window_crop(1936, 1096, 1280, 720, maximized),
+            Some((108, 128, "window"))
+        );
+
+        // Multi-monitor negative screen coordinates (secondary monitor left of primary)
+        let left_monitor = WgcWindowTarget {
+            hwnd: 2,
+            video_screen_rect: PhysicalRect {
+                x: -1720,
+                y: 200,
+                width: 1280,
+                height: 720,
+            },
+            window_rect: PhysicalRect {
+                x: -1928,
+                y: -8,
+                width: 1936,
+                height: 1096,
+            },
+            extended_bounds: PhysicalRect {
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        };
+        assert_eq!(
+            resolve_window_crop(1920, 1080, 1280, 720, left_monitor),
+            Some((200, 200, "extended"))
+        );
+
+        // Resized/mismatched frame returns None safely
+        assert_eq!(resolve_window_crop(1400, 900, 1280, 720, maximized), None);
+        assert!(window_target_can_contain_video(maximized, 1280, 720));
     }
 }

@@ -6,7 +6,7 @@ pub struct DipRect {
     pub height: f64,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PhysicalRect {
     pub x: i32,
     pub y: i32,
@@ -288,24 +288,41 @@ pub fn enumerate_displays() -> Vec<DisplayInfo> {
     Vec::new()
 }
 
-/// Checks whether another window covers the browser video area at any of 5 sample points.
-/// Matches `app/src/main/capture/occlusion.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoCoverage {
+    Clear,
+    Partial,
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrowserWindowInfo {
+    pub hwnd: usize,
+    pub pid: u32,
+    pub window_rect: PhysicalRect,
+    pub extended_bounds: PhysicalRect,
+}
+
+/// Checks how much of the browser video area is covered by other windows across 5 sample points.
 #[cfg(windows)]
-pub fn is_video_covered(
+pub fn video_coverage(
     displays: &[DisplayInfo],
     video: DipRect,
     browser: DipRect,
-) -> Option<bool> {
+) -> Option<VideoCoverage> {
     use windows::Win32::Foundation::{POINT, RECT};
     use windows::Win32::UI::WindowsAndMessaging::{
         GetAncestor, GetWindowRect, WindowFromPoint, GA_ROOT,
     };
 
-    for (dip_x, dip_y) in sample_occlusion_points(video) {
+    let points = sample_occlusion_points(video);
+    let mut covered_count = 0usize;
+    for (dip_x, dip_y) in points {
         let (px, py) = dip_to_physical_point(displays, dip_x, dip_y);
         let hit = unsafe { WindowFromPoint(POINT { x: px, y: py }) };
         if hit.0.is_null() {
-            return Some(true);
+            covered_count += 1;
+            continue;
         }
         let ancestor = unsafe { GetAncestor(hit, GA_ROOT) };
         let root = if ancestor.0.is_null() { hit } else { ancestor };
@@ -323,34 +340,126 @@ pub fn is_video_covered(
             },
         );
         if !same_rect(root_dip, browser, MATCH_TOLERANCE_DIP) {
-            return Some(true);
+            covered_count += 1;
         }
     }
-    Some(false)
+    if covered_count == 0 {
+        Some(VideoCoverage::Clear)
+    } else if covered_count >= points.len() {
+        Some(VideoCoverage::Full)
+    } else {
+        Some(VideoCoverage::Partial)
+    }
 }
 
 #[cfg(not(windows))]
-pub fn is_video_covered(
+pub fn video_coverage(
     _displays: &[DisplayInfo],
     _video: DipRect,
     _browser: DipRect,
-) -> Option<bool> {
+) -> Option<VideoCoverage> {
     None
 }
 
-/// Resolves the owner PID of the top-level browser window matching `browser` at any unobstructed
-/// sample point of `video`. Used for Windows 10/11 WASAPI process-tree loopback so recordings
-/// capture browser audio without mixing in Discord, system notifications, or other apps.
-#[cfg(windows)]
-pub fn find_browser_pid_at_video(
+/// Checks whether another window covers the browser video area at any of 5 sample points.
+/// Matches `app/src/main/capture/occlusion.ts`.
+pub fn is_video_covered(
     displays: &[DisplayInfo],
     video: DipRect,
     browser: DipRect,
-) -> Option<u32> {
-    use windows::Win32::Foundation::{POINT, RECT};
+) -> Option<bool> {
+    video_coverage(displays, video, browser).map(|c| c != VideoCoverage::Clear)
+}
+
+#[cfg(windows)]
+fn inspect_browser_hwnd(
+    hwnd: windows::Win32::Foundation::HWND,
+    displays: &[DisplayInfo],
+    browser: DipRect,
+    self_pid: u32,
+) -> Option<BrowserWindowInfo> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetAncestor, GetWindowRect, GetWindowThreadProcessId, WindowFromPoint, GA_ROOT,
+        GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     };
+
+    if hwnd.0.is_null() {
+        return None;
+    }
+    if !unsafe { IsWindowVisible(hwnd).as_bool() } || unsafe { IsIconic(hwnd).as_bool() } {
+        return None;
+    }
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 || pid == self_pid {
+        return None;
+    }
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+        return None;
+    }
+    let window_rect = PhysicalRect {
+        x: rect.left,
+        y: rect.top,
+        width: rect.right - rect.left,
+        height: rect.bottom - rect.top,
+    };
+    if window_rect.width <= 0 || window_rect.height <= 0 {
+        return None;
+    }
+    let root_dip = physical_to_dip_rect(displays, window_rect);
+    if !same_rect(root_dip, browser, MATCH_TOLERANCE_DIP) {
+        return None;
+    }
+
+    let mut ext = RECT::default();
+    let extended_bounds = if unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut ext as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    }
+    .is_ok()
+        && ext.right > ext.left
+        && ext.bottom > ext.top
+    {
+        PhysicalRect {
+            x: ext.left,
+            y: ext.top,
+            width: ext.right - ext.left,
+            height: ext.bottom - ext.top,
+        }
+    } else {
+        window_rect
+    };
+
+    Some(BrowserWindowInfo {
+        hwnd: hwnd.0 as usize,
+        pid,
+        window_rect,
+        extended_bounds,
+    })
+}
+
+/// Resolves the top-level browser window (`HWND`, `PID`, and physical bounds) matching `browser`.
+/// Tries direct `WindowFromPoint` hits first, then falls back to Z-order `EnumWindows` so the
+/// browser is still found even when notifications or other windows temporarily cover the video.
+#[cfg(windows)]
+pub fn find_browser_window_at_video(
+    displays: &[DisplayInfo],
+    video: DipRect,
+    browser: DipRect,
+) -> Option<BrowserWindowInfo> {
+    use windows::Win32::Foundation::{HWND, LPARAM, POINT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetAncestor, WindowFromPoint, GA_ROOT,
+    };
+    use windows_core::BOOL;
 
     let self_pid = std::process::id();
     for (dip_x, dip_y) in sample_occlusion_points(video) {
@@ -361,40 +470,58 @@ pub fn find_browser_pid_at_video(
         }
         let ancestor = unsafe { GetAncestor(hit, GA_ROOT) };
         let root = if ancestor.0.is_null() { hit } else { ancestor };
-        let mut rect = RECT::default();
-        if unsafe { GetWindowRect(root, &mut rect) }.is_err() {
-            continue;
-        }
-        let root_dip = physical_to_dip_rect(
-            displays,
-            PhysicalRect {
-                x: rect.left,
-                y: rect.top,
-                width: rect.right - rect.left,
-                height: rect.bottom - rect.top,
-            },
-        );
-        if !same_rect(root_dip, browser, MATCH_TOLERANCE_DIP) {
-            continue;
-        }
-        let mut pid: u32 = 0;
-        unsafe {
-            GetWindowThreadProcessId(root, Some(&mut pid));
-        }
-        if pid != 0 && pid != self_pid {
-            return Some(pid);
+        if let Some(info) = inspect_browser_hwnd(root, displays, browser, self_pid) {
+            return Some(info);
         }
     }
-    None
+
+    struct SearchState<'a> {
+        displays: &'a [DisplayInfo],
+        browser: DipRect,
+        self_pid: u32,
+        found: Option<BrowserWindowInfo>,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = &mut *(lparam.0 as *mut SearchState<'_>);
+        if let Some(info) =
+            inspect_browser_hwnd(hwnd, state.displays, state.browser, state.self_pid)
+        {
+            state.found = Some(info);
+            return BOOL(0); // stop enumeration at top-most match
+        }
+        BOOL(1)
+    }
+
+    let mut state = SearchState {
+        displays,
+        browser,
+        self_pid,
+        found: None,
+    };
+    unsafe {
+        let ptr = (&mut state as *mut SearchState<'_>) as isize;
+        let _ = EnumWindows(Some(enum_cb), LPARAM(ptr));
+    }
+    state.found
 }
 
 #[cfg(not(windows))]
-pub fn find_browser_pid_at_video(
+pub fn find_browser_window_at_video(
     _displays: &[DisplayInfo],
     _video: DipRect,
     _browser: DipRect,
-) -> Option<u32> {
+) -> Option<BrowserWindowInfo> {
     None
+}
+
+/// Resolves the owner PID of the top-level browser window matching `browser`.
+pub fn find_browser_pid_at_video(
+    displays: &[DisplayInfo],
+    video: DipRect,
+    browser: DipRect,
+) -> Option<u32> {
+    find_browser_window_at_video(displays, video, browser).map(|info| info.pid)
 }
 
 /// Captures a single monitor's physical pixels using Win32 GDI `BitBlt(SRCCOPY | CAPTUREBLT)`.
