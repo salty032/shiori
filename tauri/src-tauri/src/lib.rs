@@ -108,9 +108,6 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::set_startup,
         commands::get_downloaded_update,
         commands::updater_quit_and_install,
-        commands::get_image_ocr,
-        commands::run_image_ocr,
-        commands::run_bulk_ocr,
     ])
 }
 
@@ -495,13 +492,86 @@ pub fn run() {
                 .await
                 .unwrap_or(0);
                 if fixed > 0 {
-                    eprintln!("[frame-counts] recounted {fixed} clip(s) from the stored frame tables");
+                    crate::system::diag_log::log_info(&format!(
+                        "[frame-counts] recounted {fixed} clip(s) from the stored frame tables"
+                    ));
                 }
 
-                recheck_marked_clips(app_bg, db_bg.clone(), ffmpeg_bg, recorder_bg).await;
+                recheck_marked_clips(app_bg, db_bg.clone(), ffmpeg_bg, recorder_bg.clone()).await;
 
+                let db_sweep = db_bg.clone();
                 let _ = tauri::async_runtime::spawn_blocking(move || {
-                    sweep_orphan_thumbs_if_due(&db_bg);
+                    sweep_orphan_thumbs_if_due(&db_sweep);
+                })
+                .await;
+
+                // 4. Quiet background offline OCR backfill so existing screenshots become
+                //    searchable by subtitle/credit text with zero UI clutter.
+                let db_ocr = db_bg.clone();
+                let recorder_ocr = recorder_bg;
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    let mut total_done = 0usize;
+                    let mut with_text = 0usize;
+                    loop {
+                        if is_quitting() {
+                            break;
+                        }
+                        if recorder_ocr.is_in_progress() {
+                            std::thread::sleep(Duration::from_secs(2));
+                            continue;
+                        }
+                        let batch = match db_ocr.list_images_without_ocr(50) {
+                            Ok(list) if !list.is_empty() => list,
+                            _ => break,
+                        };
+                        let mut progressed = false;
+                        for (id, filepath) in batch {
+                            if is_quitting() {
+                                break;
+                            }
+                            while recorder_ocr.is_in_progress() && !is_quitting() {
+                                std::thread::sleep(Duration::from_secs(2));
+                            }
+                            if is_quitting() {
+                                break;
+                            }
+                            let path = Path::new(&filepath);
+                            if !path.is_file() {
+                                continue;
+                            }
+                            match crate::win32::ocr::recognize_image_file(path) {
+                                Ok(text) => {
+                                    if db_ocr.set_image_ocr(id, &text).is_ok() {
+                                        total_done += 1;
+                                        progressed = true;
+                                        if !text.is_empty() {
+                                            with_text += 1;
+                                        }
+                                    }
+                                }
+                                Err(err) if err.contains("unavailable") => {
+                                    crate::system::diag_log::log_warn(&format!(
+                                        "[ocr] backfill stopped: {err}"
+                                    ));
+                                    return;
+                                }
+                                Err(_) => {
+                                    // Unreadable/corrupt image file: mark empty so we don't retry forever
+                                    let _ = db_ocr.set_image_ocr(id, "");
+                                    progressed = true;
+                                }
+                            }
+                            std::thread::sleep(Duration::from_millis(80));
+                        }
+                        if !progressed {
+                            break;
+                        }
+                    }
+                    if total_done > 0 {
+                        crate::system::diag_log::log_info(&format!(
+                            "[ocr] background backfill indexed {total_done} image(s) ({with_text} with text)"
+                        ));
+                    }
                 })
                 .await;
             });

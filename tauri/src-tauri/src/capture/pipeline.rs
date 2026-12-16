@@ -48,13 +48,6 @@ pub struct CaptureDoneEvent {
     pub image_path: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OcrDoneEvent {
-    pub image_id: i64,
-    pub text: String,
-}
-
 #[derive(Clone)]
 pub struct CaptureCoordinator {
     is_capturing: Arc<AtomicBool>,
@@ -574,7 +567,6 @@ impl CaptureCoordinator {
                         image_path: filepath.to_string_lossy().to_string(),
                     },
                 );
-                let ocr_app = app.clone();
                 let ocr_db = db.clone();
                 tauri::async_runtime::spawn_blocking(move || {
                     match crate::win32::ocr::recognize_bgra(&ocr_bgra, ocr_w, ocr_h) {
@@ -583,17 +575,11 @@ impl CaptureCoordinator {
                                 crate::system::diag_log::log_warn(&format!(
                                     "[ocr] failed to store OCR for id={id}: {err}"
                                 ));
-                            } else {
-                                if !text.is_empty() {
-                                    crate::system::diag_log::log_info(&format!(
-                                        "[ocr] id={id} recognized {} chars",
-                                        text.chars().count()
-                                    ));
-                                }
-                                let _ = ocr_app.emit(
-                                    "shiori://ocr-done",
-                                    OcrDoneEvent { image_id: id, text },
-                                );
+                            } else if !text.is_empty() {
+                                crate::system::diag_log::log_info(&format!(
+                                    "[ocr] id={id} recognized {} chars",
+                                    text.chars().count()
+                                ));
                             }
                         }
                         Err(err) => {

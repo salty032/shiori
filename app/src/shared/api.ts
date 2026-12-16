@@ -128,11 +128,6 @@ export interface ShioriApi {
   clipboardPaste: () => Promise<{ ok: true; id: number } | { ok: false; reason: 'empty' | 'error' }>
   clipboardCopyImage: (id: number) => Promise<boolean>
   getPathForFile: (file: File) => string
-  // Windows 標準オフライン OCR（Tauri v2 のみ提供、未対応環境では undefined）。
-  getImageOcr?: (imageId: number) => Promise<string | null>
-  runImageOcr?: (imageId: number) => Promise<string>
-  runBulkOcr?: () => Promise<{ processed: number; withText: number }>
-  onOcrDone?: (cb: (data: { imageId: number; text: string }) => void) => () => void
 }
 
 // IPC channel names shared by main, preload, and renderer.

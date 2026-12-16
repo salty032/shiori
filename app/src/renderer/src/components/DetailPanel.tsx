@@ -144,55 +144,6 @@ export default function DetailPanel({ selectedIds, single, taggerDoneKey, allTag
   const singleIsVideo = single?.media_type === 'video'
   const fullImageSrc = useFullImageSrc(single?.id, singleIsVideo)
 
-  // Windows 標準オフライン OCR（Tauri v2 のみ）
-  const ocrAvailable = typeof window.api?.getImageOcr === 'function'
-  const [ocrText, setOcrText] = useState<string | null>(null)
-  const [ocrBusy, setOcrBusy] = useState(false)
-  const [ocrCopied, setOcrCopied] = useState(false)
-
-  useEffect(() => {
-    setOcrCopied(false)
-    setOcrBusy(false)
-    if (!single || singleIsVideo || !window.api?.getImageOcr) {
-      setOcrText(null)
-      return
-    }
-    let canceled = false
-    const id = single.id
-    window.api.getImageOcr(id)
-      .then((text) => { if (!canceled) setOcrText(text) })
-      .catch(() => { if (!canceled) setOcrText(null) })
-    const unsub = window.api.onOcrDone?.((ev) => {
-      if (!canceled && ev.imageId === id) setOcrText(ev.text)
-    })
-    return () => { canceled = true; unsub?.() }
-  }, [single?.id, singleIsVideo])
-
-  async function handleRunOcr(): Promise<void> {
-    if (!single || singleIsVideo || !window.api?.runImageOcr || ocrBusy) return
-    const id = single.id
-    setOcrBusy(true)
-    try {
-      const text = await window.api.runImageOcr(id)
-      if (activeImageIdRef.current === id) setOcrText(text)
-    } catch (err) {
-      console.error('[ocr] failed', err)
-      showToast(t('detail.ocrFailed'), 'error')
-    } finally {
-      if (activeImageIdRef.current === id) setOcrBusy(false)
-    }
-  }
-
-  function handleCopyOcr(): void {
-    if (!ocrText) return
-    navigator.clipboard.writeText(ocrText)
-      .then(() => {
-        setOcrCopied(true)
-        setTimeout(() => setOcrCopied(false), 1400)
-      })
-      .catch(() => {})
-  }
-
   const bulkSuggestions = useMemo(() => {
     return tagSuggestions(bulkTagInput, allTags, (tag) => bulkTagMap.get(tag)?.coverage !== 'all')
   }, [allTags, bulkTagInput, bulkTagMap])
@@ -545,32 +496,6 @@ export default function DetailPanel({ selectedIds, single, taggerDoneKey, allTag
               />
             </div>
 
-            {ocrAvailable && !singleIsVideo && (
-              <div style={s.row}>
-                <div style={s.memoLabelRow}>
-                  <span style={s.label}>{t('detail.ocrLabel')}</span>
-                  <div style={s.ocrActions}>
-                    {ocrText && (
-                      <button style={s.ocrBtn} onClick={handleCopyOcr}>
-                        {ocrCopied ? t('detail.ocrCopied') : t('detail.ocrCopy')}
-                      </button>
-                    )}
-                    {ocrText === '' && !ocrBusy && (
-                      <span style={s.memoStatus}>{t('detail.ocrEmpty')}</span>
-                    )}
-                    <button style={s.ocrBtn} disabled={ocrBusy} onClick={() => void handleRunOcr()}>
-                      {ocrBusy
-                        ? t('detail.ocrRunning')
-                        : ocrText === null
-                          ? t('detail.ocrRun')
-                          : t('detail.ocrRerun')}
-                    </button>
-                  </div>
-                </div>
-                {ocrText && <div style={s.ocrBox}>{ocrText}</div>}
-              </div>
-            )}
-
             {/* 並びは 解像度 → FPS → サイト → 取得日時。**録画そのものの素性が上、
                 どこから撮ったか・いつ撮ったかが下**。粗さの理由を追うときに解像度と fps を
                 続けて読むので、その 2 つを離さない。 */}
@@ -773,9 +698,6 @@ const s: Record<string, React.CSSProperties> = {
   // 失敗したときだけ memoStatusError で赤くなり、そこで初めて目を引く。
   memoStatus: { color: 'var(--text-muted)', fontSize: font.xs, fontWeight: weight.normal, lineHeight: 1, opacity: 0.75 },
   memoStatusError: { color: color.danger },
-  ocrActions: { display: 'flex', alignItems: 'center', gap: space.x8 },
-  ocrBtn: { padding: '2px 6px', background: 'transparent', border: '1px solid var(--border-default)', borderRadius: radius.sm, color: 'var(--text-secondary)', cursor: 'pointer', fontSize: 11, lineHeight: 1.3 },
-  ocrBox: { maxHeight: 108, overflowY: 'auto' as const, padding: '8px 10px', background: 'var(--bg-surface)', border: '1px solid var(--border-soft)', borderRadius: radius.md, color: 'var(--text-secondary)', fontSize: font.sm, lineHeight: 1.5, whiteSpace: 'pre-wrap' as const, wordBreak: 'break-word' as const, userSelect: 'text' as const },
   tagSection: { display: 'flex', flexDirection: 'column', gap: space.x8 },
   tagLabel: { color: 'var(--text-muted)', fontSize: font.xs, fontWeight: weight.normal },
   tagList: { display: 'flex', flexWrap: 'wrap', gap: space.x8, minHeight: 4 },

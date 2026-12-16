@@ -57,6 +57,9 @@ if (existsSync(cargoLockPath)) {
   lines.push('')
 }
 
+const content = `${lines.join('\n')}\n`
 mkdirSync(dirname(outPath), { recursive: true })
-writeFileSync(outPath, `${lines.join('\n')}\n`, 'utf8')
-console.log(`[third-party-licenses] Generated ${outPath}`)
+if (!existsSync(outPath) || readFileSync(outPath, 'utf8') !== content) {
+  writeFileSync(outPath, content, 'utf8')
+  console.log(`[third-party-licenses] Generated ${outPath}`)
+}
