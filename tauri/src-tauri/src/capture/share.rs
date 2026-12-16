@@ -19,6 +19,7 @@ use crate::system::tasks::{
     format_date_for_filename, import_duration_error, unique_export_filename, ExclusiveTask,
     ProgressThrottle,
 };
+use crate::system::window::emit_or_queue_notice;
 use crate::types::{
     ImageRow, ImageSource, ImageTag, ImageTagSource, Lang, LibraryImportMode, MediaType,
     ProgressEvent, ShareExportResult, ShareImportResult,
@@ -853,7 +854,13 @@ pub fn run_share_import(
                     source: ImageTagSource::Manual,
                 })
                 .collect();
-            let _ = db.add_tags_for_image(new_id, &tag_items);
+            if db.add_tags_for_image(new_id, &tag_items).is_err() {
+                let msg = match lang {
+                    Lang::Ja => "タグを保存できませんでした。撮ったものは保存されています。",
+                    Lang::En => "Could not save the tags. The capture itself was saved.",
+                };
+                emit_or_queue_notice(app, "warning", msg, false);
+            }
         }
 
         // Restore v2 frame table & timesheet (best-effort)

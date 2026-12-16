@@ -876,4 +876,108 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"]));
         assert!(args.windows(2).any(|w| w == ["-c:v", "libopenh264"]));
     }
+
+    #[test]
+    fn real_bundled_ffmpeg_end_to_end_smoke_test() {
+        let ffmpeg = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../app/resources/ffmpeg.exe");
+        if !ffmpeg.is_file() {
+            // Skip cleanly only on environments without the bundled Windows binary
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let src_webm = tmp.path().join("src.webm");
+
+        // 1. Synthesize a real 1.5s 24fps VP9+Opus clip with odd dimensions (321x181 -> tests H.264 even pad too)
+        let status = ffmpeg_command(&ffmpeg)
+            .args([
+                "-hide_banner",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=321x181:rate=24:duration=1.5",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1.5",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:v",
+                "libvpx-vp9",
+                "-deadline",
+                "realtime",
+                "-cpu-used",
+                "8",
+                "-g",
+                "10",
+                "-b:v",
+                "2000000",
+                "-c:a",
+                "libopus",
+                "-b:a",
+                "192k",
+                &src_webm.to_string_lossy(),
+            ])
+            .status()
+            .expect("spawn ffmpeg synth");
+        assert!(status.success(), "failed to generate synthetic VP9 webm");
+
+        // 2. get_video_meta
+        let meta = get_video_meta(&ffmpeg, &src_webm).expect("get_video_meta");
+        assert_eq!(meta.codec.as_deref(), Some("vp9"));
+        let dur = meta.duration.expect("duration present");
+        assert!((dur - 1.5).abs() < 0.25, "unexpected duration {dur}");
+        assert!(meta.fps.unwrap_or(0.0) > 20.0);
+
+        // 3. get_video_frame_pts & get_frame_signatures
+        let pts = get_video_frame_pts(&ffmpeg, &src_webm);
+        assert!(pts.len() >= 30, "expected ~36 frames, got {}", pts.len());
+        let sigs = get_frame_signatures(&ffmpeg, &src_webm).expect("get_frame_signatures");
+        assert_eq!(sigs.pts.len(), pts.len());
+        assert_eq!(sigs.signatures.len(), pts.len());
+        assert!(sigs.signatures.iter().all(|s| s.len() == SIGNATURE_BYTES));
+
+        // 4. get_timeline_strip (valid JPEG header)
+        let strip = get_timeline_strip(&ffmpeg, &src_webm, dur, 6).expect("get_timeline_strip");
+        assert!(strip.len() > 200);
+        assert_eq!(&strip[0..3], &[0xFF, 0xD8, 0xFF]);
+
+        // 5. trim_webm re-encode path + progress callback
+        let trimmed = tmp.path().join("trimmed.webm");
+        let progress_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pc = progress_calls.clone();
+        trim_webm(&ffmpeg, &src_webm, &trimmed, 0.25, 1.05, false, move |r| {
+            assert!((0.0..=1.0).contains(&r));
+            pc.fetch_add(1, Ordering::Relaxed);
+        })
+        .expect("trim_webm re-encode");
+        assert!(trimmed.is_file());
+        assert!(progress_calls.load(Ordering::Relaxed) >= 1);
+        let trimmed_meta = get_video_meta(&ffmpeg, &trimmed).expect("trimmed meta");
+        assert_eq!(trimmed_meta.codec.as_deref(), Some("vp9"));
+        assert!((trimmed_meta.duration.unwrap_or(0.0) - 0.8).abs() < 0.25);
+
+        // 6. trim_webm whole-clip audio-strip lossless stream-copy path
+        let muted = tmp.path().join("muted.webm");
+        trim_webm(&ffmpeg, &src_webm, &muted, 0.0, dur, true, |_| {})
+            .expect("trim_webm whole-clip mute copy");
+        assert!(muted.is_file());
+        let muted_pts = get_video_frame_pts(&ffmpeg, &muted);
+        assert_eq!(muted_pts.len(), pts.len());
+
+        // 7. transcode_to_h264 (libopenh264, odd 321x181 padded to even, exact VFR frame count preserved!)
+        let mp4 = tmp.path().join("exported.mp4");
+        transcode_to_h264(&ffmpeg, &src_webm, &mp4, Some(321), Some(181), meta.fps, None)
+            .expect("transcode_to_h264");
+        assert!(mp4.is_file());
+        let mp4_meta = get_video_meta(&ffmpeg, &mp4).expect("mp4 meta");
+        assert_eq!(mp4_meta.codec.as_deref(), Some("h264"));
+        let mp4_pts = get_video_frame_pts(&ffmpeg, &mp4);
+        assert_eq!(
+            mp4_pts.len(),
+            pts.len(),
+            "H.264 export must preserve exact VFR frame count (no duplicated/dropped frames)"
+        );
+    }
 }

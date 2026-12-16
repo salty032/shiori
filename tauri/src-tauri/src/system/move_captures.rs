@@ -12,6 +12,7 @@ use crate::system::settings::SettingsStore;
 use crate::system::tasks::{
     is_child_path, relative_child_path, resolve_lexical, ExclusiveTask,
 };
+use crate::system::window::emit_or_queue_notice;
 use crate::types::{ChooseCaptureRootResult, JsInt, Lang, ProgressEvent};
 use crate::win32::dialog::pick_folder_dialog;
 
@@ -252,8 +253,28 @@ fn should_send_move_progress(current: usize, total: usize) -> bool {
     current == 1 || current == total || current % (total / 100).max(1) == 0
 }
 
+fn apply_capture_root_with_notice(
+    app: &AppHandle,
+    settings_store: &SettingsStore,
+    new_root: String,
+    previous_roots: Vec<String>,
+) {
+    let lang = settings_store.get().language;
+    if settings_store
+        .set_capture_root(new_root, previous_roots)
+        .unwrap_or(false)
+    {
+        let msg = match lang {
+            Lang::Ja => "設定をファイルに保存できませんでした。この変更は Shiori を終了すると失われます。ウイルス対策ソフトやディスクの空き容量を確認してください。",
+            Lang::En => "Shiori could not write your settings to disk. This change will be lost when you quit. Check your antivirus software and free disk space.",
+        };
+        emit_or_queue_notice(app, "error", msg, true);
+    }
+}
+
 /// Direct port of `CH.storageChooseRoot` in `app/src/main/ipc/ipc-shell.ts`.
 pub fn run_choose_capture_root(
+    app: &AppHandle,
     db: &ShioriDb,
     settings_store: &SettingsStore,
     task: &ExclusiveTask,
@@ -293,7 +314,7 @@ pub fn run_choose_capture_root(
         };
     }
     if targets.is_empty() {
-        let _ = settings_store.set_capture_root(chosen_str.clone(), previous_roots);
+        apply_capture_root_with_notice(app, settings_store, chosen_str.clone(), previous_roots);
         return ChooseCaptureRootResult {
             ok: true,
             path: Some(chosen_str),
@@ -361,7 +382,7 @@ pub fn run_move_capture_root(
         };
     }
     if targets.is_empty() {
-        let _ = settings_store.set_capture_root(chosen_str.clone(), previous_roots);
+        apply_capture_root_with_notice(app, settings_store, chosen_str.clone(), previous_roots);
         return ChooseCaptureRootResult {
             ok: true,
             path: Some(chosen_str),
@@ -409,7 +430,7 @@ pub fn run_move_capture_root(
 
     match outcome {
         MoveOutcome::Ok { moved, missing } => {
-            let _ = settings_store.set_capture_root(chosen_str.clone(), previous_roots);
+            apply_capture_root_with_notice(app, settings_store, chosen_str.clone(), previous_roots);
             ChooseCaptureRootResult {
                 ok: true,
                 path: Some(chosen_str),

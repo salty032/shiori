@@ -715,7 +715,7 @@ pub async fn choose_capture_root(
     let task = state.capture_move_task.clone();
     let hwnd = main_window_hwnd(&app);
     tauri::async_runtime::spawn_blocking(move || {
-        run_choose_capture_root(&db, &settings, &task, hwnd)
+        run_choose_capture_root(&app, &db, &settings, &task, hwnd)
     })
     .await
     .map_err(|e| format!("Choose capture root failed: {e}"))

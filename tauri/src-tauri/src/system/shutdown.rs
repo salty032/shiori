@@ -21,6 +21,13 @@ pub fn run_shutdown_teardown(app: &AppHandle) {
         return;
     }
     if let Some(state) = app.try_state::<AppState>() {
+        // Signal all long-running M4 tasks to cancel so file rollbacks complete cleanly
+        state.export_task.cancel();
+        state.share_export_task.cancel();
+        state.share_import_task.cancel();
+        state.capture_move_task.cancel();
+        state.import_task.cancel();
+
         if state.recorder.is_in_progress() {
             state.recorder.stop_if_active();
             state
@@ -39,7 +46,8 @@ pub fn run_shutdown_teardown(app: &AppHandle) {
 /// Centralized quit flow matching `app/src/main/system/shutdown.ts`:
 /// - If any task or recording is active, asks for confirmation (default: Cancel).
 /// - Prevents concurrent confirmation dialogs.
-/// - On confirmation (or when idle), runs idempotent teardown and exits cleanly.
+/// - On confirmation (or when idle), runs idempotent teardown, gives active tasks up to 3s to
+///   roll back cleanly, and exits.
 pub fn request_quit(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else {
         mark_quitting();
@@ -92,6 +100,13 @@ pub fn request_quit(app: &AppHandle) {
         if proceed {
             mark_quitting();
             run_shutdown_teardown(&app_clone);
+            // Allow active tasks (e.g. move_captures rollback) a short window to finish cleanly
+            if let Some(st) = app_clone.try_state::<AppState>() {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while st.busy.has_active() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
             app_clone.exit(0);
         }
     });
