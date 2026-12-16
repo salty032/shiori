@@ -214,6 +214,7 @@ function normalizePortMessage(msg) {
     // 静止画を配信の実寸より大きく保存しないために使う。落とすと「自動」の解像度が効かない。
     videoSize: safeVideoSize(msg.videoSize),
     fullscreen: msg.fullscreen === true,
+    playing: typeof msg.playing === 'boolean' ? msg.playing : undefined,
     // 素材のコマ間隔。**ここに書き足し忘れると content.js が送っていても消える**
     // （この関数は項目を1つずつ書き写して作り直すため）。実際にそれで
     // 「ビットレートが連動しない」ように見えた（2026-08-13）。
@@ -272,6 +273,7 @@ function normalizeServerMessage(data) {
   }
   // アプリが新しい版をフォルダに置いた。自分を読み込み直す（開いているページには onInstalled で差し込み直す）。
   if (msg.type === 'reload-extension') return { type: 'reload-extension' }
+  if (msg.type === 'replay-frames') return { type: 'replay-frames', active: msg.active === true }
   if (msg.type === 'settings') {
     const rawKey = typeof msg.captureKey === 'string' ? msg.captureKey : ''
     const captureKey = isValidCaptureKey(rawKey) ? rawKey : 'S'
@@ -352,6 +354,8 @@ function connectWS() {
     if (msg.type === 'reload-extension') { chrome.runtime.reload(); return }
     if (msg.type === 'settings') cachedSettings = msg
     if (['request-timecode', 'pre-capture', 'post-capture', 'notice', 'clip-arming', 'clip-armed'].includes(msg.type)) {
+      notifyActiveTab(msg)
+    } else if (msg.type === 'replay-frames' && msg.active) {
       notifyActiveTab(msg)
     } else {
       notifyAllPorts(msg)

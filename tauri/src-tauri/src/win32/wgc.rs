@@ -8,12 +8,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::system::diag_log::{log_info, log_warn};
 use crate::video::ffmpeg::{
-    build_recording_ffmpeg_args, ffmpeg_command_low_priority, RecordingEncoder,
+    build_recording_ffmpeg_args, build_replay_ffmpeg_args, ffmpeg_command_low_priority,
+    RecordingEncoder,
 };
+use crate::video::replay::{ingest_matroska_stream, VideoRingBuffer};
 use crate::win32::display::{CapturedBitmap, PhysicalRect};
 
 /// Matches `app/src/shared/recorder-api.ts` (`RECORDING_KEYFRAME_INTERVAL_FRAMES = 10`).
 const KEYFRAME_INTERVAL_FRAMES: &str = "10";
+/// Keyframe interval for Replay Buffer (~0.5s at 30fps, ~0.6s at 24fps) so every saved replay
+/// starts cleanly on an IDR keyframe right near the requested lookback window.
+const REPLAY_KEYFRAME_INTERVAL_FRAMES: &str = "15";
 /// Matches `app/src/shared/recorder-api.ts` (`MAX_CAPTURE_FPS = 120` -> 8.333ms min interval).
 const MIN_CAPTURE_INTERVAL: Duration = Duration::from_micros(8333);
 const FFMPEG_FINALIZE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -247,7 +252,7 @@ impl<W: Write> MatroskaRawBgraWriter<W> {
     }
 }
 
-fn encode_ebml_vint(value: u64, out: &mut Vec<u8>) {
+pub fn encode_ebml_vint(value: u64, out: &mut Vec<u8>) {
     if value < 0x7f {
         out.push(0x80 | (value as u8));
     } else if value < 0x3fff {
@@ -1196,6 +1201,387 @@ pub fn run_wgc_recording(
     _stop_flag: Arc<AtomicBool>,
 ) -> Result<WgcRecordingResult, String> {
     Err("WGC recording is only supported on Windows".to_string())
+}
+
+/// Handle to a running background WGC + FFmpeg Replay Buffer stream.
+pub struct WgcReplayHandle {
+    alive: Arc<AtomicBool>,
+    stop_fn: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl WgcReplayHandle {
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
+    }
+
+    pub fn stop(mut self) {
+        if let Some(f) = self.stop_fn.take() {
+            f();
+        }
+    }
+}
+
+/// Starts a continuous WGC capture -> FFmpeg `pipe:1` -> `VideoRingBuffer` session for the
+/// Replay Buffer. Returns immediately once WGC and FFmpeg are running.
+#[cfg(windows)]
+pub fn start_wgc_replay_stream(
+    device_name: &str,
+    crop: WgcCrop,
+    window_target: Option<WgcWindowTarget>,
+    config: WgcRecordingConfig,
+    ffmpeg_path: &Path,
+    video_ring: VideoRingBuffer,
+    stop_flag: Arc<AtomicBool>,
+) -> Result<WgcReplayHandle, String> {
+    use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
+    use windows_capture::frame::Frame;
+    use windows_capture::graphics_capture_api::InternalCaptureControl;
+    use windows_capture::settings::{
+        ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
+        MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+    };
+    use windows_capture::window::Window;
+
+    let even_w = (crop.width & !1).max(2);
+    let even_h = (crop.height & !1).max(2);
+    let scale_to = config.output_size.and_then(|(w, h)| {
+        let tw = (w & !1).max(2).min(even_w);
+        let th = (h & !1).max(2).min(even_h);
+        if tw < even_w || th < even_h {
+            Some((tw, th))
+        } else {
+            None
+        }
+    });
+    let (out_w, out_h) = scale_to.unwrap_or((even_w, even_h));
+    let frame_bytes = (even_w as usize) * (even_h as usize) * 4;
+    let enc_threads = encoder_threads_for(out_w, out_h);
+    let ffmpeg_args = build_replay_ffmpeg_args(
+        config.encoder,
+        config.video_bitrate_bps,
+        enc_threads,
+        REPLAY_KEYFRAME_INTERVAL_FRAMES,
+        scale_to,
+    );
+
+    struct ReplayFlags {
+        crop: WgcCrop,
+        window_target: Option<WgcWindowTarget>,
+        even_w: u32,
+        even_h: u32,
+        frame_bytes: usize,
+        stop_flag: Arc<AtomicBool>,
+        alive: Arc<AtomicBool>,
+        frame_tx_slot: Arc<Mutex<Option<SyncSender<(f64, Vec<u8>)>>>>,
+        free_rx: Arc<Mutex<Option<Receiver<Vec<u8>>>>>,
+    }
+
+    struct ReplayHandler {
+        crop: WgcCrop,
+        window_target: Option<WgcWindowTarget>,
+        last_window_crop: Option<(u32, u32)>,
+        even_w: u32,
+        even_h: u32,
+        frame_bytes: usize,
+        stop_flag: Arc<AtomicBool>,
+        alive: Arc<AtomicBool>,
+        frame_tx_slot: Arc<Mutex<Option<SyncSender<(f64, Vec<u8>)>>>>,
+        frame_tx: Option<SyncSender<(f64, Vec<u8>)>>,
+        free_rx_slot: Arc<Mutex<Option<Receiver<Vec<u8>>>>>,
+        free_rx: Option<Receiver<Vec<u8>>>,
+        allocated_buffers: usize,
+        scratch: Vec<u8>,
+    }
+
+    impl ReplayHandler {
+        fn ensure_channels(&mut self) {
+            if self.frame_tx.is_none() {
+                if let Ok(mut g) = self.frame_tx_slot.lock() {
+                    if let Some(tx) = g.take() {
+                        self.frame_tx = Some(tx);
+                    }
+                }
+            }
+            if self.free_rx.is_none() {
+                if let Ok(mut g) = self.free_rx_slot.lock() {
+                    if let Some(rx) = g.take() {
+                        self.free_rx = Some(rx);
+                    }
+                }
+            }
+        }
+
+        fn acquire_buffer(&mut self) -> Option<Vec<u8>> {
+            if let Some(rx) = self.free_rx.as_ref() {
+                if let Ok(mut buf) = rx.try_recv() {
+                    buf.clear();
+                    return Some(buf);
+                }
+            }
+            if self.allocated_buffers < FRAME_QUEUE_CAPACITY + 2 {
+                self.allocated_buffers += 1;
+                return Some(Vec::with_capacity(self.frame_bytes));
+            }
+            None
+        }
+    }
+
+    impl GraphicsCaptureApiHandler for ReplayHandler {
+        type Flags = ReplayFlags;
+        type Error = String;
+
+        fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+            let frame_bytes = ctx.flags.frame_bytes;
+            Ok(Self {
+                crop: ctx.flags.crop,
+                window_target: ctx.flags.window_target,
+                last_window_crop: None,
+                even_w: ctx.flags.even_w,
+                even_h: ctx.flags.even_h,
+                frame_bytes,
+                stop_flag: ctx.flags.stop_flag,
+                alive: ctx.flags.alive,
+                frame_tx_slot: ctx.flags.frame_tx_slot,
+                frame_tx: None,
+                free_rx_slot: ctx.flags.free_rx,
+                free_rx: None,
+                allocated_buffers: INITIAL_POOL_BUFFERS,
+                scratch: Vec::with_capacity(frame_bytes),
+            })
+        }
+
+        fn on_frame_arrived(
+            &mut self,
+            frame: &mut Frame,
+            control: InternalCaptureControl,
+        ) -> Result<(), Self::Error> {
+            if self.stop_flag.load(Ordering::Relaxed) {
+                self.frame_tx.take();
+                self.alive.store(false, Ordering::SeqCst);
+                control.stop();
+                return Ok(());
+            }
+
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs_f64() * 1000.0)
+                .unwrap_or(0.0);
+
+            let fw = frame.width();
+            let fh = frame.height();
+            let (sx, sy) = if let Some(wt) = self.window_target {
+                if let Some((rx, ry, _)) = resolve_window_crop(fw, fh, self.even_w, self.even_h, wt)
+                {
+                    self.last_window_crop = Some((rx, ry));
+                    (rx, ry)
+                } else if let Some((px, py)) = self.last_window_crop {
+                    (px.min(fw.saturating_sub(2)), py.min(fh.saturating_sub(2)))
+                } else {
+                    return Ok(());
+                }
+            } else {
+                (
+                    self.crop.x.min(fw.saturating_sub(2)),
+                    self.crop.y.min(fh.saturating_sub(2)),
+                )
+            };
+            let ex = (sx + self.even_w).min(fw);
+            let ey = (sy + self.even_h).min(fh);
+            if ex <= sx || ey <= sy || (ex - sx) != self.even_w || (ey - sy) != self.even_h {
+                return Ok(());
+            }
+
+            self.ensure_channels();
+            if self.frame_tx.is_some() {
+                let Ok(buf) = frame.buffer_crop(sx, sy, ex, ey) else {
+                    return Ok(());
+                };
+                let Some(mut dst) = self.acquire_buffer() else {
+                    return Ok(());
+                };
+                let raw = buf.as_nopadding_buffer(&mut self.scratch);
+                dst.extend_from_slice(raw);
+                match self.frame_tx.as_ref().map(|tx| tx.try_send((now_ms, dst))) {
+                    Some(Ok(())) => {}
+                    Some(Err(TrySendError::Full(_))) => {
+                        self.allocated_buffers = self.allocated_buffers.saturating_sub(1);
+                    }
+                    Some(Err(TrySendError::Disconnected(_))) | None => {
+                        self.frame_tx.take();
+                        self.alive.store(false, Ordering::SeqCst);
+                        control.stop();
+                        return Ok(());
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn on_closed(&mut self) -> Result<(), Self::Error> {
+            self.frame_tx.take();
+            self.alive.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let alive = Arc::new(AtomicBool::new(true));
+    let frame_tx_slot = Arc::new(Mutex::new(None));
+    let free_rx_slot = Arc::new(Mutex::new(None));
+
+    let make_flags = |wt: Option<WgcWindowTarget>| ReplayFlags {
+        crop,
+        window_target: wt,
+        even_w,
+        even_h,
+        frame_bytes,
+        stop_flag: stop_flag.clone(),
+        alive: alive.clone(),
+        frame_tx_slot: frame_tx_slot.clone(),
+        free_rx: free_rx_slot.clone(),
+    };
+
+    let control = if let Some(wt) =
+        window_target.filter(|wt| window_target_can_contain_video(*wt, even_w, even_h))
+    {
+        let win = Window::from_raw_hwnd(wt.hwnd as *mut std::ffi::c_void);
+        if win.is_valid() {
+            let win_settings = Settings::new(
+                win,
+                CursorCaptureSettings::WithoutCursor,
+                DrawBorderSettings::WithoutBorder,
+                SecondaryWindowSettings::Default,
+                MinimumUpdateIntervalSettings::Custom(MIN_CAPTURE_INTERVAL),
+                DirtyRegionSettings::Default,
+                ColorFormat::Bgra8,
+                make_flags(Some(wt)),
+            );
+            ReplayHandler::start_free_threaded(win_settings).ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let control = match control {
+        Some(c) => c,
+        None => {
+            let (monitor, _) = resolve_wgc_monitor(device_name, true)?;
+            let mon_settings = Settings::new(
+                monitor,
+                CursorCaptureSettings::WithoutCursor,
+                DrawBorderSettings::WithoutBorder,
+                SecondaryWindowSettings::Default,
+                MinimumUpdateIntervalSettings::Custom(MIN_CAPTURE_INTERVAL),
+                DirtyRegionSettings::Default,
+                ColorFormat::Bgra8,
+                make_flags(None),
+            );
+            ReplayHandler::start_free_threaded(mon_settings)
+                .map_err(|e| format!("WGC replay failed to start: {e}"))?
+        }
+    };
+
+    let mut child = match ffmpeg_command_low_priority(ffmpeg_path)
+        .args(&ffmpeg_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            stop_flag.store(true, Ordering::SeqCst);
+            let _ = control.stop();
+            return Err(format!("Failed to spawn ffmpeg replay encoder: {e}"));
+        }
+    };
+
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        stop_flag.store(true, Ordering::SeqCst);
+        let _ = control.stop();
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("Failed to open ffmpeg replay pipes".to_string());
+    };
+
+    let (frame_tx, frame_rx) = sync_channel::<(f64, Vec<u8>)>(FRAME_QUEUE_CAPACITY);
+    let (free_tx, free_rx) = sync_channel::<Vec<u8>>(FRAME_QUEUE_CAPACITY + 2);
+    for _ in 0..INITIAL_POOL_BUFFERS {
+        let _ = free_tx.try_send(Vec::with_capacity(frame_bytes));
+    }
+    if let Ok(mut g) = frame_tx_slot.lock() {
+        *g = Some(frame_tx);
+    }
+    if let Ok(mut g) = free_rx_slot.lock() {
+        *g = Some(free_rx);
+    }
+
+    let ring_for_writer = video_ring.clone();
+    let alive_for_writer = alive.clone();
+    let writer_handle = std::thread::Builder::new()
+        .name("shiori-replay-writer".to_string())
+        .spawn(move || {
+            let buffered = BufWriter::with_capacity(256 * 1024, stdin);
+            let Ok(mut mkv) = MatroskaRawBgraWriter::new(buffered, even_w, even_h) else {
+                alive_for_writer.store(false, Ordering::SeqCst);
+                return;
+            };
+            while let Ok((captured_ms, buf)) = frame_rx.recv() {
+                match mkv.write_frame(captured_ms, &buf) {
+                    Ok(pts_ms) => {
+                        ring_for_writer.record_drawn_frame(pts_ms, captured_ms);
+                        let _ = free_tx.try_send(buf);
+                    }
+                    Err(_) => {
+                        let _ = free_tx.try_send(buf);
+                        break;
+                    }
+                }
+            }
+            let _ = mkv.flush();
+        })
+        .map_err(|e| format!("Failed to spawn replay writer thread: {e}"))?;
+
+    let ring_for_reader = video_ring;
+    let alive_for_reader = alive.clone();
+    let reader_handle = std::thread::Builder::new()
+        .name("shiori-replay-reader".to_string())
+        .spawn(move || {
+            ingest_matroska_stream(stdout, &ring_for_reader);
+            alive_for_reader.store(false, Ordering::SeqCst);
+        })
+        .map_err(|e| format!("Failed to spawn replay reader thread: {e}"))?;
+
+    let stop_alive = alive.clone();
+    let stop_fn = Box::new(move || {
+        stop_flag.store(true, Ordering::SeqCst);
+        stop_alive.store(false, Ordering::SeqCst);
+        let _ = frame_tx_slot.lock().map(|mut g| g.take());
+        let _ = control.stop();
+        let _ = writer_handle.join();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = reader_handle.join();
+    });
+
+    Ok(WgcReplayHandle {
+        alive,
+        stop_fn: Some(stop_fn),
+    })
+}
+
+#[cfg(not(windows))]
+pub fn start_wgc_replay_stream(
+    _device_name: &str,
+    _crop: WgcCrop,
+    _window_target: Option<WgcWindowTarget>,
+    _config: WgcRecordingConfig,
+    _ffmpeg_path: &Path,
+    _video_ring: VideoRingBuffer,
+    _stop_flag: Arc<AtomicBool>,
+) -> Result<WgcReplayHandle, String> {
+    Err("WGC replay is only supported on Windows".to_string())
 }
 
 #[cfg(test)]

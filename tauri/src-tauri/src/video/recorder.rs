@@ -213,7 +213,14 @@ impl VideoRecorder {
                 if let Ok(mut g) = self.state.lock() {
                     *g = RecordingState::Idle;
                 }
+                if let Some(st) = self.app.try_state::<AppState>() {
+                    st.replay.resume_after_recording();
+                }
             }
+        }
+
+        if let Some(st) = app.try_state::<AppState>() {
+            st.replay.suspend_for_recording(&bridge);
         }
 
         let settings = settings_store.get();

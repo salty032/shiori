@@ -59,6 +59,7 @@ pub fn run_shutdown_teardown(app: &AppHandle) {
         // Signal all long-running M4/M5 tasks to cancel so file rollbacks complete cleanly
         cancel_active_tasks(&state);
 
+        state.replay.stop_all(&state.bridge);
         if state.recorder.is_in_progress() {
             state.recorder.stop_if_active();
             state

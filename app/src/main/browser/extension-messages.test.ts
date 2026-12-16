@@ -56,6 +56,7 @@ const contentNormalize = loadContentNormalizer()
 const TO_EXTENSION: { [K in AppToExtensionMessage['type']]: Required<Extract<AppToExtensionMessage, { type: K }>> } = {
   connected: { type: 'connected' },
   'reload-extension': { type: 'reload-extension' },
+  'replay-frames': { type: 'replay-frames', active: true },
   'pre-capture': { type: 'pre-capture', holdMs: 40_000, video: true },
   'post-capture': { type: 'post-capture', immediate: true },
   'clip-arming': { type: 'clip-arming', label: '録画の準備中' },
@@ -76,7 +77,7 @@ const FROM_EXTENSION: { [K in ExtensionMessage['type']]: Required<Extract<Extens
     devicePixelRatio: 1.5,
     videoRect: { left: 0, top: 48, width: 1264, height: 711 },
     videoSize: { width: 1920, height: 1080 },
-    fullscreen: true, frameDurMs: 41.7, version: '9.8.7'
+    fullscreen: true, playing: true, frameDurMs: 41.7, version: '9.8.7'
   },
   ping: { type: 'ping' },
   frame: {

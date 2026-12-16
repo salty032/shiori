@@ -54,6 +54,8 @@ struct ExtensionStateInner {
     browser_window: Option<BrowserWindowRect>,
     video_rect: Option<VideoRect>,
     browser_fullscreen: bool,
+    last_playing: Option<bool>,
+    last_frame_dur_ms: Option<f64>,
     suppress_target_updates: bool,
     reload_requested_for: Option<String>,
     reload_requested_at: Option<Instant>,
@@ -150,6 +152,8 @@ impl ExtensionBridge {
                     });
                     guard.video_rect = msg.video_rect;
                     guard.browser_fullscreen = msg.fullscreen;
+                    guard.last_playing = msg.playing;
+                    guard.last_frame_dur_ms = msg.frame_dur_ms;
                 }
             }
 
@@ -223,6 +227,13 @@ impl ExtensionBridge {
         )
     }
 
+    pub fn snapshot_replay_state(&self) -> (Option<bool>, Option<f64>) {
+        self.inner
+            .lock()
+            .map(|g| (g.last_playing, g.last_frame_dur_ms))
+            .unwrap_or((None, None))
+    }
+
     pub fn set_last_timecode(&self, tc: CaptureTimecode) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.last_timecode = Some(tc);
@@ -257,6 +268,8 @@ impl ExtensionBridge {
             });
             guard.video_rect = msg.video_rect;
             guard.browser_fullscreen = msg.fullscreen;
+            guard.last_playing = msg.playing;
+            guard.last_frame_dur_ms = msg.frame_dur_ms;
         }
     }
 

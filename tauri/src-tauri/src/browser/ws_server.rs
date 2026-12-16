@@ -67,6 +67,7 @@ pub struct TimecodeMessage {
     pub video_rect: Option<VideoRect>,
     pub video_size: Option<VideoSize>,
     pub fullscreen: bool,
+    pub playing: Option<bool>,
     pub frame_dur_ms: Option<f64>,
     pub version: Option<String>,
 }
@@ -131,6 +132,10 @@ pub enum AppToExtensionMessage {
     },
     #[serde(rename = "reload-extension")]
     ReloadExtension,
+    #[serde(rename = "replay-frames")]
+    ReplayFrames {
+        active: bool,
+    },
     #[serde(rename = "notice")]
     Notice {
         level: &'static str,
@@ -643,6 +648,7 @@ pub fn parse_extension_message(raw: &str) -> Option<ExtensionMessage> {
                 video_rect: safe_rect(obj.get("videoRect")),
                 video_size: safe_video_size(obj.get("videoSize")),
                 fullscreen: obj.get("fullscreen").and_then(Value::as_bool) == Some(true),
+                playing: obj.get("playing").and_then(Value::as_bool),
                 frame_dur_ms: bounded_f64(
                     obj.get("frameDurMs"),
                     MIN_SOURCE_FRAME_MS,

@@ -211,6 +211,10 @@ export async function installMockApi(): Promise<void> {
       state.settings = { ...state.settings, clipHotkey: hotkey }
       return true
     },
+    setReplayHotkey: async (hotkey) => {
+      state.settings = { ...state.settings, replayHotkey: hotkey }
+      return true
+    },
     getStartup: async () => false,
     setStartup: async () => unsupported(),
     getAppVersion: async () => __APP_VERSION__,

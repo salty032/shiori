@@ -117,6 +117,12 @@ impl SettingsStore {
             if let Some(v) = patch.capture_notify {
                 s.capture_notify = v;
             }
+            if let Some(v) = patch.replay_enabled {
+                s.replay_enabled = v;
+            }
+            if let Some(v) = patch.replay_seconds {
+                s.replay_seconds = v.clamp(5, 30);
+            }
             if let Some(v) = patch.low_memory_mode {
                 s.low_memory_mode = v;
             }
@@ -164,6 +170,19 @@ impl SettingsStore {
         let (clone, write_blocked) = {
             let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
             guard.settings.clip_hotkey = clean;
+            (guard.settings.clone(), guard.write_blocked)
+        };
+        let should_notify = self.persist_snapshot(&clone, write_blocked);
+        Ok((true, should_notify))
+    }
+
+    pub fn set_replay_hotkey(&self, raw: &str) -> Result<(bool, bool), String> {
+        let Some(clean) = normalize_hotkey(raw) else {
+            return Ok((false, false));
+        };
+        let (clone, write_blocked) = {
+            let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
+            guard.settings.replay_hotkey = clean;
             (guard.settings.clone(), guard.write_blocked)
         };
         let should_notify = self.persist_snapshot(&clone, write_blocked);
@@ -384,6 +403,18 @@ pub fn normalize_settings_value(value: &Value) -> Settings {
 
     let clip_notify = obj.get("clipNotify").and_then(Value::as_bool) != Some(false);
     let capture_notify = obj.get("captureNotify").and_then(Value::as_bool) != Some(false);
+    let replay_enabled = obj.get("replayEnabled").and_then(Value::as_bool) == Some(true);
+    let replay_seconds = obj
+        .get("replaySeconds")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .map(|v| (v.trunc() as i32).clamp(5, 30))
+        .unwrap_or(defaults.replay_seconds);
+    let replay_hotkey = obj
+        .get("replayHotkey")
+        .and_then(Value::as_str)
+        .and_then(normalize_hotkey)
+        .unwrap_or(defaults.replay_hotkey);
     let low_memory_mode = obj.get("lowMemoryMode").and_then(Value::as_bool) == Some(true);
     let show_ai_tags = obj.get("showAiTags").and_then(Value::as_bool) == Some(true);
 
@@ -441,6 +472,9 @@ pub fn normalize_settings_value(value: &Value) -> Settings {
         clip_max_seconds,
         clip_notify,
         capture_notify,
+        replay_enabled,
+        replay_seconds,
+        replay_hotkey,
         low_memory_mode,
         allowed_extension_ids,
         show_ai_tags,

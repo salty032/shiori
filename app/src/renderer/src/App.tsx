@@ -748,6 +748,7 @@ export default function App() {
             onToggleStartup={settings.toggleStartup}
             onUpdateCaptureHotkey={settings.updateCaptureHotkey}
             onUpdateClipHotkey={settings.updateClipHotkey}
+            onUpdateReplayHotkey={settings.updateReplayHotkey}
             onUpdateSetting={settings.updateSetting}
             onTaggerDownload={tagger.handleTaggerDownload}
             onTaggerCancelDownload={tagger.handleTaggerCancelDownload}

@@ -14,7 +14,7 @@ function props(): ComponentProps<typeof SettingsModal> {
     settings: SETTINGS_DEFAULTS, startup: false, taggerReady: false,
     taggerProgress: null, retagProgress: null, extensionStatus: null,
     onClose: vi.fn(), onToggleStartup: vi.fn(), onUpdateCaptureHotkey: vi.fn(async () => true),
-    onUpdateClipHotkey: vi.fn(async () => true), onUpdateSetting: vi.fn(),
+    onUpdateClipHotkey: vi.fn(async () => true), onUpdateReplayHotkey: vi.fn(async () => true), onUpdateSetting: vi.fn(),
     onTaggerDownload: vi.fn(), onTaggerCancelDownload: vi.fn(), onTaggerDelete: vi.fn(),
     onTaggerRetagAll: vi.fn(), onShowWhatsNew: vi.fn(),
     onShareExport: vi.fn(async () => ({ canceled: true })),

@@ -36,6 +36,7 @@ use crate::types::{
     StorageInfo, TagWithCount, TaggerDeleteResult, TrimVideoResult,
 };
 use crate::video::recorder::VideoRecorder;
+use crate::video::replay::ReplayManager;
 use crate::video::trim::{build_timeline_strip_base64, TrimCoordinator};
 use crate::win32::drag::{open_external_url, reveal_in_explorer, run_win32_file_drag, stage_drag_files};
 
@@ -49,6 +50,7 @@ pub struct AppState {
     pub bridge: ExtensionBridge,
     pub capture: CaptureCoordinator,
     pub recorder: VideoRecorder,
+    pub replay: ReplayManager,
     pub trim: TrimCoordinator,
     pub hotkeys: HotkeyRegistry,
     pub busy: BusyTasks,
@@ -362,6 +364,8 @@ pub fn set_settings(
     if updated.language != prev_lang {
         rebuild_tray_menu(&app, updated.language);
     }
+    state.hotkeys.sync_replay_enabled(&app, &updated);
+    state.replay.notify_settings_changed();
     state.bridge.hub().update_settings(&updated);
     Ok(updated)
 }
@@ -386,6 +390,35 @@ pub fn set_capture_hotkey(
     }
     if ok {
         state.bridge.hub().update_settings(&state.settings.get());
+    }
+    Ok(ok)
+}
+
+#[tauri::command]
+pub fn set_replay_hotkey(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    hotkey: String,
+) -> Result<bool, String> {
+    let Some(normalized) = normalize_capture_hotkey(&hotkey) else {
+        return Ok(false);
+    };
+    let cur = state.settings.get();
+    if let Err(err) = state
+        .hotkeys
+        .change_replay(&app, &normalized, cur.language, cur.replay_enabled)
+    {
+        emit_or_queue_notice(&app, "error", &err, false);
+        return Ok(false);
+    }
+    let (ok, persist_failed) = state.settings.set_replay_hotkey(&normalized)?;
+    if persist_failed {
+        emit_or_queue_notice(
+            &app,
+            "error",
+            settings_persist_failed_msg(cur.language),
+            true,
+        );
     }
     Ok(ok)
 }

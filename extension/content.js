@@ -106,6 +106,7 @@ function buildPayload() {
     videoRect: target.videoRect,
     videoSize: target.videoSize,
     fullscreen: !!document.fullscreenElement,
+    playing: !!(target.video && !target.video.paused && !target.video.ended),
     // 素材のコマ間隔（ミリ秒）。**録画開始時のビットレートを決めるために送る。**
     //
     // 画質を決めるのは 1 秒あたりのビット数ではなく「素材のコマ 1 つに何ビット割けたか」
@@ -134,7 +135,8 @@ function payloadKey(payload) {
     rect: rect ? [Math.round(rect.left), Math.round(rect.top), Math.round(rect.width), Math.round(rect.height)] : null,
     // 画質の切り替わりも「変化」として送る。ここに入れないと、他が全部同じ間は
     // 送信が抑制され、アプリ側が古い画質のまま縮める窓ができる。
-    size: payload.videoSize ? [payload.videoSize.width, payload.videoSize.height] : null
+    size: payload.videoSize ? [payload.videoSize.width, payload.videoSize.height] : null,
+    playing: payload.playing
   })
 }
 
@@ -238,6 +240,7 @@ function normalizePortMessage(msg) {
     }
   }
   if (msg.type === 'post-capture') return { type: 'post-capture', immediate: msg.immediate === true }
+  if (msg.type === 'replay-frames') return { type: 'replay-frames', active: msg.active === true }
   if (msg.type === 'notice') {
     const level = ['info', 'success', 'warning', 'error'].includes(msg.level) ? msg.level : 'info'
     const message = typeof msg.message === 'string' ? msg.message.slice(0, MAX_NOTICE_MESSAGE_LENGTH) : ''
@@ -356,6 +359,9 @@ function connectPort() {
       stopFrameReporting()
       hideArmingOverlay()
       scheduleRestorePlayerUI(safeMsg.immediate)
+    } else if (safeMsg.type === 'replay-frames') {
+      if (safeMsg.active) startFrameReporting()
+      else stopFrameReporting()
     } else if (safeMsg.type === 'notice') {
       showShioriNotice(safeMsg.level, safeMsg.message, safeMsg.pending)
       // 出したことをアプリへ返す。**返らなかった知らせはアプリの画面に回る**（別のタブを見ていた等）。

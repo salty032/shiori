@@ -454,6 +454,12 @@ export const ja = {
   'clip.notifyOnFinish': '録画完了時に通知する',
   'clip.hotkeyLabel': '録画ホットキー',
   'clip.hotkeyTroubleshoot': '効かないときは、ほかのアプリ（NVIDIA App などの録画ソフト）が同じキーを使っているかもしれません。別のキーにしてください。',
+  'replay.section': 'リプレイバッファ',
+  'replay.enable': '直前の映像を遡って保存できるようにする',
+  'replay.enableHint': '対応サイトで動画を再生している間だけ裏で記録します（一時停止や別タブでは自動停止）。プレイヤーのUIが出ている間はその状態も写ります。',
+  'replay.secondsLabel': '遡る秒数',
+  'replay.secondsOption': '{sec}秒',
+  'replay.hotkeyLabel': 'リプレイ保存ホットキー',
 
   // ── 動画の編集（範囲の切り出し・音声） ──
   'video.trim': '動画を編集',

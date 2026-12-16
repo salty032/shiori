@@ -100,6 +100,8 @@ function toSettingsPatch(patch: Partial<Settings>): SettingsPatch {
   if (patch.clipMaxSeconds !== undefined) out.clipMaxSeconds = patch.clipMaxSeconds
   if (patch.clipNotify !== undefined) out.clipNotify = patch.clipNotify
   if (patch.captureNotify !== undefined) out.captureNotify = patch.captureNotify
+  if (patch.replayEnabled !== undefined) out.replayEnabled = patch.replayEnabled
+  if (patch.replaySeconds !== undefined) out.replaySeconds = patch.replaySeconds
   if (patch.lowMemoryMode !== undefined) out.lowMemoryMode = patch.lowMemoryMode
   if (patch.showAiTags !== undefined) out.showAiTags = patch.showAiTags
   if (patch.theme !== undefined) out.theme = patch.theme
@@ -285,6 +287,7 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
     },
     setCaptureHotkey: (hotkey: string) => commands.setCaptureHotkey(hotkey),
     setClipHotkey: (hotkey: string) => commands.setClipHotkey(hotkey),
+    setReplayHotkey: (hotkey: string) => commands.setReplayHotkey(hotkey),
     getStorageInfo: () => commands.getStorageInfo(),
     getAppVersion: async () => boot.appVersion,
     getExtensionPath: () => commands.getExtensionPath(),

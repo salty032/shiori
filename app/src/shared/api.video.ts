@@ -134,6 +134,7 @@ export interface ClipFrames {
 
 export interface VideoApi {
   setClipHotkey: (hotkey: string) => Promise<boolean>
+  setReplayHotkey?: (hotkey: string) => Promise<boolean>
   getClipFrames: (imageId: number) => Promise<ClipFrames>
   getTimelineStrip: (imageId: number, count: number) => Promise<string | null>
   trimVideo: (imageId: number, inSec: number, outSec: number, removeAudio: boolean) => Promise<TrimVideoResult>

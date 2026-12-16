@@ -27,6 +27,7 @@ type Props = {
   onToggleStartup: () => void
   onUpdateCaptureHotkey: (hotkey: string) => Promise<boolean>
   onUpdateClipHotkey: (hotkey: string) => Promise<boolean>
+  onUpdateReplayHotkey?: (hotkey: string) => Promise<boolean>
   onUpdateSetting: UpdateSetting
   onTaggerDownload: () => void
   onTaggerCancelDownload: () => void
@@ -62,9 +63,10 @@ export function ToggleSwitch({ checked, onChange }: { checked: boolean; onChange
 
 export default function SettingsModal(p: Props) {
   const { t } = useT()
-  // ホットキーの欄（キャプチャ・録画）がキーを待っているか。待っている間は Escape で設定画面を閉じない。
+  // ホットキーの欄（キャプチャ・録画・リプレイ）がキーを待っているか。待っている間は Escape で設定画面を閉じない。
   const [captureKeyWaiting, setCaptureKeyWaiting] = useState(false)
   const [clipKeyWaiting, setClipKeyWaiting] = useState(false)
+  const [replayKeyWaiting, setReplayKeyWaiting] = useState(false)
   // 受信が途絶えたら「未受信」に戻す判定は初回の案内と共通（useExtensionConnected.ts）。
   const extensionConnected = useExtensionConnected(p.extensionStatus)
   // 自動アップデートが適用されたかをいつでも確認できるよう、情報タブにバージョンを表示する
@@ -89,7 +91,7 @@ export default function SettingsModal(p: Props) {
   const extensionVersionMismatch = extensionConnected && p.extensionStatus?.data.versionMismatch === true
 
   // Escape で閉じるのは、ホットキーの欄がキーを待っていないときだけ（待っている間の Escape は入力の取り消し）。
-  const keyWaitingRef = useLatestRef(captureKeyWaiting || clipKeyWaiting)
+  const keyWaitingRef = useLatestRef(captureKeyWaiting || clipKeyWaiting || replayKeyWaiting)
   const modal = useModal(p.onClose, { canClose: () => !keyWaitingRef.current })
   const closeSettings = (): void => modal.close()
 
@@ -229,6 +231,38 @@ export default function SettingsModal(p: Props) {
                   <HotkeyField label={t('clip.hotkeyLabel')} value={p.settings.clipHotkey}
                     onCommit={p.onUpdateClipHotkey} onCapturingChange={setClipKeyWaiting} />
                   <div style={s.hint}>{t('clip.hotkeyTroubleshoot')}</div>
+                </div>
+                <div style={s.group}>
+                  <div style={s.section}>{t('replay.section')}</div>
+                  <div style={s.toggleRow}>
+                    <div style={s.cardText}>
+                      <span style={s.label}>{t('replay.enable')}</span>
+                      <span style={s.hint}>{t('replay.enableHint')}</span>
+                    </div>
+                    <ToggleSwitch checked={p.settings.replayEnabled ?? false} onChange={(v) => p.onUpdateSetting('replayEnabled', v)} />
+                  </div>
+                  {(p.settings.replayEnabled ?? false) && (
+                    <>
+                      <div style={s.row}>
+                        <span style={s.label}>{t('replay.secondsLabel')}</span>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: space.x4 }}>
+                          {([5, 10, 15, 20, 30] as const).map((sec) => {
+                            const active = (p.settings.replaySeconds ?? 10) === sec
+                            return (
+                              <button key={sec} onClick={() => p.onUpdateSetting('replaySeconds', sec)} data-current={active ? 'true' : undefined}
+                                style={{ ...s.sizeBtn, background: active ? 'var(--bg-surface-hover)' : 'transparent', color: active ? 'var(--accent-text)' : 'var(--text-secondary)', borderColor: active ? 'var(--accent)' : 'var(--border-default)' }}>
+                                {t('replay.secondsOption', { sec: String(sec) })}
+                              </button>
+                            )
+                          })}
+                        </div>
+                      </div>
+                      {p.onUpdateReplayHotkey && (
+                        <HotkeyField label={t('replay.hotkeyLabel')} value={p.settings.replayHotkey ?? 'Alt+R'}
+                          onCommit={p.onUpdateReplayHotkey} onCapturingChange={setReplayKeyWaiting} />
+                      )}
+                    </>
+                  )}
                 </div>
                 <div style={s.group}>
                   <div style={s.section}>{t('settings.notifications')}</div>

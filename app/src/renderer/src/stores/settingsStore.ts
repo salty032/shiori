@@ -24,6 +24,7 @@ type SettingsStoreState = {
   applyCaptureHotkey: (hotkey: string) => Promise<boolean>
   // 録画ホットキーも同じ（登録できたときだけ画面へ反映する）。
   applyClipHotkey: (hotkey: string) => Promise<boolean>
+  applyReplayHotkey: (hotkey: string) => Promise<boolean>
 }
 
 export const useSettingsStore = create<SettingsStoreState>((set, get) => ({
@@ -68,6 +69,12 @@ export const useSettingsStore = create<SettingsStoreState>((set, get) => ({
   applyClipHotkey: async (hotkey) => {
     const ok = await window.api.setClipHotkey(hotkey)
     if (ok) set((s) => ({ settings: { ...s.settings, clipHotkey: hotkey } }))
+    return ok
+  },
+
+  applyReplayHotkey: async (hotkey) => {
+    const ok = await (window.api.setReplayHotkey?.(hotkey) ?? Promise.resolve(false))
+    if (ok) set((s) => ({ settings: { ...s.settings, replayHotkey: hotkey } }))
     return ok
   },
 }))

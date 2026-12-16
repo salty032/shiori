@@ -27,7 +27,7 @@ export type ExtensionMessage =
   // frameDurMs は素材のコマ間隔（ミリ秒）。ページ側が再生中ずっと実測している値で、
   // **録画開始前に素材の fps を知る唯一の経路**（コマ通知は録画中しか流れない）。
   // 測れていなければ null。旧版の拡張は送ってこないので、その場合も null になる。
-  | { type: 'timecode'; currentTime: number | null; title: string; url: string | null; focused: boolean; requestId?: string; windowLeft: number; windowTop: number; windowWidth: number; windowHeight: number; innerWidth: number; innerHeight: number; devicePixelRatio: number; videoRect: VideoRect | null; videoSize: VideoSize | null; fullscreen: boolean; frameDurMs: number | null; version?: string }
+  | { type: 'timecode'; currentTime: number | null; title: string; url: string | null; focused: boolean; requestId?: string; windowLeft: number; windowTop: number; windowWidth: number; windowHeight: number; innerWidth: number; innerHeight: number; devicePixelRatio: number; videoRect: VideoRect | null; videoSize: VideoSize | null; fullscreen: boolean; playing?: boolean; frameDurMs: number | null; version?: string }
   | { type: 'ping' }
   // 録画中に配信ページ側から届く、素材の1コマぶんの通知。
   // mediaTime は素材自身のタイムライン上の秒、displayAt はそのコマが画面に出る epoch ミリ秒。
@@ -277,6 +277,7 @@ export function parseExtensionMessage(raw: string): ExtensionMessage | null {
     // 分からないときに縮めると本物の細かさを捨てうる。
     videoSize: safeVideoSize(msg.videoSize),
     fullscreen: msg.fullscreen === true,
+    playing: typeof msg.playing === 'boolean' ? msg.playing : undefined,
     // 未送信（旧拡張）・範囲外はここで null になる。**メッセージ全体は落とさない**——
     // これは補助情報で、無ければ従来どおりの固定ビットレートで録れればよい。
     frameDurMs: boundedNumber(msg.frameDurMs, MIN_SOURCE_FRAME_MS, MAX_SOURCE_FRAME_MS),

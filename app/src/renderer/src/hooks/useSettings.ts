@@ -18,6 +18,7 @@ export function useSettings(showToast?: ShowToast) {
   const update = useSettingsStore((s) => s.update)
   const applyCaptureHotkey = useSettingsStore((s) => s.applyCaptureHotkey)
   const applyClipHotkey = useSettingsStore((s) => s.applyClipHotkey)
+  const applyReplayHotkey = useSettingsStore((s) => s.applyReplayHotkey)
   const init = useSettingsStore((s) => s.init)
 
   const [startup, setStartup] = useState(false)
@@ -82,5 +83,6 @@ export function useSettings(showToast?: ShowToast) {
     updateSetting: ((key, value) => { void update(key, value, showToast) }) as UpdateSetting,
     updateCaptureHotkey: applyCaptureHotkey,
     updateClipHotkey: applyClipHotkey,
+    updateReplayHotkey: applyReplayHotkey,
   }
 }

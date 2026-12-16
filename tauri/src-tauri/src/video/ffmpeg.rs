@@ -250,6 +250,31 @@ pub fn build_recording_ffmpeg_args(
     args
 }
 
+/// Builds FFmpeg arguments for streaming continuous WGC BGRA frames (`pipe:0`) into a live
+/// Matroska Cluster stream on `stdout` (`pipe:1`) for the in-memory Replay Buffer.
+pub fn build_replay_ffmpeg_args(
+    encoder: RecordingEncoder,
+    bitrate_bps: u32,
+    cpu_threads: usize,
+    keyframe_interval: &str,
+    output_size: Option<(u32, u32)>,
+) -> Vec<String> {
+    let mut args = build_recording_ffmpeg_args(
+        encoder,
+        Path::new("pipe:1"),
+        bitrate_bps,
+        cpu_threads,
+        keyframe_interval,
+        output_size,
+    );
+    // Replace the trailing `pipe:1` with `-f matroska pipe:1`
+    let tail = args.pop().unwrap_or_else(|| "pipe:1".to_string());
+    args.push("-f".to_string());
+    args.push("matroska".to_string());
+    args.push(tail);
+    args
+}
+
 fn probe_hardware_encoder(ffmpeg: &Path, encoder: RecordingEncoder) -> bool {
     let mut args = vec![
         "-hide_banner".to_string(),

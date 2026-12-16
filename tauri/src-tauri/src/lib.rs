@@ -48,6 +48,7 @@ use crate::system::window::{
 };
 use crate::types::Lang;
 use crate::video::recorder::{recheck_marked_clips, VideoRecorder};
+use crate::video::replay::ReplayManager;
 use crate::video::trim::TrimCoordinator;
 
 pub fn specta_builder() -> Builder<tauri::Wry> {
@@ -75,6 +76,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::set_settings,
         commands::set_capture_hotkey,
         commands::set_clip_hotkey,
+        commands::set_replay_hotkey,
         commands::get_ws_port,
         commands::get_extension_path,
         commands::show_extension_folder,
@@ -362,6 +364,7 @@ pub fn run() {
     let bridge = ExtensionBridge::new(hub.clone(), bundled_ext_ver);
     let capture = CaptureCoordinator::default();
     let recorder = VideoRecorder::default();
+    let replay = ReplayManager::default();
     let hotkeys = HotkeyRegistry::default();
     let busy = BusyTasks::default();
     let updater = AutoUpdater::default();
@@ -374,6 +377,7 @@ pub fn run() {
         bridge: bridge.clone(),
         capture,
         recorder: recorder.clone(),
+        replay: replay.clone(),
         trim: TrimCoordinator::default(),
         hotkeys: hotkeys.clone(),
         busy,
@@ -457,6 +461,19 @@ pub fn run() {
                 app.handle(),
                 &initial_settings.clip_hotkey,
                 initial_settings.language,
+            );
+            if initial_settings.replay_enabled {
+                hotkeys.register_replay_startup(
+                    app.handle(),
+                    &initial_settings.replay_hotkey,
+                    initial_settings.language,
+                );
+            }
+            replay.start_watcher(
+                app.handle().clone(),
+                settings.clone(),
+                bridge.clone(),
+                ffmpeg_path.clone(),
             );
 
             // Background thumbnail migration + missing thumbnail backfill (matches bootstrap.ts:150-152)

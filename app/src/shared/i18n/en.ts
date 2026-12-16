@@ -395,6 +395,12 @@ export const en: Record<keyof typeof ja, string> = {
   'clip.notifyOnFinish': 'Notify when a recording finishes',
   'clip.hotkeyLabel': 'Recording hotkey',
   'clip.hotkeyTroubleshoot': 'If it does not work, another app (a recording tool such as the NVIDIA App) may be using the same key. Pick a different key.',
+  'replay.section': 'Replay buffer',
+  'replay.enable': 'Keep a rolling buffer to save past seconds',
+  'replay.enableHint': 'Records in memory only while a supported video is playing (stops automatically when paused or away). Visible player UI is captured as shown.',
+  'replay.secondsLabel': 'Buffer length',
+  'replay.secondsOption': '{sec}s',
+  'replay.hotkeyLabel': 'Save replay hotkey',
 
   // ── Video editing (cut range, audio) ──
   'video.trim': 'Edit video',

@@ -18,6 +18,9 @@ export const SETTINGS_DEFAULTS: Settings = {
   clipMaxSeconds: 30,
   clipNotify: true,
   captureNotify: true,
+  replayEnabled: false,
+  replaySeconds: 10,
+  replayHotkey: 'Alt+R',
   // 既定は従来どおり常駐させる。開くたびに読み込み直す代償は、選んだ人にだけ払わせる。
   lowMemoryMode: false,
   allowedExtensionIds: [],
