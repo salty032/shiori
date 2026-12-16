@@ -143,7 +143,7 @@ export default function PinWindow({ imageId, httpPort }: PinWindowProps) {
         style={{
           width: '100%',
           height: '100%',
-          objectFit: 'contain',
+          objectFit: 'cover',
           display: 'block',
           pointerEvents: 'none',
           transform: `translate(${pan.x}px, ${pan.y}px) scale(${flipped ? -zoom : zoom}, ${zoom})`,

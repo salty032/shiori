@@ -844,13 +844,20 @@ pub async fn open_pin_window(
     if row.media_type == Some(crate::types::MediaType::Video) {
         return Err("Only still images can be pinned".to_string());
     }
+    let (width, height) = match (row.width, row.height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => (Some(w), Some(h)),
+        _ => match image::image_dimensions(&row.filepath) {
+            Ok((w, h)) if w > 0 && h > 0 => (Some(w as i32), Some(h as i32)),
+            _ => (None, None),
+        },
+    };
     crate::system::window::open_pin_window(
         &app,
         http_port,
         id,
         row.title.as_deref(),
-        row.width,
-        row.height,
+        width,
+        height,
     )
 }
 
