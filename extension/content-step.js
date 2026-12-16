@@ -492,7 +492,6 @@ function showStepReadout(video) {
         font: 600 15px/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
         white-space: nowrap;
       }
-      .pending { color: #7dd3fc; font-size: 13px; }
       .note { color: #fbbf24; font-size: 12px; font-family: system-ui, sans-serif; }
     `
     const box = document.createElement('div')
@@ -512,12 +511,6 @@ function showStepReadout(video) {
     const time = document.createElement('span')
     time.textContent = formatMediaTime(confirmedFrameTime)
     box.append(time)
-    if (pendingSteps !== 0) {
-      const pending = document.createElement('span')
-      pending.className = 'pending'
-      pending.textContent = `${pendingSteps > 0 ? '+' : ''}${pendingSteps}`
-      box.append(pending)
-    }
     if (note) {
       const noteEl = document.createElement('span')
       noteEl.className = 'note'
