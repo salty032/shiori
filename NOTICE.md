@@ -30,7 +30,7 @@ Shiori は動画クリップの録画後トリミング・サムネイル生成�
   標準フィルタのみで、いずれも LGPL ビルドに含まれます。
   **mp4 での書き出しに使う H.264 エンコーダは、GPL の `libx264` ではなく
   `libopenh264`（Cisco Systems 製・BSD-2-Clause）です。**
-- 用途: 録画クリップのトリミング・サムネイル生成・タイムラインストリップ生成・尺およびフレーム時刻の取得・
+- 用途: 録画クリップのリアルタイム VP8 エンコード・トリミング・サムネイル生成・タイムラインストリップ生成・尺およびフレーム時刻の取得・
   撮り逃し検証用のフレーム署名・書き出し時の H.264 変換
 - 呼び出し形態: アプリ本体とは**リンクせず、独立した実行ファイルを子プロセスとして起動**して利用します。
   バイナリは**改変せず**そのまま同梱・再配布します。
@@ -43,22 +43,22 @@ Shiori は動画クリップの録画後トリミング・サムネイル生成�
 
 ---
 
-## 主要な npm 依存パッケージ
+## 主要な依存ライブラリ（Tauri / Rust / npm）
 
-| パッケージ | ライセンス | 用途 |
+| パッケージ / クレート | ライセンス | 用途 |
 |---|---|---|
-| Electron | MIT | アプリケーション基盤 |
+| Tauri v2 | MIT / Apache-2.0 | アプリケーション基盤 |
 | React / React DOM | MIT | UI |
 | zustand | MIT | 状態管理 |
-| better-sqlite3 | MIT | メタデータDB |
-| onnxruntime-node | MIT | ONNX 推論ランタイム |
-| ws | MIT | WebSocket サーバー |
-| screenshot-desktop | MIT | スクリーンショット取得 |
-| fix-webm-duration | MIT | 録画 WebM の尺メタデータ補正 |
 | @tanstack/react-virtual | MIT | 仮想スクロール |
-| electron-updater | MIT | 自動更新 |
+| rusqlite (bundled SQLite) | MIT / Public Domain | メタデータDB |
+| ort (ONNX Runtime) | MIT / Apache-2.0 | ローカル ONNX 推論ランタイム |
+| windows-capture / windows-rs | MIT / Apache-2.0 | Win32 画面キャプチャ・WASAPI・シェル連携 |
+| tokio / tokio-tungstenite | MIT | 非同期ランタイム・WebSocket サーバー |
+| image | MIT / Apache-2.0 | 画像デコード・サムネイル・PNG 生成 |
+| reqwest | MIT / Apache-2.0 | モデル取得・更新チェック |
 
-配布物には、実際にインストールされた本番用 npm 依存パッケージからビルド時に自動生成する
+配布物には、ビルド時に `package-lock.json` と `Cargo.lock` から自動生成する
 `THIRD-PARTY-LICENSES.txt` を同梱します。
 
 ---

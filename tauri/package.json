@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
-    "build": "node scripts/stage-vc-redist.mjs && tsc --noEmit && vite build",
+    "build": "node scripts/stage-vc-redist.mjs && node scripts/build-third-party-licenses.mjs && tsc --noEmit && vite build",
     "test:parity": "npx --prefix ../app vitest run --config ../tauri/vitest.config.ts",
     "verify": "npm run build && cargo test --offline --manifest-path src-tauri/Cargo.toml && cargo build --offline --manifest-path src-tauri/Cargo.toml --features parity-probe --bin parity_probe && npm run test:parity",
     "tauri": "tauri",

@@ -10,6 +10,7 @@ LangString SHIORI_CAPTURE_ROOT_IN_INSTALL_DIR 1033 "Captures or recordings are s
 LangString SHIORI_CAPTURE_ROOT_IN_INSTALL_DIR 1041 "Shiori のインストール先に、キャプチャや録画が入っています。このまま更新すると消えてしまうため、更新を中止しました。$\r$\n$\r$\n設定 > データ で、保存先を別のフォルダに変更してください。変更するときに『移動する』を選ぶと、インストール先のキャプチャや録画も新しい保存先へ移ります。そのあと、もう一度更新してください。"
 
 !ifndef BUILD_UNINSTALLER
+!include "FileFunc.nsh"
 !define SHIORI_LEGACY_UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\fc11dcfd-5d64-5cbf-b27c-f2b7456b5e1f"
 !define SHIORI_RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 
@@ -197,11 +198,24 @@ shioriLegacyCleanupDone:
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
-  ; If legacy Electron had Windows login auto-start enabled and its uninstaller removed the Run
-  ; entry, restore auto-start pointing to the newly installed Tauri shiori.exe --hidden.
-  StrCmp $shioriRestoreStartup "1" 0 shioriPostInstallDone
+  ; 1. If legacy Electron had Windows login auto-start enabled and its uninstaller removed the Run
+  ;    entry, restore auto-start pointing to the newly installed Tauri shiori.exe --hidden.
+  StrCmp $shioriRestoreStartup "1" 0 shioriPostInstallStartupDone
   WriteRegStr HKCU "${SHIORI_RUN_KEY}" "Shiori" '"$INSTDIR\shiori.exe" --hidden'
   DeleteRegValue HKCU "${SHIORI_RUN_KEY}" "com.shiori.app"
   DeleteRegValue HKCU "${SHIORI_RUN_KEY}" "electron.app.Shiori"
-shioriPostInstallDone:
+shioriPostInstallStartupDone:
+
+  ; 2. Compatibility with Electron v1.9.x electron-updater: when invoked silently with
+  ;    `/S --updated --force-run`, relaunch the newly installed Tauri shiori.exe.
+  Push $R0
+  Push $R1
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "--force-run" $R1
+  IfErrors shioriPostInstallRelaunchDone
+  Exec '"$INSTDIR\shiori.exe"'
+shioriPostInstallRelaunchDone:
+  Pop $R1
+  Pop $R0
 !macroend

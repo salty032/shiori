@@ -29,6 +29,7 @@
       "../../extension/*.json": "extension/",
       "../../extension/*.png": "extension/",
       "redist/*.dll": "./",
+      "redist/THIRD-PARTY-LICENSES.txt": "THIRD-PARTY-LICENSES.txt",
       "../../LICENSE": "LICENSE.txt",
       "../../NOTICE.md": "NOTICE.md"
     },
