@@ -64,6 +64,8 @@ function startFrameTracker(video) {
   let prev = null
   const onFrame = (now, meta) => {
     if (frameTrackVideo !== video || !document.contains(video)) { stopFrameTracker(); return }
+    // 次の rVFC を最初に登録する。後ろの通知処理でわずかに時間がかかっても次の合成フレームを逃さない。
+    frameTrackId = video.requestVideoFrameCallback(onFrame)
     lastFrameTime = meta.mediaTime
     lastFrameTimeEstimated = false
     confirmedFrameTime = meta.mediaTime
@@ -83,7 +85,6 @@ function startFrameTracker(video) {
       }
     }
     prev = meta.mediaTime
-    frameTrackId = video.requestVideoFrameCallback(onFrame)
   }
   frameTrackId = video.requestVideoFrameCallback(onFrame)
 }
@@ -161,43 +162,95 @@ function reportFrameGap() {
 // どの画像がこのコマかを決める（時刻だけだと、絵が切り替わる境目で隣のコマの画像を選ぶ）。
 // DRM の動画は真っ黒にしか読めないので送らない（app は時刻だけで決める）。
 let thumbCanvas = null
-function frameThumb(video) {
+let thumbCtx = null
+let thumbGray = null
+let thumbChain = Promise.resolve()
+let pendingThumbs = 0
+const MAX_PENDING_THUMBS = 8
+
+function bitmapToThumb(bmp) {
   try {
-    const frame = new VideoFrame(video)
-    try {
-      thumbCanvas ??= new OffscreenCanvas(THUMB_SIZE, THUMB_SIZE)
-      const g = thumbCanvas.getContext('2d', { willReadFrequently: true })
-      g.drawImage(frame, 0, 0, THUMB_SIZE, THUMB_SIZE)
-      const rgba = g.getImageData(0, 0, THUMB_SIZE, THUMB_SIZE).data
-      const gray = new Uint8Array(THUMB_SIZE * THUMB_SIZE)
-      let lit = 0
-      for (let i = 0; i < gray.length; i++) {
-        gray[i] = Math.round(0.299 * rgba[i * 4] + 0.587 * rgba[i * 4 + 1] + 0.114 * rgba[i * 4 + 2])
-        if (gray[i] > 8) lit++
-      }
-      if (lit === 0) return null
-      return btoa(String.fromCharCode(...gray))
-    } finally {
-      frame.close()
+    thumbCanvas ??= new OffscreenCanvas(THUMB_SIZE, THUMB_SIZE)
+    thumbCtx ??= thumbCanvas.getContext('2d', { willReadFrequently: true })
+    if (!thumbCtx) return null
+    thumbGray ??= new Uint8Array(THUMB_SIZE * THUMB_SIZE)
+    thumbCtx.drawImage(bmp, 0, 0, THUMB_SIZE, THUMB_SIZE)
+    const rgba = thumbCtx.getImageData(0, 0, THUMB_SIZE, THUMB_SIZE).data
+    let lit = 0
+    for (let i = 0; i < thumbGray.length; i++) {
+      const o = i * 4
+      const v = Math.round(0.299 * rgba[o] + 0.587 * rgba[o + 1] + 0.114 * rgba[o + 2])
+      thumbGray[i] = v
+      if (v > 8) lit++
     }
+    if (lit === 0) return null
+    return btoa(String.fromCharCode(...thumbGray))
   } catch {
     return null
   }
 }
-function reportFrame(now, meta, video) {
-  if (!reportingFrames || !port) return
-  const display = Number.isFinite(meta.expectedDisplayTime) ? meta.expectedDisplayTime : now
+
+function postFrameMsg(msg) {
+  if (!port) return
   try {
-    const msg = { type: 'frame', mediaTime: meta.mediaTime, displayAt: epochBase + display }
-    const thumb = frameThumb(video)
-    if (thumb) msg.thumb = thumb
-    if (Number.isFinite(meta.presentedFrames)) msg.presentedFrames = meta.presentedFrames
-    // 表示予定の時刻（expectedDisplayTime）は 60Hz の画面で書き換えの刻みと合わなかった。どの時刻が
-    // 実際に画面へ出た時刻に近いかを比べるため、合成へ回した時刻とコールバックの時刻も送る（診断用）。
-    if (Number.isFinite(meta.presentationTime)) msg.presentedAt = epochBase + meta.presentationTime
-    if (Number.isFinite(now)) msg.calledAt = epochBase + now
     port.postMessage(msg)
   } catch {
     reportingFrames = false   // 拡張コンテキスト無効化。次の録画で張り直る
   }
+}
+
+function reportFrame(now, meta, video) {
+  if (!reportingFrames || !port) return
+  const display = Number.isFinite(meta.expectedDisplayTime) ? meta.expectedDisplayTime : now
+  const msg = { type: 'frame', mediaTime: meta.mediaTime, displayAt: epochBase + display }
+  if (Number.isFinite(meta.presentedFrames)) msg.presentedFrames = meta.presentedFrames
+  // 表示予定の時刻（expectedDisplayTime）は 60Hz の画面で書き換えの刻みと合わなかった。どの時刻が
+  // 実際に画面へ出た時刻に近いかを比べるため、合成へ回した時刻とコールバックの時刻も送る（診断用）。
+  if (Number.isFinite(meta.presentationTime)) msg.presentedAt = epochBase + meta.presentationTime
+  if (Number.isFinite(now)) msg.calledAt = epochBase + now
+
+  // 60fps 再生中にメインスレッドで同期 drawImage + getImageData を行うと rVFC コールバック自体が
+  // 飛ぶ（unreported_frames）。VideoFrame のゼロコピー参照だけ即時取得し、32x32 縮小は
+  // createImageBitmap で裏スレッドへ逃がして、送信順だけ Promise チェーンで FIFO 維持する。
+  let vf = null
+  if (pendingThumbs < MAX_PENDING_THUMBS && typeof VideoFrame === 'function' && typeof createImageBitmap === 'function') {
+    try {
+      vf = new VideoFrame(video)
+    } catch {
+      vf = null
+    }
+  }
+
+  if (!vf) {
+    thumbChain = thumbChain.then(() => postFrameMsg(msg))
+    return
+  }
+
+  pendingThumbs++
+  const bmpPromise = createImageBitmap(vf, {
+    resizeWidth: THUMB_SIZE,
+    resizeHeight: THUMB_SIZE,
+    resizeQuality: 'low',
+  })
+    .catch(() => null)
+    .finally(() => {
+      try { vf.close() } catch {}
+    })
+
+  thumbChain = thumbChain.then(async () => {
+    try {
+      const bmp = await bmpPromise
+      if (bmp) {
+        try {
+          const thumb = bitmapToThumb(bmp)
+          if (thumb) msg.thumb = thumb
+        } finally {
+          try { bmp.close() } catch {}
+        }
+      }
+    } finally {
+      pendingThumbs = Math.max(0, pendingThumbs - 1)
+    }
+    postFrameMsg(msg)
+  })
 }
