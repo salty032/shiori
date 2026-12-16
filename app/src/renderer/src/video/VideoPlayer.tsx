@@ -247,8 +247,9 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
       warmAround(row, dir)
       return true
     }
-    // キャッシュ未ヒット: 古い重ね合わせ絵は即座に引っ込め、別のコマの絵を見せない。
-    hideManualOverlay()
+    // キャッシュ未ヒット: 裏の <video> がまだ古いコマにいる状態で先に <canvas> を消すと
+    // 一瞬だけ何コマも前の絵へ巻き戻ってガクつくため、シーク完了（handleSeeked）までは
+    // 今の絵を残し、着地した瞬間に <video> へ切り替える。
     clearSyncTimer()
     pendingVideoSyncRef.current = null
     if (v.seeking) {
@@ -408,10 +409,11 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
         }
         return
       }
-      const wasDebouncedOverlay = overlayRowRef.current !== null && pendingVideoSyncRef.current === null
-      if (wasDebouncedOverlay) {
+      // キャッシュ未ヒットのシークが着地したら、重ね合わせを外して最新の <video> を表に出す。
+      if (overlayRowRef.current !== null && overlayRowRef.current !== landedRow && pendingVideoSyncRef.current === null) {
         hideManualOverlay()
       }
+      const wasDebouncedOverlay = overlayRowRef.current !== null && pendingVideoSyncRef.current === null
       if (!wasDebouncedOverlay && pendingScrubRef.current === null && pendingVideoSyncRef.current === null) {
         warmAround(currentFrameIdx(), lastStepDirRef.current)
       }
@@ -715,7 +717,7 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
         {/* コマ再生・手動コマ送りキャッシュで先に作った絵を重ねる。クリックは下の映像へ通す。 */}
         <canvas
           ref={frameOverlayRef}
-          style={{ position: 'absolute', pointerEvents: 'none', objectFit: 'contain' }}
+          style={{ position: 'absolute', pointerEvents: 'none' }}
         />
         {/* コマ表示は**止まっている間だけ**出す。
             コマ番号も「撮り逃し / 要注意」も 1 コマを見定めるための情報で、再生中は毎フレーム

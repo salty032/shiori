@@ -128,7 +128,7 @@ pub fn attach_close_handler(win: &WebviewWindow, app: AppHandle) {
 /// Builds the Shiori `"main"` WebView2 window with external navigation/new-window guards
 /// and close-to-tray / low-memory handlers attached.
 pub fn create_main_window(app: &AppHandle, visible: bool) -> Result<WebviewWindow, String> {
-    let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
+    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
         .title("Shiori")
         .inner_size(1280.0, 800.0)
         .min_inner_size(960.0, 480.0)
@@ -146,7 +146,12 @@ pub fn create_main_window(app: &AppHandle, visible: bool) -> Result<WebviewWindo
         .on_new_window(|url, _| {
             let _ = open_external_url(url.as_str());
             tauri::webview::NewWindowResponse::Deny
-        })
+        });
+    // Prevent Windows 11 / NVIDIA DirectComposition MPO video-overlay promotion/demotion
+    // from jolting `<video>` vertically when controls or the frame-step `<canvas>` overlay appear.
+    #[cfg(windows)]
+    let builder = builder.additional_browser_args("--disable-direct-composition-video-overlays");
+    let win = builder
         .build()
         .map_err(|e| format!("Failed to create main window: {e}"))?;
     attach_close_handler(&win, app.clone());

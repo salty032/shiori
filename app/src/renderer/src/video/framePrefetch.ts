@@ -186,13 +186,16 @@ export class FramePrefetcher {
   private async capture(v: HTMLVideoElement, row: number): Promise<ImageBitmap | null> {
     const target = this.targetOf(row)
     const limit = isFinite(v.duration) ? v.duration : Number.MAX_SAFE_INTEGER
-    const seeked = new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => { v.removeEventListener('seeked', done); resolve(false) }, CAPTURE_TIMEOUT_MS)
-      function done(): void { clearTimeout(timer); resolve(true) }
-      v.addEventListener('seeked', done, { once: true })
-    })
-    v.currentTime = Math.max(0, Math.min(target, limit))
-    if (!(await seeked)) return null
+    const clamped = Math.max(0, Math.min(target, limit))
+    if (Math.abs(v.currentTime - clamped) > 1e-6) {
+      const seeked = new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => { v.removeEventListener('seeked', done); resolve(false) }, CAPTURE_TIMEOUT_MS)
+        function done(): void { clearTimeout(timer); resolve(true) }
+        v.addEventListener('seeked', done, { once: true })
+      })
+      v.currentTime = clamped
+      if (!(await seeked)) return null
+    }
     try {
       return await createImageBitmap(v)
     } catch (err) {
@@ -287,22 +290,61 @@ export function rowsAround(row: number, total: number, dir: number, budget: numb
   return out
 }
 
-/** 先読み重ね合わせ用 <canvas> の位置・大きさ・拡大変換を <video> に一致させる。 */
+/**
+ * 先読み重ね合わせ用 <canvas> の位置・大きさ・拡大変換を <video> の実描画矩形に一致させる。
+ * <canvas> の CSS object-fit: contain は環境によって縦位置がずれることがあるため、
+ * <video> の表示枠と実解像度から contain 後の実描画矩形を直接計算して配置する。
+ */
 export function syncFrameOverlayGeometry(canvas: HTMLCanvasElement, video: HTMLVideoElement): void {
   const st = canvas.style
-  st.left = `${video.offsetLeft}px`
-  st.top = `${video.offsetTop}px`
-  st.width = `${video.offsetWidth}px`
-  st.height = `${video.offsetHeight}px`
+  const hasTransform = Boolean(video.style.transform)
+  const parent = video.offsetParent as HTMLElement | null
+  let baseLeft = video.offsetLeft
+  let baseTop = video.offsetTop
+  let boxW = video.offsetWidth
+  let boxH = video.offsetHeight
+  if (!hasTransform && parent) {
+    const vRect = video.getBoundingClientRect()
+    const pRect = parent.getBoundingClientRect()
+    if (vRect.width > 0 && vRect.height > 0) {
+      baseLeft = vRect.left - pRect.left
+      baseTop = vRect.top - pRect.top
+      boxW = vRect.width
+      boxH = vRect.height
+    }
+  }
+  const natW = video.videoWidth || canvas.width
+  const natH = video.videoHeight || canvas.height
+  let drawW = boxW
+  let drawH = boxH
+  if (natW > 0 && natH > 0 && boxW > 0 && boxH > 0) {
+    if (natW / natH > boxW / boxH) {
+      drawW = boxW
+      drawH = (boxW * natH) / natW
+    } else {
+      drawH = boxH
+      drawW = (boxH * natW) / natH
+    }
+  }
+  st.left = `${baseLeft + (boxW - drawW) / 2}px`
+  st.top = `${baseTop + (boxH - drawH) / 2}px`
+  st.width = `${drawW}px`
+  st.height = `${drawH}px`
   st.transform = video.style.transform
-  st.transformOrigin = video.style.transformOrigin
+  st.transformOrigin = video.style.transformOrigin || 'center'
 }
 
 /** キャッシュ済みの絵を <video> の真上へ重ねて即座に映す。 */
 export function drawFrameOverlay(canvas: HTMLCanvasElement, video: HTMLVideoElement, bitmap: ImageBitmap): void {
-  if (canvas.width !== bitmap.width) canvas.width = bitmap.width
-  if (canvas.height !== bitmap.height) canvas.height = bitmap.height
-  canvas.getContext('2d')?.drawImage(bitmap, 0, 0)
+  const targetW = video.videoWidth || bitmap.width
+  const targetH = video.videoHeight || bitmap.height
+  if (canvas.width !== targetW) canvas.width = targetW
+  if (canvas.height !== targetH) canvas.height = targetH
+  const ctx = canvas.getContext('2d')
+  if (ctx) {
+    ctx.clearRect(0, 0, targetW, targetH)
+    ctx.drawImage(bitmap, 0, 0, targetW, targetH)
+  }
   syncFrameOverlayGeometry(canvas, video)
   canvas.style.visibility = 'visible'
 }
