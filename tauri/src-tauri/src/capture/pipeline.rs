@@ -11,6 +11,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::browser::bridge::{BrowserWindowRect, ExtensionBridge};
 use crate::browser::ws_server::{AppToExtensionMessage, VideoRect, VideoSize};
+use crate::capture::tagger::spawn_auto_tag;
 use crate::capture::thumb::{create_image_thumb, thumb_path_for};
 use crate::capture::unscale::{unscale_bilinear, UNSCALE_MAX_RESIDUAL};
 use crate::db::ShioriDb;
@@ -347,7 +348,7 @@ impl CaptureCoordinator {
         let app_clone = app.clone();
         let notify_saved = settings.capture_notify;
 
-        let save_res = tauri::async_runtime::spawn_blocking(move || -> Result<(i64, PathBuf), String> {
+        let save_res = tauri::async_runtime::spawn_blocking(move || -> Result<(i64, PathBuf, PathBuf), String> {
             let cropped_bgra = crop_bgra(&captured.bgra, captured.width, crop);
             if is_likely_black_frame(&cropped_bgra, crop.w, crop.h) {
                 let should_warn = coord_clone
@@ -423,7 +424,14 @@ impl CaptureCoordinator {
                 "image",
                 thumb_str.as_deref(),
             ) {
-                Ok(id) => Ok((id, filepath)),
+                Ok(id) => {
+                    let tag_target = if thumb_ok {
+                        thumb_path
+                    } else {
+                        filepath.clone()
+                    };
+                    Ok((id, filepath, tag_target))
+                }
                 Err(err) => {
                     let _ = std::fs::remove_file(&filepath);
                     if thumb_ok {
@@ -436,7 +444,7 @@ impl CaptureCoordinator {
         .await;
 
         match save_res {
-            Ok(Ok((id, filepath))) => {
+            Ok(Ok((id, filepath, tag_target))) => {
                 let _ = app.emit(
                     "shiori://capture",
                     CaptureDoneEvent {
@@ -444,6 +452,16 @@ impl CaptureCoordinator {
                         image_path: filepath.to_string_lossy().to_string(),
                     },
                 );
+                if let Some(state) = app.try_state::<crate::commands::AppState>() {
+                    spawn_auto_tag(
+                        app.clone(),
+                        db.clone(),
+                        state.tagger.clone(),
+                        id,
+                        tag_target,
+                        true,
+                    );
+                }
                 if notify_saved {
                     bridge.send_browser_notice(
                         "success",

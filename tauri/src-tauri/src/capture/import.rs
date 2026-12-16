@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 
 use crate::capture::pipeline::CaptureDoneEvent;
+use crate::capture::tagger::{spawn_auto_tag, TaggerService};
 use crate::capture::thumb::{create_image_thumb, extract_video_thumb, thumb_path_for};
 use crate::db::ShioriDb;
 use crate::system::busy::{BusyTaskKind, BusyTasks};
@@ -87,6 +88,7 @@ pub fn run_clipboard_paste(
     app: &AppHandle,
     db: &ShioriDb,
     settings_store: &SettingsStore,
+    tagger: &TaggerService,
 ) -> ClipboardPasteResult {
     let Some((png_bytes, width, height)) = read_clipboard_image_png() else {
         return ClipboardPasteResult {
@@ -146,6 +148,8 @@ pub fn run_clipboard_paste(
                     image_path: dest_file.to_string_lossy().to_string(),
                 },
             );
+            let tag_target = if thumb_ok { thumb_file } else { dest_file };
+            spawn_auto_tag(app.clone(), db.clone(), tagger.clone(), id, tag_target, false);
             ClipboardPasteResult {
                 ok: true,
                 id: Some(JsInt(id)),
@@ -189,6 +193,7 @@ pub fn run_clipboard_copy_image(
 }
 
 /// Imports local files or dropped folders into the Shiori library (`app/src/main/ipc/ipc-import.ts`).
+#[allow(clippy::too_many_arguments)]
 pub fn run_import_files(
     app: &AppHandle,
     db: &ShioriDb,
@@ -196,6 +201,7 @@ pub fn run_import_files(
     ffmpeg_path: &Path,
     busy: &BusyTasks,
     task: &ExclusiveTask,
+    tagger: &TaggerService,
     file_paths: Vec<String>,
 ) -> ImportFilesResult {
     let Some(_run) = task.try_begin(Some((busy, BusyTaskKind::Import))) else {
@@ -339,6 +345,10 @@ pub fn run_import_files(
                         image_path: dest_file.to_string_lossy().to_string(),
                     },
                 );
+                if is_image {
+                    let tag_target = thumb_path_opt.unwrap_or(dest_file);
+                    spawn_auto_tag(app.clone(), db.clone(), tagger.clone(), id, tag_target, false);
+                }
                 count += 1;
             }
             Err(_) => {

@@ -12,6 +12,7 @@ use crate::capture::export::run_export_images;
 use crate::capture::import::{run_clipboard_copy_image, run_clipboard_paste, run_import_files};
 use crate::capture::pipeline::CaptureCoordinator;
 use crate::capture::share::{run_share_export, run_share_import};
+use crate::capture::tagger::{run_retag_all, TaggerService};
 use crate::capture::thumb::repair_all_thumbnails;
 use crate::db::ShioriDb;
 use crate::system::busy::{BusyTaskKind, BusyTasks};
@@ -29,7 +30,7 @@ use crate::types::{
     DragResult, ExportImagesResult, ImageListRequest, ImageQuery, ImageRow, ImageTag,
     ImageTagSource, ImageTagsEntry, ImportFilesResult, JsInt, Lang, LibraryImportMode,
     RepairThumbsResult, Settings, SettingsPatch, ShareExportResult, ShareImportResult,
-    StorageInfo, TagWithCount, TrimVideoResult,
+    StorageInfo, TagWithCount, TaggerDeleteResult, TrimVideoResult,
 };
 use crate::video::recorder::VideoRecorder;
 use crate::video::trim::{build_timeline_strip_base64, TrimCoordinator};
@@ -53,6 +54,8 @@ pub struct AppState {
     pub share_export_task: ExclusiveTask,
     pub share_import_task: ExclusiveTask,
     pub capture_move_task: ExclusiveTask,
+    pub retag_task: ExclusiveTask,
+    pub tagger: TaggerService,
 }
 
 #[cfg(windows)]
@@ -566,6 +569,7 @@ pub async fn trim_video(
     let settings = state.settings.clone();
     let ffmpeg = state.ffmpeg_path.clone();
     let busy = state.busy.clone();
+    let tagger = state.tagger.clone();
     Ok(trim
         .trim_video(
             app,
@@ -573,6 +577,7 @@ pub async fn trim_video(
             settings,
             ffmpeg,
             busy,
+            tagger,
             image_id.0,
             in_sec,
             out_sec,
@@ -670,8 +675,9 @@ pub async fn import_files(
     let ffmpeg = state.ffmpeg_path.clone();
     let busy = state.busy.clone();
     let task = state.import_task.clone();
+    let tagger = state.tagger.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        run_import_files(&app, &db, &settings, &ffmpeg, &busy, &task, paths)
+        run_import_files(&app, &db, &settings, &ffmpeg, &busy, &task, &tagger, paths)
     })
     .await
     .map_err(|e| format!("Import task failed: {e}"))
@@ -684,7 +690,8 @@ pub async fn clipboard_paste(
 ) -> Result<ClipboardPasteResult, String> {
     let db = state.db.clone();
     let settings = state.settings.clone();
-    tauri::async_runtime::spawn_blocking(move || run_clipboard_paste(&app, &db, &settings))
+    let tagger = state.tagger.clone();
+    tauri::async_runtime::spawn_blocking(move || run_clipboard_paste(&app, &db, &settings, &tagger))
         .await
         .map_err(|e| format!("Clipboard paste failed: {e}"))
 }
@@ -741,4 +748,51 @@ pub async fn move_capture_root(
 #[tauri::command]
 pub fn cancel_capture_move(state: State<'_, AppState>) {
     state.capture_move_task.cancel();
+}
+
+// ── M5: AI Auto-Tagging (WD ViT Tagger v3) ──
+
+#[tauri::command]
+pub async fn tagger_ensure(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let _busy = state.busy.begin(BusyTaskKind::ModelDownload);
+    state.tagger.ensure_model(Some(app)).await
+}
+
+#[tauri::command]
+pub fn tagger_cancel_download(state: State<'_, AppState>) {
+    state.tagger.cancel_model_download();
+}
+
+#[tauri::command]
+pub fn tagger_is_downloaded(state: State<'_, AppState>) -> bool {
+    state.tagger.is_model_downloaded()
+}
+
+#[tauri::command]
+pub async fn tagger_delete(state: State<'_, AppState>) -> Result<TaggerDeleteResult, String> {
+    state.tagger.delete_model().await;
+    let db = state.db.clone();
+    let removed_tags = tauri::async_runtime::spawn_blocking(move || db.delete_all_ai_tags())
+        .await
+        .map_err(|e| format!("Delete AI tags task failed: {e}"))??;
+    Ok(TaggerDeleteResult { removed_tags })
+}
+
+#[tauri::command]
+pub async fn tagger_retag_all(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    run_retag_all(
+        app,
+        state.db.clone(),
+        state.settings.clone(),
+        state.tagger.clone(),
+        state.busy.clone(),
+        state.retag_task.clone(),
+    )
+    .await;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn tagger_retag_cancel(state: State<'_, AppState>) {
+    state.retag_task.cancel();
 }

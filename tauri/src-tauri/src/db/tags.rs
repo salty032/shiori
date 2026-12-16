@@ -194,6 +194,64 @@ pub fn remove_tag_from_all(conn: &mut Connection, tag_name: &str) -> Result<i32,
     Ok(changes.min(i32::MAX as usize) as i32)
 }
 
+/// Inserts multiple tags for a single image in one transaction, matching `db-tags.ts` (`addTagsBulk`).
+/// Checks that the image still exists inside the same transaction so asynchronous auto-tagging
+/// never raises an FK error after a concurrent deletion, and preserves raw AI tag names verbatim
+/// (without truncating to the 64-char manual input limit).
+pub fn add_tags_bulk_for_image(
+    conn: &mut Connection,
+    image_id: i64,
+    tags_list: &[ImageTag],
+) -> Result<(), String> {
+    if tags_list.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let exists: bool = tx
+        .query_row("SELECT 1 FROM images WHERE id = ?", [image_id], |_| Ok(true))
+        .unwrap_or(false);
+    if !exists {
+        return Ok(());
+    }
+    {
+        let mut insert_tag = tx
+            .prepare("INSERT OR IGNORE INTO tags (name) VALUES (?)")
+            .map_err(|e| e.to_string())?;
+        let mut get_tag = tx
+            .prepare("SELECT id FROM tags WHERE name = ?")
+            .map_err(|e| e.to_string())?;
+        let mut upsert = tx
+            .prepare(UPSERT_IMAGE_TAG)
+            .map_err(|e| e.to_string())?;
+        for tag in tags_list {
+            let name = tag.name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            insert_tag.execute([name]).map_err(|e| e.to_string())?;
+            let tag_id: i64 = get_tag
+                .query_row([name], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            upsert
+                .execute(params![image_id, tag_id, source_str(tag.source)])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
+/// Deletes all AI-sourced image_tags across the library and prunes any resulting orphan tags,
+/// matching `app/src/main/db/db-tags.ts` (`deleteAllAiTags`). Manual tags are untouched.
+pub fn delete_all_ai_tags(conn: &mut Connection) -> Result<i32, String> {
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let changes = tx
+        .execute("DELETE FROM image_tags WHERE source = 'ai'", [])
+        .map_err(|e| e.to_string())?;
+    prune_orphan_tags(&tx)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(changes.min(i32::MAX as usize) as i32)
+}
+
 pub fn list_all_tags(conn: &Connection, include_ai: bool) -> Result<Vec<TagWithCount>, String> {
     let sql = if include_ai {
         "SELECT t.name,

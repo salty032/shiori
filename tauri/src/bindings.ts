@@ -52,6 +52,12 @@ export const commands = {
 	chooseCaptureRoot: (options?: InvokeOptions) => __TAURI_INVOKE<ChooseCaptureRootResult_Serialize>("choose_capture_root", undefined, options),
 	moveCaptureRoot: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<ChooseCaptureRootResult_Serialize>("move_capture_root", { path }, options),
 	cancelCaptureMove: (options?: InvokeOptions) => __TAURI_INVOKE<void>("cancel_capture_move", undefined, options),
+	taggerEnsure: (options?: InvokeOptions) => __TAURI_INVOKE<null>("tagger_ensure", undefined, options),
+	taggerCancelDownload: (options?: InvokeOptions) => __TAURI_INVOKE<void>("tagger_cancel_download", undefined, options),
+	taggerIsDownloaded: (options?: InvokeOptions) => __TAURI_INVOKE<boolean>("tagger_is_downloaded", undefined, options),
+	taggerDelete: (options?: InvokeOptions) => __TAURI_INVOKE<TaggerDeleteResult>("tagger_delete", undefined, options),
+	taggerRetagAll: (options?: InvokeOptions) => __TAURI_INVOKE<null>("tagger_retag_all", undefined, options),
+	taggerRetagCancel: (options?: InvokeOptions) => __TAURI_INVOKE<void>("tagger_retag_cancel", undefined, options),
 };
 
 /** Built-in Tauri events */
@@ -501,6 +507,10 @@ export type TagWithCount = {
 	name: string,
 	source: ImageTagSource,
 	count: number,
+};
+
+export type TaggerDeleteResult = {
+	removedTags: number,
 };
 
 export type Theme = "system" | "dark" | "light";

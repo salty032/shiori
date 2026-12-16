@@ -7,6 +7,7 @@ use base64::Engine as _;
 use tauri::{AppHandle, Emitter};
 
 use crate::capture::pipeline::CaptureDoneEvent;
+use crate::capture::tagger::{spawn_auto_tag, TaggerService};
 use crate::capture::thumb::{extract_video_thumb, thumb_path_for};
 use crate::db::ShioriDb;
 use crate::system::busy::{BusyTaskKind, BusyTasks};
@@ -78,6 +79,7 @@ impl TrimCoordinator {
         settings_store: SettingsStore,
         ffmpeg_path: PathBuf,
         busy: BusyTasks,
+        tagger: TaggerService,
         image_id: i64,
         in_sec: f64,
         out_sec: f64,
@@ -277,6 +279,9 @@ impl TrimCoordinator {
                 image_path: webm_out.to_string_lossy().to_string(),
             },
         );
+        if thumb_ok {
+            spawn_auto_tag(app.clone(), db.clone(), tagger, new_id, thumb_out.clone(), false);
+        }
 
         // Best-effort carry over of sliced video_frames + async post-verification
         if let Some(table) = db.get_video_frames(image_id) {

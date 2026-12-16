@@ -144,6 +144,11 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
   const onExportProgress = tauriEventChannel<{ current: number; total: number }>('shiori://export-progress')
   const onShareImportProgress = tauriEventChannel<{ current: number; total: number }>('shiori://share-import-progress')
   const onCaptureMoveProgress = tauriEventChannel<{ current: number; total: number }>('shiori://capture-move-progress')
+  const onTaggerDone = tauriEventChannel<{ imageId: number }>('shiori://tagger-done')
+  const onTaggerDownloadProgress = tauriEventChannel<number>('shiori://tagger-download-progress')
+  const onTaggerError = tauriEventChannel<string>('shiori://tagger-error')
+  const onTaggerRetagProgress = tauriEventChannel<{ current: number; total: number }>('shiori://tagger-retag-progress')
+  const onTaggerRetagDone = tauriEventChannel<{ tagged: number; canceled: boolean }>('shiori://tagger-retag-done')
   let pendingOpenSettings = boot.openSettingsOnBoot
 
   // Bridge Tauri v2 native OS file drag-drop events into App.tsx's React useFileDrop handlers
@@ -351,15 +356,25 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
     },
     onTrimProgress,
 
-    // ── M5〜M6 で順次実装する AI タガー・自動アップデート ──
+    // ── M5: AI 自動タグ付け（WD ViT Tagger v3 / ONNX Runtime） ──
+    taggerEnsure: async () => {
+      await commands.taggerEnsure()
+    },
+    taggerCancelDownload: async () => {
+      await commands.taggerCancelDownload()
+    },
+    taggerDelete: () => commands.taggerDelete(),
+    taggerIsDownloaded: () => commands.taggerIsDownloaded(),
+    taggerRetagAll: async () => {
+      await commands.taggerRetagAll()
+    },
+    taggerRetagCancel: async () => {
+      await commands.taggerRetagCancel()
+    },
+
+    // ── M6 で順次実装する自動アップデート ──
     updaterQuitAndInstall: async () => {},
     getDownloadedUpdate: async () => null,
-    taggerEnsure: async () => pendingMilestoneNotice('AI タガー', 'M5'),
-    taggerCancelDownload: async () => {},
-    taggerDelete: async () => ({ removedTags: 0 }),
-    taggerIsDownloaded: async () => false,
-    taggerRetagAll: async () => pendingMilestoneNotice('AI 再タグ付け', 'M5'),
-    taggerRetagCancel: async () => {},
 
     // ── Push チャンネル ──
     onAppNotice: notice.on,
@@ -377,11 +392,11 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
     onWhatsNew: noop.on,
     onExportProgress,
     onShareImportProgress,
-    onTaggerDone: noop.on,
-    onTaggerDownloadProgress: noop.on,
-    onTaggerError: noop.on,
-    onTaggerRetagProgress: noop.on,
-    onTaggerRetagDone: noop.on,
+    onTaggerDone,
+    onTaggerDownloadProgress,
+    onTaggerError,
+    onTaggerRetagProgress,
+    onTaggerRetagDone,
     onUpdateDownloaded: noop.on,
     onFramesVerified,
   }

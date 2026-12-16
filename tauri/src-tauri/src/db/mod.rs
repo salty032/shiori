@@ -620,10 +620,33 @@ impl ShioriDb {
     }
 
     pub fn add_tags_for_image(&self, image_id: i64, tags_list: &[ImageTag]) -> Result<(), String> {
-        for tag in tags_list {
-            self.add_tag(image_id, &tag.name, tag.source)?;
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        tags::add_tags_bulk_for_image(&mut conn, image_id, tags_list)
+    }
+
+    pub fn delete_all_ai_tags(&self) -> Result<i32, String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        tags::delete_all_ai_tags(&mut conn)
+    }
+
+    /// Lists all images without any AI tag, newest first (`app/src/main/db/db.ts` `listImagesForRetag`).
+    pub fn list_images_for_retag(&self) -> Result<Vec<(i64, String, Option<String>)>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, filepath, thumb_path FROM images
+                 WHERE id NOT IN (SELECT DISTINCT image_id FROM image_tags WHERE source = 'ai')
+                 ORDER BY captured_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
         }
-        Ok(())
+        Ok(out)
     }
 
     pub fn save_video_frames_and_counts(
@@ -1535,5 +1558,70 @@ mod tests {
         assert_eq!(db.list_clips_for_recheck().len(), 1);
         db.mark_frames_rechecked(2);
         assert!(db.list_clips_for_recheck().is_empty());
+    }
+
+    #[test]
+    fn ai_tag_bulk_retag_list_and_delete_all_ai_tags_match_electron() {
+        let (_tmp, db) = make_test_db();
+
+        // Initially both images lack AI tags, ordered newest first (id=2 then id=1)
+        let targets = db.list_images_for_retag().unwrap();
+        assert_eq!(targets.iter().map(|t| t.0).collect::<Vec<_>>(), vec![2, 1]);
+
+        // Manual tag + long (>64 char) AI tag + shared tag (manual must not downgrade to AI)
+        let long_ai_tag = format!("{}_character_name", "a".repeat(60));
+        assert!(long_ai_tag.len() > 64);
+        db.add_tag(1, "shared_tag", ImageTagSource::Manual).unwrap();
+        db.add_tags_for_image(
+            1,
+            &[
+                ImageTag {
+                    name: "shared_tag".to_string(),
+                    source: ImageTagSource::Ai,
+                },
+                ImageTag {
+                    name: long_ai_tag.clone(),
+                    source: ImageTagSource::Ai,
+                },
+                ImageTag {
+                    name: "1girl".to_string(),
+                    source: ImageTagSource::Ai,
+                },
+            ],
+        )
+        .unwrap();
+        // Missing image_id must silently succeed (no FK error on deleted image)
+        db.add_tags_for_image(
+            9999,
+            &[ImageTag {
+                name: "ghost".to_string(),
+                source: ImageTagSource::Ai,
+            }],
+        )
+        .unwrap();
+
+        let tags1 = db.get_image_tags(1).unwrap();
+        assert_eq!(tags1.len(), 3);
+        assert!(tags1
+            .iter()
+            .any(|t| t.name == "shared_tag" && t.source == ImageTagSource::Manual));
+        assert!(tags1
+            .iter()
+            .any(|t| t.name == long_ai_tag && t.source == ImageTagSource::Ai));
+
+        // Image 1 now has AI tags, so only image 2 remains in list_images_for_retag
+        let targets_after = db.list_images_for_retag().unwrap();
+        assert_eq!(targets_after.iter().map(|t| t.0).collect::<Vec<_>>(), vec![2]);
+
+        // delete_all_ai_tags removes only source='ai' (2 rows) and prunes orphan tags while keeping shared_tag
+        let removed = db.delete_all_ai_tags().unwrap();
+        assert_eq!(removed, 2);
+        let tags1_after = db.get_image_tags(1).unwrap();
+        assert_eq!(tags1_after.len(), 1);
+        assert_eq!(tags1_after[0].name, "shared_tag");
+        assert_eq!(tags1_after[0].source, ImageTagSource::Manual);
+        let all_tags = db.list_all_tags(true).unwrap();
+        assert_eq!(all_tags.len(), 1);
+        assert_eq!(all_tags[0].name, "shared_tag");
     }
 }

@@ -464,3 +464,22 @@ pub struct ChooseCaptureRootResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conflict_path: Option<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TaggerDeleteResult {
+    pub removed_tags: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TaggerDoneEvent {
+    pub image_id: JsInt,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TaggerRetagDoneEvent {
+    pub tagged: i32,
+    pub canceled: bool,
+}

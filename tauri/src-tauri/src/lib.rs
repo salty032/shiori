@@ -21,6 +21,7 @@ use crate::browser::extension_updater::check_extension_update;
 use crate::browser::ws_server::{WsHub, WS_PORTS};
 use crate::capture::pipeline::CaptureCoordinator;
 use crate::capture::sweep::sweep_orphan_thumbs_if_due;
+use crate::capture::tagger::TaggerService;
 use crate::capture::thumb::{backfill_missing_thumbnails, migrate_thumbnails_to_own_dir};
 use crate::commands::AppState;
 use crate::db::schema::{
@@ -92,6 +93,12 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::choose_capture_root,
         commands::move_capture_root,
         commands::cancel_capture_move,
+        commands::tagger_ensure,
+        commands::tagger_cancel_download,
+        commands::tagger_is_downloaded,
+        commands::tagger_delete,
+        commands::tagger_retag_all,
+        commands::tagger_retag_cancel,
     ])
 }
 
@@ -333,6 +340,8 @@ pub fn run() {
         share_export_task: ExclusiveTask::default(),
         share_import_task: ExclusiveTask::default(),
         capture_move_task: ExclusiveTask::default(),
+        retag_task: ExclusiveTask::default(),
+        tagger: TaggerService::new(&paths.models_dir),
     };
 
     tauri::Builder::default()

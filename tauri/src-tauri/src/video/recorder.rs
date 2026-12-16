@@ -712,6 +712,7 @@ impl VideoRecorder {
         struct FinalizedClip {
             id: i64,
             final_path: PathBuf,
+            thumb_path: Option<PathBuf>,
             drawn_at: Vec<f64>,
             source_frames: Vec<SourceFrame>,
             table: Vec<StoredFrame>,
@@ -839,6 +840,7 @@ impl VideoRecorder {
             Ok(FinalizedClip {
                 id,
                 final_path,
+                thumb_path: if thumb_ok { Some(thumb_path) } else { None },
                 drawn_at: wgc.drawn_at,
                 source_frames,
                 table,
@@ -857,6 +859,18 @@ impl VideoRecorder {
                         image_path: clip.final_path.to_string_lossy().to_string(),
                     },
                 );
+                if let Some(ref thumb) = clip.thumb_path {
+                    if let Some(state) = app.try_state::<crate::commands::AppState>() {
+                        crate::capture::tagger::spawn_auto_tag(
+                            app.clone(),
+                            db.clone(),
+                            state.tagger.clone(),
+                            clip.id,
+                            thumb.clone(),
+                            false,
+                        );
+                    }
+                }
 
                 let notes = format_start_doubt_notes(lang, start_doubts);
                 let should_notify = notify_clip || !notes.is_empty();

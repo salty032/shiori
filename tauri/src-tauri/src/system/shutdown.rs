@@ -21,12 +21,14 @@ pub fn run_shutdown_teardown(app: &AppHandle) {
         return;
     }
     if let Some(state) = app.try_state::<AppState>() {
-        // Signal all long-running M4 tasks to cancel so file rollbacks complete cleanly
+        // Signal all long-running M4/M5 tasks to cancel so file rollbacks complete cleanly
         state.export_task.cancel();
         state.share_export_task.cancel();
         state.share_import_task.cancel();
         state.capture_move_task.cancel();
         state.import_task.cancel();
+        state.retag_task.cancel();
+        state.tagger.cancel_model_download();
 
         if state.recorder.is_in_progress() {
             state.recorder.stop_if_active();
