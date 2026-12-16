@@ -356,6 +356,7 @@ pub struct BootInfo {
     pub db_backup_failed: bool,
     pub pending_notices: Vec<PendingNotice>,
     pub open_settings_on_boot: bool,
+    pub updated_to_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]

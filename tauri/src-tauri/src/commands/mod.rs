@@ -19,11 +19,15 @@ use crate::system::busy::{BusyTaskKind, BusyTasks};
 use crate::system::hotkeys::HotkeyRegistry;
 use crate::system::move_captures::{run_choose_capture_root, run_move_capture_root};
 use crate::system::settings::SettingsStore;
+use crate::system::shutdown::request_update_install;
+use crate::system::startup::{is_open_at_login, set_open_at_login};
 use crate::system::storage::collect_storage_info;
 use crate::system::tasks::ExclusiveTask;
 use crate::system::tray::rebuild_tray_menu;
+use crate::system::updater::AutoUpdater;
 use crate::system::window::{
     drain_pending_notices, emit_or_queue_notice, take_pending_open_settings,
+    take_pending_updated_version,
 };
 use crate::types::{
     BootInfo, ChooseCaptureRootResult, ClipFrames, ClipboardPasteResult, DeleteImageOutcome,
@@ -56,6 +60,7 @@ pub struct AppState {
     pub capture_move_task: ExclusiveTask,
     pub retag_task: ExclusiveTask,
     pub tagger: TaggerService,
+    pub updater: AutoUpdater,
 }
 
 #[cfg(windows)]
@@ -87,6 +92,7 @@ pub fn boot_info(state: State<'_, AppState>) -> Result<BootInfo, String> {
         db_backup_failed: state.db.consume_backup_failed(),
         pending_notices: drain_pending_notices(),
         open_settings_on_boot: take_pending_open_settings(),
+        updated_to_version: take_pending_updated_version(),
     })
 }
 
@@ -795,4 +801,28 @@ pub async fn tagger_retag_all(app: AppHandle, state: State<'_, AppState>) -> Res
 #[tauri::command]
 pub fn tagger_retag_cancel(state: State<'_, AppState>) {
     state.retag_task.cancel();
+}
+
+// ── M6: Login Startup & Auto-Updater ──
+
+#[tauri::command]
+pub fn get_startup() -> bool {
+    is_open_at_login()
+}
+
+#[tauri::command]
+pub fn set_startup(enabled: bool) -> Result<(), String> {
+    set_open_at_login(enabled)
+}
+
+#[tauri::command]
+pub fn get_downloaded_update(state: State<'_, AppState>) -> Option<String> {
+    state.updater.downloaded_version()
+}
+
+#[tauri::command]
+pub async fn updater_quit_and_install(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || request_update_install(&app))
+        .await
+        .map_err(|e| format!("Update install task failed: {e}"))?
 }

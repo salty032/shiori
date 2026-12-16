@@ -11,6 +11,7 @@ use crate::win32::drag::open_external_url;
 static IS_QUITTING: AtomicBool = AtomicBool::new(false);
 static PENDING_NOTICES: Mutex<Vec<PendingNotice>> = Mutex::new(Vec::new());
 static PENDING_OPEN_SETTINGS: AtomicBool = AtomicBool::new(false);
+static PENDING_UPDATED_VERSION: Mutex<Option<String>> = Mutex::new(None);
 static RENDERER_READY: AtomicBool = AtomicBool::new(false);
 
 pub fn mark_quitting() {
@@ -53,6 +54,19 @@ pub fn mark_renderer_closed() {
 
 pub fn take_pending_open_settings() -> bool {
     PENDING_OPEN_SETTINGS.swap(false, Ordering::SeqCst)
+}
+
+pub fn set_pending_updated_version(version: String) {
+    if let Ok(mut slot) = PENDING_UPDATED_VERSION.lock() {
+        *slot = Some(version);
+    }
+}
+
+pub fn take_pending_updated_version() -> Option<String> {
+    PENDING_UPDATED_VERSION
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
 }
 
 /// Waits until the renderer calls `boot_info()` (plus `grace`), or up to `max_wait` if the
@@ -115,6 +129,7 @@ pub fn attach_close_handler(win: &WebviewWindow, app: AppHandle) {
 /// low-memory tray residency.
 pub fn show_or_create_main_window(app: &AppHandle, open_settings_after: bool) {
     if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_skip_taskbar(false);
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();

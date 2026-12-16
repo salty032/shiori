@@ -113,3 +113,55 @@ pub fn request_quit(app: &AppHandle) {
         }
     });
 }
+
+/// Centralized update-install flow matching `app/src/main/system/shutdown.ts` (`runUpdate`):
+/// confirms if busy/recording (default: Cancel), tears down cleanly, launches the downloaded
+/// NSIS installer silently (`/S`), and exits.
+pub fn request_update_install(app: &AppHandle) -> Result<(), String> {
+    let Some(state) = app.try_state::<AppState>() else {
+        return Ok(());
+    };
+    let Some(downloaded) = state.updater.downloaded_update() else {
+        return Ok(());
+    };
+
+    let lang = state.settings.get().language;
+    let recording = state.recorder.is_in_progress();
+    let labels = state.busy.active_labels(lang, recording);
+
+    if !labels.is_empty() {
+        let sep = match lang {
+            Lang::Ja => "・",
+            Lang::En => ", ",
+        };
+        let joined = labels.join(sep);
+        let (title, body) = match lang {
+            Lang::Ja => (
+                "更新の確認",
+                format!(
+                    "{joined}が進行中です。\n\n今すぐ更新すると、進行中の処理は中断されます。\n処理を中止して更新しますか？"
+                ),
+            ),
+            Lang::En => (
+                "Confirm update",
+                format!(
+                    "Still running: {joined}\n\nUpdating now cancels anything in progress.\nStop and update now?"
+                ),
+            ),
+        };
+        if !show_confirm_dialog_default_no(title, &body) {
+            return Ok(());
+        }
+    }
+
+    mark_quitting();
+    run_shutdown_teardown(app);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while state.busy.has_active() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    crate::system::updater::spawn_silent_installer(&downloaded.installer_path)?;
+    app.exit(0);
+    Ok(())
+}

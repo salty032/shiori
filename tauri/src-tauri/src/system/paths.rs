@@ -558,4 +558,26 @@ mod tests {
         assert!(paths.is_owned_path(&dev_file));
         assert!(!paths.is_owned_path(&prod_file));
     }
+
+    #[test]
+    fn nsis_hooks_checks_same_media_extensions_as_paths() {
+        let nsh = include_str!("../../nsis/hooks.nsh");
+        let mut checked: Vec<String> = nsh
+            .lines()
+            .filter_map(|line| {
+                let trimmed = line.trim();
+                let rest = trimmed.strip_prefix("StrCmp $R4 \"")?;
+                let ext = rest.strip_suffix("\" found")?;
+                Some(ext.to_string())
+            })
+            .collect();
+        checked.sort();
+        let expected = vec![
+            ".gif", ".jpeg", ".jpg", ".mp4", ".png", ".webm", ".webp",
+        ];
+        assert_eq!(checked, expected);
+        for ext in &expected {
+            assert!(is_supported_media_ext(Path::new(&format!("sample{ext}"))));
+        }
+    }
 }

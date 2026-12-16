@@ -12,6 +12,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use chrono::{DateTime, Local};
+#[cfg(any(debug_assertions, test))]
 use specta_typescript::Typescript;
 use tauri::Manager;
 use tauri_specta::{collect_commands, Builder};
@@ -36,12 +37,16 @@ use crate::system::hotkeys::HotkeyRegistry;
 use crate::system::paths::{resolve_ffmpeg_path, AppPaths};
 use crate::system::settings::SettingsStore;
 use crate::system::shutdown::run_shutdown_teardown;
+use crate::system::startup::{is_startup_launch, migrate_startup_args};
 use crate::system::tasks::ExclusiveTask;
 use crate::system::tray::create_tray;
+use crate::system::updater::AutoUpdater;
+use crate::system::version_notice::upgraded_to_version;
 use crate::system::window::{
-    attach_close_handler, emit_or_queue_notice, is_quitting, wait_for_renderer_ready_or_timeout,
+    attach_close_handler, emit_or_queue_notice, is_quitting, set_pending_updated_version,
+    wait_for_renderer_ready_or_timeout,
 };
-use crate::types::Lang;
+use crate::types::{Lang, SettingsPatch};
 use crate::video::recorder::{recheck_marked_clips, VideoRecorder};
 use crate::video::trim::TrimCoordinator;
 
@@ -99,6 +104,10 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::tagger_delete,
         commands::tagger_retag_all,
         commands::tagger_retag_cancel,
+        commands::get_startup,
+        commands::set_startup,
+        commands::get_downloaded_update,
+        commands::updater_quit_and_install,
     ])
 }
 
@@ -300,6 +309,23 @@ pub fn run() {
     let settings = SettingsStore::load(paths.settings_path.clone());
     let initial_settings = settings.get();
 
+    // Detect upgrade from a previous run version and persist current version (bootstrap.ts:376-386)
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    if initial_settings.last_run_version.as_deref() != Some(current_version.as_str()) {
+        if let Some(updated_to) =
+            upgraded_to_version(initial_settings.last_run_version.as_deref(), &current_version)
+        {
+            set_pending_updated_version(updated_to);
+        }
+        let _ = settings.apply_patch(SettingsPatch {
+            last_run_version: Some(Some(current_version.clone())),
+            ..Default::default()
+        });
+    }
+
+    // Migrate legacy Windows Run entries (missing --hidden or Electron key) in release builds only
+    migrate_startup_args();
+
     let Some(db) = open_database_or_recover(&paths, initial_settings.language) else {
         return;
     };
@@ -323,6 +349,7 @@ pub fn run() {
     let recorder = VideoRecorder::default();
     let hotkeys = HotkeyRegistry::default();
     let busy = BusyTasks::default();
+    let updater = AutoUpdater::default();
 
     let state = AppState {
         db: db.clone(),
@@ -342,6 +369,7 @@ pub fn run() {
         capture_move_task: ExclusiveTask::default(),
         retag_task: ExclusiveTask::default(),
         tagger: TaggerService::new(&paths.models_dir),
+        updater: updater.clone(),
     };
 
     tauri::Builder::default()
@@ -384,13 +412,29 @@ pub fn run() {
             });
             bridge.start_listener(app.handle().clone());
 
-            // Create system tray & attach window close-to-tray / low-memory WebView teardown
+            // Create system tray & configure main window visibility (--hidden login startup vs normal)
             if let Err(err) = create_tray(app.handle(), initial_settings.language) {
                 eprintln!("[tray] failed to create tray: {err}");
             }
+            let start_hidden = is_startup_launch();
             if let Some(win) = app.get_webview_window("main") {
-                attach_close_handler(&win, app.handle().clone());
+                if start_hidden && initial_settings.low_memory_mode {
+                    // Destroy initial WebView2 on low-memory login startup so Shiori idles in Rust only
+                    let _ = win.destroy();
+                } else {
+                    attach_close_handler(&win, app.handle().clone());
+                    if start_hidden {
+                        let _ = win.set_skip_taskbar(true);
+                        let _ = win.hide();
+                    } else {
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
+                }
             }
+
+            // Start background GitHub release auto-updater (release builds only)
+            updater.start(app.handle().clone(), current_version);
 
             // Register global capture & clip hotkeys (deduped via NotifyUntilFixed on focus reclaim)
             hotkeys.register_capture_startup(

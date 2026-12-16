@@ -58,6 +58,10 @@ export const commands = {
 	taggerDelete: (options?: InvokeOptions) => __TAURI_INVOKE<TaggerDeleteResult>("tagger_delete", undefined, options),
 	taggerRetagAll: (options?: InvokeOptions) => __TAURI_INVOKE<null>("tagger_retag_all", undefined, options),
 	taggerRetagCancel: (options?: InvokeOptions) => __TAURI_INVOKE<void>("tagger_retag_cancel", undefined, options),
+	getStartup: (options?: InvokeOptions) => __TAURI_INVOKE<boolean>("get_startup", undefined, options),
+	setStartup: (enabled: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_startup", { enabled }, options),
+	getDownloadedUpdate: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("get_downloaded_update", undefined, options),
+	updaterQuitAndInstall: (options?: InvokeOptions) => __TAURI_INVOKE<null>("updater_quit_and_install", undefined, options),
 };
 
 /** Built-in Tauri events */
@@ -113,6 +117,7 @@ export type BootInfo_Deserialize = {
 	dbBackupFailed: boolean,
 	pendingNotices: PendingNotice[],
 	openSettingsOnBoot: boolean,
+	updatedToVersion?: string | null,
 };
 
 export type BootInfo_Serialize = {
@@ -129,6 +134,7 @@ export type BootInfo_Serialize = {
 	dbBackupFailed: boolean,
 	pendingNotices: PendingNotice[],
 	openSettingsOnBoot: boolean,
+	updatedToVersion: string | null,
 };
 
 export type CaptureResize = "source" | "fhd" | "hd" | "screen";

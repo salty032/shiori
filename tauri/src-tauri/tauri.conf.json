@@ -17,6 +17,7 @@
         "height": 800,
         "minWidth": 960,
         "minHeight": 480,
+        "visible": false,
         "backgroundColor": "#0d0d10"
       }
     ],
@@ -26,10 +27,27 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["nsis"],
     "icon": [
       "icons/icon32.png",
       "icons/icon.ico"
-    ]
+    ],
+    "resources": {
+      "../../app/resources/ffmpeg.exe": "ffmpeg.exe",
+      "../../app/resources/ffmpeg-LICENSE.txt": "ffmpeg-LICENSE.txt",
+      "../../extension/**/*": "extension/",
+      "../../LICENSE": "LICENSE.txt",
+      "../../NOTICE.md": "NOTICE.md"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "both",
+        "languages": ["Japanese", "English"],
+        "displayLanguageSelector": false,
+        "compression": "lzma",
+        "installerIcon": "icons/icon.ico",
+        "installerHooks": "nsis/hooks.nsh"
+      }
+    }
   }
 }

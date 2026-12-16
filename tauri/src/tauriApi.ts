@@ -19,7 +19,9 @@ import type {
   ImageTag,
   LibraryImportMode,
   Settings,
+  WhatsNewData,
 } from '../../app/src/shared/types'
+import { releaseNotesFor } from '../../app/src/shared/releaseNotes'
 import { setMediaUrlResolver } from '../../app/src/renderer/src/utils'
 
 function channel<T>(): {
@@ -134,7 +136,7 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
   )
 
   const dragTruncated = channel<{ requested: number; copied: number }>()
-  const noop = channel<never>()
+  const whatsNew = channel<WhatsNewData>()
 
   const onCapture = tauriEventChannel<CaptureData>('shiori://capture')
   const onExtensionTimecode = tauriEventChannel<ExtensionTimecode>('shiori://extension-timecode')
@@ -149,6 +151,7 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
   const onTaggerError = tauriEventChannel<string>('shiori://tagger-error')
   const onTaggerRetagProgress = tauriEventChannel<{ current: number; total: number }>('shiori://tagger-retag-progress')
   const onTaggerRetagDone = tauriEventChannel<{ tagged: number; canceled: boolean }>('shiori://tagger-retag-done')
+  const onUpdateDownloaded = tauriEventChannel<string>('shiori://updater-downloaded')
   let pendingOpenSettings = boot.openSettingsOnBoot
 
   // Bridge Tauri v2 native OS file drag-drop events into App.tsx's React useFileDrop handlers
@@ -161,13 +164,6 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
   void tauriEvents.dragDrop.listen((ev) => {
     dispatchSyntheticFileDrag('drop', ev.payload.paths ?? [])
   })
-
-  function pendingMilestoneNotice(action: string, milestone: string): void {
-    notice.emit({
-      level: 'info',
-      message: `「${action}」は ${milestone} で実装予定です`,
-    })
-  }
 
   const api: ShioriApi & VideoApi = {
     // ── 一覧・検索・読み込み（Rust + SQLite + FTS5） ──
@@ -248,8 +244,10 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
     },
     getWsPort: () => commands.getWsPort(),
     imagesRepairThumbs: () => commands.repairThumbs(),
-    getStartup: async () => false,
-    setStartup: async () => pendingMilestoneNotice('自動起動設定', 'M6'),
+    getStartup: () => commands.getStartup(),
+    setStartup: async (enabled: boolean) => {
+      await commands.setStartup(enabled)
+    },
 
     // ── OS 連携（フォルダ表示・URL・Win32 ネイティブ DoDragDrop） ──
     showInFolder: async (imageId: number) => {
@@ -372,9 +370,11 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
       await commands.taggerRetagCancel()
     },
 
-    // ── M6 で順次実装する自動アップデート ──
-    updaterQuitAndInstall: async () => {},
-    getDownloadedUpdate: async () => null,
+    // ── M6: 自動アップデート ──
+    updaterQuitAndInstall: async () => {
+      await commands.updaterQuitAndInstall()
+    },
+    getDownloadedUpdate: () => commands.getDownloadedUpdate(),
 
     // ── Push チャンネル ──
     onAppNotice: notice.on,
@@ -389,7 +389,7 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
       return unsub
     },
     onExtensionTimecode,
-    onWhatsNew: noop.on,
+    onWhatsNew: whatsNew.on,
     onExportProgress,
     onShareImportProgress,
     onTaggerDone,
@@ -397,7 +397,7 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
     onTaggerError,
     onTaggerRetagProgress,
     onTaggerRetagDone,
-    onUpdateDownloaded: noop.on,
+    onUpdateDownloaded,
     onFramesVerified,
   }
 
@@ -433,6 +433,19 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
     for (const p of boot.pendingNotices) {
       const level = p.level === 'error' || p.level === 'warning' ? p.level : 'info'
       notice.emit({ level, message: p.message, sticky: p.sticky })
+    }
+    if (boot.updatedToVersion) {
+      const notes = releaseNotesFor(boot.updatedToVersion, boot.settings.language)
+      if (notes && notes.length > 0) {
+        whatsNew.emit({ version: boot.updatedToVersion, notes })
+      } else {
+        notice.emit({
+          level: 'info',
+          message: isEn
+            ? `Updated Shiori to v${boot.updatedToVersion}`
+            : `Shiori を v${boot.updatedToVersion} に更新しました`,
+        })
+      }
     }
     if (boot.isDevIsolated) {
       const cloneNote = boot.clonedFromProd ? '（本番DBから初回スナップショット作成）' : ''
