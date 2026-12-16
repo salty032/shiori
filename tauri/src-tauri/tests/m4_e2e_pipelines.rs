@@ -564,3 +564,100 @@ fn real_capture_root_move_and_conflict_rollback_with_db() {
     assert!(new_root.join("2026-12").join("cap_a.png").is_file());
     assert!(new_root.join("2026-12").join("cap_b.png").is_file());
 }
+
+#[test]
+fn real_matroska_bgra_pipe_preserves_exact_1ms_60fps_pts() {
+    use shiori_lib::video::ffmpeg::{ffmpeg_command_low_priority, get_video_frame_pts};
+    use shiori_lib::video::frames::find_frame_divergence;
+    use shiori_lib::win32::wgc::MatroskaRawBgraWriter;
+    use std::process::Stdio;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ffmpeg = bundled_ffmpeg();
+    let out_webm = tmp.path().join("exact_60fps.webm");
+
+    let w = 160u32;
+    let h = 90u32;
+    let mut child = ffmpeg_command_low_priority(&ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "matroska",
+            "-i",
+            "pipe:0",
+            "-fps_mode",
+            "passthrough",
+            "-enc_time_base",
+            "1/1000",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "libvpx",
+            "-deadline",
+            "realtime",
+            "-cpu-used",
+            "12",
+            "-threads",
+            "2",
+            "-b:v",
+            "4000000",
+            "-g",
+            "10",
+            "-an",
+            &out_webm.to_string_lossy(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ffmpeg");
+
+    let stdin = child.stdin.take().unwrap();
+    let base_ms = 1_797_414_000_000.0;
+    // Simulate 30 frames at 60fps (16.667ms intervals) with realistic ±2ms jitter
+    let offsets_ms: Vec<f64> = (0..30)
+        .map(|i| (i as f64) * 16.667 + if i % 3 == 1 { 1.2 } else { 0.0 })
+        .collect();
+    let drawn_at: Vec<f64> = offsets_ms.iter().map(|o| base_ms + o).collect();
+
+    {
+        let mut writer = MatroskaRawBgraWriter::new(stdin, w, h).unwrap();
+        let mut frame = vec![0u8; (w * h * 4) as usize];
+        for (idx, &ts) in drawn_at.iter().enumerate() {
+            let v = ((idx * 8) % 255) as u8;
+            for px in frame.chunks_exact_mut(4) {
+                px[0] = v;
+                px[1] = 255 - v;
+                px[2] = 128;
+                px[3] = 255;
+            }
+            writer.write_frame(ts, &frame).unwrap();
+        }
+        writer.flush().unwrap();
+    }
+
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "ffmpeg failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let pts = get_video_frame_pts(&ffmpeg, &out_webm);
+    assert_eq!(pts.len(), drawn_at.len(), "every captured frame must appear in webm");
+    for (i, (&p, &off)) in pts.iter().zip(offsets_ms.iter()).enumerate() {
+        let actual_ms = p * 1000.0;
+        assert!(
+            (actual_ms - off).abs() <= 1.5,
+            "frame {i}: expected ~{off:.2}ms, got {actual_ms:.2}ms (40ms quantization regression!)"
+        );
+    }
+    assert_eq!(
+        find_frame_divergence(&drawn_at, &pts, None),
+        drawn_at.len(),
+        "drawn_at and decoded WebM PTS must have zero divergence"
+    );
+}

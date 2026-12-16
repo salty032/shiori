@@ -15,6 +15,8 @@ const FFMPEG_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 
 /// Creates an `ffmpeg.exe` `Command` with `CREATE_NO_WINDOW` on Windows so GUI release builds
 /// never flash a black Command Prompt window when extracting thumbnails, PTS, or recording.
@@ -25,6 +27,19 @@ pub fn ffmpeg_command(ffmpeg: &Path) -> Command {
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Same as `ffmpeg_command`, but spawns at `BELOW_NORMAL_PRIORITY_CLASS` on Windows so live
+/// background video encoding never preempts WGC frame capture or the browser's `rVFC` loop.
+pub fn ffmpeg_command_low_priority(ffmpeg: &Path) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(ffmpeg);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
     }
     cmd
 }

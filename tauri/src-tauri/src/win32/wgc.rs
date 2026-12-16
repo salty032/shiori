@@ -1,11 +1,13 @@
-use std::io::Write;
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::video::ffmpeg::ffmpeg_command;
+use crate::system::diag_log::log_info;
+use crate::video::ffmpeg::ffmpeg_command_low_priority;
 use crate::win32::display::CapturedBitmap;
 
 /// Matches `app/src/shared/recorder-api.ts` (`RECORDING_KEYFRAME_INTERVAL_FRAMES = 10`).
@@ -13,6 +15,15 @@ const KEYFRAME_INTERVAL_FRAMES: &str = "10";
 /// Matches `app/src/shared/recorder-api.ts` (`MAX_CAPTURE_FPS = 120` -> 8.333ms min interval).
 const MIN_CAPTURE_INTERVAL: Duration = Duration::from_micros(8333);
 const FFMPEG_FINALIZE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Number of raw BGRA frames buffered between the WGC callback thread and the FFmpeg writer
+/// thread (~400ms burst absorption at 60fps so keyframe spikes never stall WGC).
+const FRAME_QUEUE_CAPACITY: usize = 24;
+/// Pre-allocated buffers ready before the first frame arrives to avoid initial allocation jitter.
+const INITIAL_POOL_BUFFERS: usize = 4;
+/// Roll over to a new Matroska Cluster every 20s so SimpleBlock's signed 16-bit relative
+/// timestamp (`i16`, max 32,767ms) never overflows on long recordings.
+const MATROSKA_CLUSTER_ROLLOVER_MS: u64 = 20_000;
+const MATROSKA_UNKNOWN_SIZE: [u8; 8] = [0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
 
 #[derive(Debug, Clone, Copy)]
 pub struct WgcCrop {
@@ -38,6 +49,217 @@ pub struct WgcGateState {
     pub armed: bool,
     pub clean_after_ms: Option<f64>,
     pub clean_deadline_ms: Option<f64>,
+}
+
+/// Minimal streaming Matroska writer carrying raw top-down 32bpp BGRA frames with exact 1ms
+/// capture timestamps (`TimestampScale = 1_000_000` ns).
+///
+/// Using Matroska instead of `rawvideo -use_wallclock_as_timestamps 1` solves two bugs at once:
+/// 1. FFmpeg's `rawvideo` demuxer defaults to 25fps (40ms quantization) without an explicit rate.
+/// 2. Wallclock timestamping on `pipe:0` measures when FFmpeg reads a frame, not when WGC
+///    captured it, which drifts whenever frames sit in a decoupling queue.
+pub struct MatroskaRawBgraWriter<W: Write> {
+    inner: W,
+    frame_bytes: usize,
+    header: Option<Vec<u8>>,
+    first_ms: Option<f64>,
+    last_ts_ms: u64,
+    cluster_base_ms: Option<u64>,
+    frames_written: usize,
+}
+
+impl<W: Write> MatroskaRawBgraWriter<W> {
+    pub fn new(inner: W, width: u32, height: u32) -> io::Result<Self> {
+        let frame_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "frame dimensions overflow"))?;
+        let header = build_matroska_header(width, height, frame_bytes);
+        Ok(Self {
+            inner,
+            frame_bytes,
+            header: Some(header),
+            first_ms: None,
+            last_ts_ms: 0,
+            cluster_base_ms: None,
+            frames_written: 0,
+        })
+    }
+
+    /// Writes one top-down BGRA frame stamped at `captured_ms` (epoch ms) and returns the
+    /// exact relative 1ms PTS assigned inside the stream.
+    pub fn write_frame(&mut self, captured_ms: f64, bgra: &[u8]) -> io::Result<u64> {
+        if bgra.len() != self.frame_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "BGRA frame length {} does not match expected {}",
+                    bgra.len(),
+                    self.frame_bytes
+                ),
+            ));
+        }
+
+        if let Some(header) = self.header.take() {
+            self.inner.write_all(&header)?;
+        }
+
+        let ts_ms = match self.first_ms {
+            None => {
+                self.first_ms = Some(captured_ms);
+                self.last_ts_ms = 0;
+                0
+            }
+            Some(first) => {
+                let raw = ((captured_ms - first).round().max(0.0)) as u64;
+                // Strictly increasing 1ms PTS so libvpx / WebM never drops or collapses same-ms frames.
+                let monotonic = raw.max(self.last_ts_ms.saturating_add(1));
+                self.last_ts_ms = monotonic;
+                monotonic
+            }
+        };
+
+        let need_new_cluster = match self.cluster_base_ms {
+            None => true,
+            Some(base) => ts_ms.saturating_sub(base) >= MATROSKA_CLUSTER_ROLLOVER_MS,
+        };
+        if need_new_cluster {
+            self.write_cluster_header(ts_ms)?;
+            self.cluster_base_ms = Some(ts_ms);
+        }
+
+        let rel_ts = (ts_ms - self.cluster_base_ms.unwrap_or(0)) as i16;
+        let block_len = 4u64 + (bgra.len() as u64);
+        let mut prefix = Vec::with_capacity(16);
+        prefix.push(0xa3); // SimpleBlock
+        encode_ebml_vint(block_len, &mut prefix);
+        prefix.push(0x81); // TrackNumber = 1 (VINT)
+        prefix.extend_from_slice(&rel_ts.to_be_bytes());
+        prefix.push(0x80); // Flags: keyframe
+
+        self.inner.write_all(&prefix)?;
+        self.inner.write_all(bgra)?;
+        self.frames_written += 1;
+        Ok(ts_ms)
+    }
+
+    fn write_cluster_header(&mut self, timestamp_ms: u64) -> io::Result<()> {
+        let mut buf = Vec::with_capacity(24);
+        buf.extend_from_slice(&[0x1f, 0x43, 0xb6, 0x75]); // Cluster
+        buf.extend_from_slice(&MATROSKA_UNKNOWN_SIZE);
+        let ts_bytes = encode_ebml_uint(timestamp_ms);
+        push_ebml_element(&mut buf, &[0xe7], &ts_bytes); // Timestamp
+        self.inner.write_all(&buf)
+    }
+
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn encode_ebml_vint(value: u64, out: &mut Vec<u8>) {
+    if value < 0x7f {
+        out.push(0x80 | (value as u8));
+    } else if value < 0x3fff {
+        out.push(0x40 | ((value >> 8) as u8));
+        out.push((value & 0xff) as u8);
+    } else if value < 0x1f_ffff {
+        out.push(0x20 | ((value >> 16) as u8));
+        out.push(((value >> 8) & 0xff) as u8);
+        out.push((value & 0xff) as u8);
+    } else if value < 0x0fff_ffff {
+        out.push(0x10 | ((value >> 24) as u8));
+        out.push(((value >> 16) & 0xff) as u8);
+        out.push(((value >> 8) & 0xff) as u8);
+        out.push((value & 0xff) as u8);
+    } else {
+        // 8-byte VINT fallback (handles up to 2^56 - 2 bytes)
+        let bytes = value.to_be_bytes();
+        out.push(0x01 | (bytes[0] & 0x00));
+        out.extend_from_slice(&bytes[1..]);
+    }
+}
+
+fn encode_ebml_uint(mut value: u64) -> Vec<u8> {
+    let mut rev = Vec::with_capacity(8);
+    loop {
+        rev.push((value & 0xff) as u8);
+        value >>= 8;
+        if value == 0 {
+            break;
+        }
+    }
+    rev.reverse();
+    rev
+}
+
+fn push_ebml_element(out: &mut Vec<u8>, id: &[u8], payload: &[u8]) {
+    out.extend_from_slice(id);
+    encode_ebml_vint(payload.len() as u64, out);
+    out.extend_from_slice(payload);
+}
+
+fn build_matroska_header(width: u32, height: u32, frame_bytes: usize) -> Vec<u8> {
+    // EBML Header
+    let mut ebml_body = Vec::with_capacity(48);
+    push_ebml_element(&mut ebml_body, &[0x42, 0x86], &[1]); // EBMLVersion = 1
+    push_ebml_element(&mut ebml_body, &[0x42, 0xf7], &[1]); // EBMLReadVersion = 1
+    push_ebml_element(&mut ebml_body, &[0x42, 0xf2], &[4]); // EBMLMaxIDLength = 4
+    push_ebml_element(&mut ebml_body, &[0x42, 0xf3], &[8]); // EBMLMaxSizeLength = 8
+    push_ebml_element(&mut ebml_body, &[0x42, 0x82], b"matroska"); // DocType
+    push_ebml_element(&mut ebml_body, &[0x42, 0x87], &[4]); // DocTypeVersion = 4
+    push_ebml_element(&mut ebml_body, &[0x42, 0x85], &[2]); // DocTypeReadVersion = 2
+
+    // Segment Info: TimestampScale = 1_000_000 ns (1 ms)
+    let mut info_body = Vec::with_capacity(16);
+    push_ebml_element(&mut info_body, &[0x2a, 0xd7, 0xb1], &encode_ebml_uint(1_000_000));
+
+    // 40-byte BITMAPINFOHEADER for top-down 32bpp BI_RGB (BGRA in memory)
+    let mut bih = [0u8; 40];
+    bih[0..4].copy_from_slice(&40u32.to_le_bytes()); // biSize
+    bih[4..8].copy_from_slice(&(width as i32).to_le_bytes()); // biWidth
+    bih[8..12].copy_from_slice(&(-(height as i32)).to_le_bytes()); // biHeight (negative = top-down)
+    bih[12..14].copy_from_slice(&1u16.to_le_bytes()); // biPlanes
+    bih[14..16].copy_from_slice(&32u16.to_le_bytes()); // biBitCount
+    bih[16..20].copy_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+    bih[20..24].copy_from_slice(&(frame_bytes.min(u32::MAX as usize) as u32).to_le_bytes()); // biSizeImage
+
+    let mut video_body = Vec::with_capacity(16);
+    push_ebml_element(&mut video_body, &[0xb0], &encode_ebml_uint(u64::from(width))); // PixelWidth
+    push_ebml_element(&mut video_body, &[0xba], &encode_ebml_uint(u64::from(height))); // PixelHeight
+
+    let mut track_entry_body = Vec::with_capacity(96);
+    push_ebml_element(&mut track_entry_body, &[0xd7], &[1]); // TrackNumber = 1
+    push_ebml_element(&mut track_entry_body, &[0x73, 0xc5], &[1]); // TrackUID = 1
+    push_ebml_element(&mut track_entry_body, &[0x83], &[1]); // TrackType = 1 (video)
+    push_ebml_element(&mut track_entry_body, &[0x86], b"V_MS/VFW/FOURCC"); // CodecID
+    push_ebml_element(&mut track_entry_body, &[0x63, 0xa2], &bih); // CodecPrivate
+    push_ebml_element(&mut track_entry_body, &[0xe0], &video_body); // Video
+
+    let mut tracks_body = Vec::with_capacity(128);
+    push_ebml_element(&mut tracks_body, &[0xae], &track_entry_body); // TrackEntry
+
+    let mut out = Vec::with_capacity(256);
+    push_ebml_element(&mut out, &[0x1a, 0x45, 0xdf, 0xa3], &ebml_body); // EBML
+    out.extend_from_slice(&[0x18, 0x53, 0x80, 0x67]); // Segment
+    out.extend_from_slice(&MATROSKA_UNKNOWN_SIZE);
+    push_ebml_element(&mut out, &[0x15, 0x49, 0xa9, 0x66], &info_body); // Info
+    push_ebml_element(&mut out, &[0x16, 0x54, 0xae, 0x6b], &tracks_body); // Tracks
+    out
+}
+
+/// Chooses a conservative `libvpx` thread count so live recording leaves ample CPU headroom
+/// for Chrome's 60fps video playback and `requestVideoFrameCallback` reporting.
+fn encoder_threads_for(width: u32, height: u32) -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let max_threads = if u64::from(width) * u64::from(height) > 1280 * 720 {
+        6
+    } else {
+        4
+    };
+    (cpus / 2).clamp(2, max_threads)
 }
 
 #[cfg(windows)]
@@ -163,8 +385,9 @@ pub struct WgcRecordingConfig {
 ///    observes real capture CPU/GPU load (matching `recording.ts:384-434`).
 /// 2. Drops frames until `gate.armed` is set and either `now_ms >= clean_after_ms` or
 ///    `clean_deadline_ms` passes (setting `arming_unconfirmed = true` on deadline expiry).
-/// 3. Encodes GPU-cropped BGRA frames into `ffmpeg.exe` (`libvpx`, `-g 10`, calibrated bitrate,
-///    120fps cap) until `stop_flag` is set, with a 30s finalize timeout.
+/// 3. Hands GPU-cropped BGRA frames (with exact 1ms capture timestamps) through a non-blocking
+///    reusable buffer queue to a dedicated Matroska writer thread feeding a low-priority
+///    `ffmpeg.exe` (`libvpx` VP8, `-cpu-used 12`, `-g 10`, `-enc_time_base 1/1000`).
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 pub fn run_wgc_recording(
@@ -196,41 +419,35 @@ pub fn run_wgc_recording(
     // VP8/YUV420 requires even dimensions
     let even_w = (crop.width & !1).max(2);
     let even_h = (crop.height & !1).max(2);
-    let size_arg = format!("{even_w}x{even_h}");
+    let frame_bytes = (even_w as usize) * (even_h as usize) * 4;
     let bitrate_arg = config.video_bitrate_bps.max(1_000_000).to_string();
+    let enc_threads = encoder_threads_for(even_w, even_h);
+    let threads_arg = enc_threads.to_string();
 
-    let mut child = ffmpeg_command(ffmpeg_path)
+    let mut child = ffmpeg_command_low_priority(ffmpeg_path)
         .args([
             "-hide_banner",
             "-loglevel",
             "error",
             "-y",
             "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "bgra",
-            "-s",
-            &size_arg,
-            "-use_wallclock_as_timestamps",
-            "1",
+            "matroska",
             "-i",
             "pipe:0",
             "-fps_mode",
             "passthrough",
+            "-enc_time_base",
+            "1/1000",
             "-pix_fmt",
             "yuv420p",
             "-c:v",
-            "libvpx-vp9",
+            "libvpx",
             "-deadline",
             "realtime",
             "-cpu-used",
-            "8",
-            "-row-mt",
-            "1",
-            "-tile-columns",
-            "2",
+            "12",
             "-threads",
-            "8",
+            &threads_arg,
             "-b:v",
             &bitrate_arg,
             "-g",
@@ -250,7 +467,7 @@ pub fn run_wgc_recording(
         .ok_or_else(|| "Failed to open ffmpeg stdin".to_string())?;
 
     // Drain ffmpeg's stderr on a background thread so the ~4 KB Windows pipe buffer can never fill
-    // and deadlock ffmpeg -> stdin -> WGC frame callback during long or warning-heavy recordings.
+    // and deadlock ffmpeg -> stdin -> writer thread during long or warning-heavy recordings.
     let stderr_tail = child.stderr.take().map(|stderr| {
         std::thread::spawn(move || {
             use std::io::Read;
@@ -278,34 +495,81 @@ pub fn run_wgc_recording(
         })
     });
 
-    let shared_drawn = Arc::new(Mutex::new(Vec::<f64>::new()));
+    // Decouple WGC capture from FFmpeg pipe I/O with a bounded channel and recycled frame buffers.
+    let (frame_tx, frame_rx) = sync_channel::<(f64, Vec<u8>)>(FRAME_QUEUE_CAPACITY);
+    let (free_tx, free_rx) = sync_channel::<Vec<u8>>(FRAME_QUEUE_CAPACITY + 2);
+    for _ in 0..INITIAL_POOL_BUFFERS {
+        let _ = free_tx.try_send(Vec::with_capacity(frame_bytes));
+    }
+
+    let dropped_queue_full = Arc::new(AtomicUsize::new(0));
+    let writer_handle = std::thread::Builder::new()
+        .name("shiori-wgc-writer".to_string())
+        .spawn(move || -> Vec<f64> {
+            let buffered = BufWriter::with_capacity(256 * 1024, stdin);
+            let Ok(mut mkv) = MatroskaRawBgraWriter::new(buffered, even_w, even_h) else {
+                return Vec::new();
+            };
+            let mut drawn_at = Vec::with_capacity(512);
+            while let Ok((captured_ms, buf)) = frame_rx.recv() {
+                if mkv.write_frame(captured_ms, &buf).is_err() {
+                    let _ = free_tx.try_send(buf);
+                    break;
+                }
+                drawn_at.push(captured_ms);
+                let _ = free_tx.try_send(buf);
+            }
+            let _ = mkv.flush();
+            // `mkv` (and FFmpeg's stdin) drops here, signaling clean EOF to FFmpeg.
+            drawn_at
+        })
+        .map_err(|e| format!("Failed to spawn WGC writer thread: {e}"))?;
 
     struct RecordFlags {
         crop: WgcCrop,
         even_w: u32,
         even_h: u32,
+        frame_bytes: usize,
         gate: Arc<Mutex<WgcGateState>>,
         capture_ready: Arc<AtomicBool>,
         recording_started: Arc<AtomicBool>,
         arming_unconfirmed: Arc<AtomicBool>,
         stop_flag: Arc<AtomicBool>,
-        stdin: Option<ChildStdin>,
-        drawn_at: Arc<Mutex<Vec<f64>>>,
+        frame_tx: Option<SyncSender<(f64, Vec<u8>)>>,
+        free_rx: Receiver<Vec<u8>>,
+        dropped_queue_full: Arc<AtomicUsize>,
     }
 
     struct RecordHandler {
         crop: WgcCrop,
         even_w: u32,
         even_h: u32,
+        frame_bytes: usize,
         gate: Arc<Mutex<WgcGateState>>,
         capture_ready: Arc<AtomicBool>,
         boundary_passed: bool,
         recording_started: Arc<AtomicBool>,
         arming_unconfirmed: Arc<AtomicBool>,
         stop_flag: Arc<AtomicBool>,
-        stdin: Option<ChildStdin>,
-        drawn_at: Arc<Mutex<Vec<f64>>>,
+        frame_tx: Option<SyncSender<(f64, Vec<u8>)>>,
+        free_rx: Receiver<Vec<u8>>,
+        allocated_buffers: usize,
+        dropped_queue_full: Arc<AtomicUsize>,
         scratch: Vec<u8>,
+    }
+
+    impl RecordHandler {
+        fn acquire_buffer(&mut self) -> Option<Vec<u8>> {
+            if let Ok(mut buf) = self.free_rx.try_recv() {
+                buf.clear();
+                return Some(buf);
+            }
+            if self.allocated_buffers < FRAME_QUEUE_CAPACITY + 2 {
+                self.allocated_buffers += 1;
+                return Some(Vec::with_capacity(self.frame_bytes));
+            }
+            None
+        }
     }
 
     impl GraphicsCaptureApiHandler for RecordHandler {
@@ -314,21 +578,23 @@ pub fn run_wgc_recording(
 
         fn new(mut ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
             ctx.flags.capture_ready.store(true, Ordering::SeqCst);
+            let frame_bytes = ctx.flags.frame_bytes;
             Ok(Self {
                 crop: ctx.flags.crop,
                 even_w: ctx.flags.even_w,
                 even_h: ctx.flags.even_h,
+                frame_bytes,
                 gate: ctx.flags.gate,
                 capture_ready: ctx.flags.capture_ready,
                 boundary_passed: false,
                 recording_started: ctx.flags.recording_started,
                 arming_unconfirmed: ctx.flags.arming_unconfirmed,
                 stop_flag: ctx.flags.stop_flag,
-                stdin: ctx.flags.stdin.take(),
-                drawn_at: ctx.flags.drawn_at,
-                scratch: Vec::with_capacity(
-                    (ctx.flags.even_w as usize) * (ctx.flags.even_h as usize) * 4,
-                ),
+                frame_tx: ctx.flags.frame_tx.take(),
+                free_rx: ctx.flags.free_rx,
+                allocated_buffers: INITIAL_POOL_BUFFERS,
+                dropped_queue_full: ctx.flags.dropped_queue_full,
+                scratch: Vec::with_capacity(frame_bytes),
             })
         }
 
@@ -339,7 +605,7 @@ pub fn run_wgc_recording(
         ) -> Result<(), Self::Error> {
             self.capture_ready.store(true, Ordering::SeqCst);
             if self.stop_flag.load(Ordering::Relaxed) {
-                self.stdin.take();
+                self.frame_tx.take();
                 control.stop();
                 return Ok(());
             }
@@ -400,16 +666,30 @@ pub fn run_wgc_recording(
                 return Ok(());
             }
 
-            if let Ok(buf) = frame.buffer_crop(sx, sy, ex, ey) {
+            if self.frame_tx.is_some() {
+                let Ok(buf) = frame.buffer_crop(sx, sy, ex, ey) else {
+                    return Ok(());
+                };
+                let Some(mut dst) = self.acquire_buffer() else {
+                    self.dropped_queue_full.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                };
                 let raw = buf.as_nopadding_buffer(&mut self.scratch);
-                if let Some(ref mut pipe) = self.stdin {
-                    if pipe.write_all(raw).is_ok() {
+                dst.extend_from_slice(raw);
+                let send_res = self
+                    .frame_tx
+                    .as_ref()
+                    .map(|tx| tx.try_send((now_ms, dst)));
+                match send_res {
+                    Some(Ok(())) => {
                         self.recording_started.store(true, Ordering::SeqCst);
-                        if let Ok(mut list) = self.drawn_at.lock() {
-                            list.push(now_ms);
-                        }
-                    } else {
-                        self.stdin.take();
+                    }
+                    Some(Err(TrySendError::Full(_))) => {
+                        self.allocated_buffers = self.allocated_buffers.saturating_sub(1);
+                        self.dropped_queue_full.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Some(Err(TrySendError::Disconnected(_))) | None => {
+                        self.frame_tx.take();
                         control.stop();
                         return Ok(());
                     }
@@ -417,14 +697,14 @@ pub fn run_wgc_recording(
             }
 
             if self.stop_flag.load(Ordering::Relaxed) {
-                self.stdin.take();
+                self.frame_tx.take();
                 control.stop();
             }
             Ok(())
         }
 
         fn on_closed(&mut self) -> Result<(), Self::Error> {
-            self.stdin.take();
+            self.frame_tx.take();
             Ok(())
         }
     }
@@ -445,13 +725,15 @@ pub fn run_wgc_recording(
             crop,
             even_w,
             even_h,
+            frame_bytes,
             gate,
             capture_ready,
             recording_started,
             arming_unconfirmed,
             stop_flag,
-            stdin: Some(stdin),
-            drawn_at: shared_drawn.clone(),
+            frame_tx: Some(frame_tx),
+            free_rx,
+            dropped_queue_full: dropped_queue_full.clone(),
         },
     );
 
@@ -460,6 +742,7 @@ pub fn run_wgc_recording(
         Err(e) => {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = writer_handle.join();
             if let Some(h) = stderr_tail {
                 let _ = h.join();
             }
@@ -488,10 +771,21 @@ pub fn run_wgc_recording(
     }
 
     let stop_res = control.stop();
+    let drawn_at = writer_handle.join().unwrap_or_default();
     let wait_res = wait_ffmpeg_child(child);
     let stderr_text = stderr_tail
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
+    if drawn_at.is_empty() {
+        // Short/empty recordings emit zero frames; return empty `drawn_at` so caller shows the
+        // empty-recording warning rather than an encoder failure error.
+        return Ok(WgcRecordingResult {
+            video_path: out_video_webm,
+            drawn_at,
+            width: even_w,
+            height: even_h,
+        });
+    }
     if let Err(err) = wait_res {
         let trimmed = stderr_text.trim();
         if !trimmed.is_empty() {
@@ -503,10 +797,21 @@ pub fn run_wgc_recording(
         eprintln!("[wgc] capture stop note: {e}");
     }
 
-    let drawn_at = shared_drawn
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
+    let dropped = dropped_queue_full.load(Ordering::Relaxed);
+    let dur_sec = if drawn_at.len() >= 2 {
+        ((drawn_at.last().unwrap() - drawn_at[0]) / 1000.0).max(0.001)
+    } else {
+        0.0
+    };
+    let avg_fps = if dur_sec > 0.0 {
+        (drawn_at.len() as f64) / dur_sec
+    } else {
+        0.0
+    };
+    log_info(&format!(
+        "[wgc] encoded {} frames ({even_w}x{even_h}, {dur_sec:.2}s, {avg_fps:.1} fps, libvpx threads={enc_threads}, queue_dropped={dropped})",
+        drawn_at.len()
+    ));
 
     Ok(WgcRecordingResult {
         video_path: out_video_webm,
@@ -556,4 +861,64 @@ pub fn run_wgc_recording(
     _stop_flag: Arc<AtomicBool>,
 ) -> Result<WgcRecordingResult, String> {
     Err("WGC recording is only supported on Windows".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ebml_vint_encodes_1_to_4_bytes() {
+        let mut v = Vec::new();
+        encode_ebml_vint(0, &mut v);
+        assert_eq!(v, vec![0x80]);
+
+        v.clear();
+        encode_ebml_vint(126, &mut v);
+        assert_eq!(v, vec![0xfe]);
+
+        v.clear();
+        encode_ebml_vint(127, &mut v);
+        assert_eq!(v, vec![0x40, 0x7f]);
+
+        // 1080p BGRA SimpleBlock payload (8,294,404 bytes)
+        v.clear();
+        encode_ebml_vint(1920 * 1080 * 4 + 4, &mut v);
+        assert_eq!(v.len(), 4);
+        assert_eq!(v[0] & 0xf0, 0x10);
+    }
+
+    #[test]
+    fn matroska_writer_assigns_monotonic_1ms_pts_and_rolls_clusters() {
+        let mut out = Vec::new();
+        let mut writer = MatroskaRawBgraWriter::new(&mut out, 2, 2).unwrap();
+        let frame = vec![0u8; 16];
+
+        // Start at arbitrary epoch ms; first frame -> 0ms
+        assert_eq!(writer.write_frame(1_700_000_000_000.0, &frame).unwrap(), 0);
+        // 16.67ms -> 17ms
+        assert_eq!(writer.write_frame(1_700_000_000_016.67, &frame).unwrap(), 17);
+        // Same-ms clock glitch bumps monotonically by +1ms rather than duplicating PTS
+        assert_eq!(writer.write_frame(1_700_000_000_016.8, &frame).unwrap(), 18);
+        // Jump past 20s rollover boundary starts a new Cluster cleanly
+        assert_eq!(writer.write_frame(1_700_000_025_000.0, &frame).unwrap(), 25_000);
+        assert_eq!(writer.cluster_base_ms, Some(25_000));
+        assert_eq!(writer.write_frame(1_700_000_025_016.0, &frame).unwrap(), 25_016);
+        writer.flush().unwrap();
+
+        // Starts with EBML magic bytes
+        assert_eq!(&out[0..4], &[0x1a, 0x45, 0xdf, 0xa3]);
+        // Contains two Cluster headers (0x1f 0x43 0xb6 0x75)
+        let cluster_count = out
+            .windows(4)
+            .filter(|w| *w == [0x1f, 0x43, 0xb6, 0x75])
+            .count();
+        assert_eq!(cluster_count, 2);
+    }
+
+    #[test]
+    fn encoder_threads_respects_bounds() {
+        assert!((2..=4).contains(&encoder_threads_for(1180, 662)));
+        assert!((2..=6).contains(&encoder_threads_for(1920, 1080)));
+    }
 }
