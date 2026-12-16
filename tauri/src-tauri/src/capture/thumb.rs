@@ -24,6 +24,34 @@ pub fn thumb_path_for(paths: &AppPaths, original_path: &Path, ext: &str) -> Path
     paths.thumbnails_dir.join(format!("{stem}_t{ext}"))
 }
 
+/// Generates a 480px-wide JPEG thumbnail (quality 85) directly from an in-memory `RgbImage`
+/// without re-reading or re-decoding the saved PNG from disk.
+pub fn create_image_thumb_from_rgb(
+    img: &image::ImageBuffer<image::Rgb<u8>, Vec<u8>>,
+    dst: &Path,
+) -> Result<(), String> {
+    let (w, h) = (img.width(), img.height());
+    let resized_owned;
+    let rgb_ref = if w > THUMB_TARGET_WIDTH {
+        let target_h = ((u64::from(h) * u64::from(THUMB_TARGET_WIDTH)) as f64 / f64::from(w))
+            .round()
+            .max(1.0) as u32;
+        resized_owned = image::imageops::resize(img, THUMB_TARGET_WIDTH, target_h, FilterType::Triangle);
+        &resized_owned
+    } else {
+        img
+    };
+
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut buf = Vec::new();
+    let mut enc = JpegEncoder::new_with_quality(&mut buf, THUMB_JPEG_QUALITY);
+    enc.encode_image(rgb_ref)
+        .map_err(|e| format!("JPEG encode failed: {e}"))?;
+    std::fs::write(dst, buf).map_err(|e| format!("Failed to write thumb {}: {e}", dst.display()))
+}
+
 /// Generates a 480px-wide JPEG thumbnail (quality 85), matching `app/src/main/capture/image-thumb.ts`.
 pub fn create_image_thumb(src: &Path, dst: &Path) -> Result<(), String> {
     let img = image::open(src).map_err(|e| format!("Failed to open image {}: {e}", src.display()))?;

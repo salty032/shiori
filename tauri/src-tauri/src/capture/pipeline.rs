@@ -5,14 +5,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::Local;
 use image::imageops::FilterType;
-use image::{ImageBuffer, Rgba};
+use image::{ImageBuffer, Rgb, Rgba};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::browser::bridge::{BrowserWindowRect, ExtensionBridge};
 use crate::browser::ws_server::{AppToExtensionMessage, VideoRect, VideoSize};
 use crate::capture::tagger::spawn_auto_tag;
-use crate::capture::thumb::{create_image_thumb, thumb_path_for};
+use crate::capture::thumb::{create_image_thumb_from_rgb, thumb_path_for};
 use crate::capture::unscale::{unscale_bilinear, UNSCALE_MAX_RESIDUAL};
 use crate::db::ShioriDb;
 use crate::system::settings::SettingsStore;
@@ -153,6 +153,7 @@ impl CaptureCoordinator {
         let settings = settings_store.get();
         let lang = settings.language;
 
+        let started_at = Instant::now();
         // 1. Hide player UI and request fresh timecode from browser extension
         let mut post_guard = PostCaptureGuard {
             bridge: bridge.clone(),
@@ -397,10 +398,15 @@ impl CaptureCoordinator {
             let filename = format!("cap_{now_ms}_{}.png", uuid::Uuid::new_v4());
             let filepath = sub_dir.join(filename);
 
-            save_bgra_as_png(&final_bgra, final_w, final_h, &filepath)?;
+            let img = bgra_to_rgb_image(&final_bgra, final_w, final_h);
+            let t_png = Instant::now();
+            save_rgb_as_png(&img, &filepath)?;
+            let png_ms = t_png.elapsed().as_millis();
 
+            let t_thumb = Instant::now();
             let thumb_path = thumb_path_for(&db_clone.paths, &filepath, ".jpg");
-            let thumb_ok = create_image_thumb(&filepath, &thumb_path).is_ok();
+            let thumb_ok = create_image_thumb_from_rgb(&img, &thumb_path).is_ok();
+            let thumb_ms = t_thumb.elapsed().as_millis();
             let thumb_str = if thumb_ok {
                 Some(thumb_path.to_string_lossy().to_string())
             } else {
@@ -425,6 +431,14 @@ impl CaptureCoordinator {
                 thumb_str.as_deref(),
             ) {
                 Ok(id) => {
+                    eprintln!(
+                        "[capture] saved id={id} {}x{} total={}ms (png={}ms, thumb={}ms)",
+                        final_w,
+                        final_h,
+                        started_at.elapsed().as_millis(),
+                        png_ms,
+                        thumb_ms
+                    );
                     let tag_target = if thumb_ok {
                         thumb_path
                     } else {
@@ -622,6 +636,16 @@ fn crop_bgra(src: &[u8], src_w: u32, crop: CropRect) -> Vec<u8> {
     out
 }
 
+fn bgra_to_rgb_image(bgra: &[u8], w: u32, h: u32) -> ImageBuffer<Rgb<u8>, Vec<u8>> {
+    let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+    for src in bgra.chunks_exact(4) {
+        rgb.push(src[2]);
+        rgb.push(src[1]);
+        rgb.push(src[0]);
+    }
+    ImageBuffer::from_raw(w, h, rgb).expect("buffer matches dimensions")
+}
+
 fn bgra_to_rgba_image(bgra: &[u8], w: u32, h: u32) -> ImageBuffer<Rgba<u8>, Vec<u8>> {
     let mut rgba = vec![0u8; bgra.len()];
     for (dst, src) in rgba.chunks_exact_mut(4).zip(bgra.chunks_exact(4)) {
@@ -634,22 +658,24 @@ fn bgra_to_rgba_image(bgra: &[u8], w: u32, h: u32) -> ImageBuffer<Rgba<u8>, Vec<
 }
 
 fn is_likely_black_frame(bgra: &[u8], w: u32, h: u32) -> bool {
-    if w == 0 || h == 0 || bgra.len() < 4 {
+    if w == 0 || h == 0 || bgra.len() < (w as usize) * (h as usize) * 4 {
         return false;
     }
-    let img = bgra_to_rgba_image(bgra, w, h);
-    let sample = image::imageops::resize(
-        &img,
-        BLACK_FRAME_SAMPLE_W,
-        BLACK_FRAME_SAMPLE_H,
-        FilterType::Triangle,
-    );
-    for px in sample.pixels() {
-        if px[0] > BLACK_FRAME_MAX_CHANNEL
-            || px[1] > BLACK_FRAME_MAX_CHANNEL
-            || px[2] > BLACK_FRAME_MAX_CHANNEL
-        {
-            return false;
+    // Sample a 32x18 grid directly in BGRA without allocating or resizing the full 1080p/4K buffer
+    let cols = BLACK_FRAME_SAMPLE_W.min(w);
+    let rows = BLACK_FRAME_SAMPLE_H.min(h);
+    for r in 0..rows {
+        let y = ((u64::from(r) * 2 + 1) * u64::from(h)) / (u64::from(rows) * 2);
+        let row_base = (y as usize) * (w as usize);
+        for c in 0..cols {
+            let x = ((u64::from(c) * 2 + 1) * u64::from(w)) / (u64::from(cols) * 2);
+            let off = (row_base + x as usize) * 4;
+            if bgra[off] > BLACK_FRAME_MAX_CHANNEL
+                || bgra[off + 1] > BLACK_FRAME_MAX_CHANNEL
+                || bgra[off + 2] > BLACK_FRAME_MAX_CHANNEL
+            {
+                return false;
+            }
         }
     }
     true
@@ -701,10 +727,21 @@ fn shrink_capture_bgra(
     (out_bgra, target_w, limit_h)
 }
 
-fn save_bgra_as_png(bgra: &[u8], w: u32, h: u32, path: &PathBuf) -> Result<(), String> {
-    let img = bgra_to_rgba_image(bgra, w, h);
-    img.save(path)
-        .map_err(|e| format!("Failed to save PNG {}: {e}", path.display()))
+fn save_rgb_as_png(
+    img: &ImageBuffer<Rgb<u8>, Vec<u8>>,
+    path: &PathBuf,
+) -> Result<(), String> {
+    use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
+    use image::ImageEncoder;
+    use std::io::BufWriter;
+
+    let file = std::fs::File::create(path)
+        .map_err(|e| format!("Failed to create PNG {}: {e}", path.display()))?;
+    let writer = BufWriter::with_capacity(256 * 1024, file);
+    // Fast lossless RGB8 PNG encoding (25% less data than RGBA8 + ~5x faster than Default+Adaptive)
+    let enc = PngEncoder::new_with_quality(writer, CompressionType::Fast, PngFilter::Sub);
+    enc.write_image(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgb8)
+        .map_err(|e| format!("Failed to encode PNG {}: {e}", path.display()))
 }
 
 #[cfg(test)]
