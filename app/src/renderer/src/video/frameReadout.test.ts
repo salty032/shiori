@@ -183,7 +183,7 @@ describe('frameReadout - 何を出すか', () => {
   })
 
   // 注記は重ねない。**重いものが 1 つだけ出る**（並べると判断が変わらないのに読む量だけ増える）。
-  // 30fps を超える素材は精度を保証しない。要注意・撮り逃し・抜けのどれより先に「精度保証外」だけを出す。
+  // 60fps を超える素材は精度を保証しない。要注意・撮り逃し・抜けのどれより先に「精度保証外」だけを出す。
   it('精度を保証しない素材では、要注意や撮り逃しの代わりに「精度保証外」とだけ出す', () => {
     const f = frames({ quality: [FRAME_QUALITY.captured, FRAME_QUALITY.reused, FRAME_QUALITY.captured, FRAME_QUALITY.captured] })
     const out = frameReadout({ ...base, kind: 'source', frames: f, index: buildGapIndex(f), idx: 1, unreliable: true, guaranteed: false }, tr)

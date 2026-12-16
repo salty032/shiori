@@ -15,6 +15,7 @@ use crate::capture::thumb::{extract_video_thumb, thumb_path_for};
 use crate::commands::AppState;
 use crate::db::ShioriDb;
 use crate::system::busy::BusyTaskKind;
+use crate::system::diag_log::log_info;
 use crate::system::settings::SettingsStore;
 use crate::system::tray::set_tray_recording;
 use crate::types::Lang;
@@ -652,9 +653,9 @@ impl VideoRecorder {
 
         let gaps_seen = report_gaps.load(Ordering::Relaxed);
         if gaps_seen > 0 {
-            eprintln!(
+            log_info(&format!(
                 "[frame-match] source frame reports were interrupted {gaps_seen} time(s) during the recording"
-            );
+            ));
         }
 
         let start_doubts = StartDoubts {
@@ -968,14 +969,14 @@ pub fn verify_clip_frames(
         {
             match rematched.refined {
                 Some(RematchRefinement::Thumbnails { decided, moved }) => {
-                    eprintln!(
+                    log_info(&format!(
                         "[frame-thumbs] image {image_id}: {decided} row(s) decided by thumbnails, {moved} moved"
-                    );
+                    ));
                 }
                 Some(RematchRefinement::WholeRecording { delay_ms, moved }) => {
-                    eprintln!(
+                    log_info(&format!(
                         "[frame-align] image {image_id}: delay {delay_ms}ms, {moved} row(s) moved"
-                    );
+                    ));
                 }
                 None => {}
             }
@@ -988,14 +989,14 @@ pub fn verify_clip_frames(
                 .iter()
                 .filter(|m| before.get(&m.media_time.to_bits()) != Some(&m.frame_index))
                 .count();
-            eprintln!(
+            log_info(&format!(
                 "[frame-match] image {image_id}: re-picked by picture at {}ms (candidates {}..{}ms); {} of {} row(s) moved",
                 rematched.offset_ms,
                 rematched.tied_range_ms.0,
                 rematched.tied_range_ms.1,
                 moved,
                 rematched.matches.len()
-            );
+            ));
             if moved > 0 || rematched.matches.len() != table.len() {
                 frames = rematched.matches;
                 let counts = count_frame_table(&frames);
@@ -1110,6 +1111,10 @@ pub fn verify_clip_frames(
     let (with_gaps, _) = apply_anime_gap_estimates(&frames, &decoded.signatures, &decoded.pts);
     let counts = count_frame_table(&with_gaps);
     if counts.uncaptured == 0 {
+        log_info(&format!(
+            "[frame-verify] image {image_id}: rows={} uncaptured=0 unreported={} misaligned={} anime_missing={}",
+            counts.source_frames, counts.unreported, counts.misaligned, counts.anime_missing
+        ));
         if db
             .save_video_frames_and_counts(image_id, &with_gaps, counts, None)
             .is_ok()
@@ -1133,6 +1138,15 @@ pub fn verify_clip_frames(
 
     let (verified, ambiguous) = verify_frame_table(&with_gaps, &decoded.signatures);
     let final_counts = count_frame_table(&verified);
+    log_info(&format!(
+        "[frame-verify] image {image_id}: rows={} uncaptured={} ambiguous={} unreported={} misaligned={} anime_missing={}",
+        final_counts.source_frames,
+        final_counts.uncaptured,
+        ambiguous,
+        final_counts.unreported,
+        final_counts.misaligned,
+        final_counts.anime_missing
+    ));
     if db
         .save_video_frames_and_counts(image_id, &verified, final_counts, Some(ambiguous))
         .is_ok()

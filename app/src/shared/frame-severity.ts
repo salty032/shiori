@@ -32,12 +32,11 @@ export function isReuseSevere(reused: number, rows: number): boolean {
 }
 
 /**
- * コマの精度を保証する素材 fps の上限（2026-11-20 本人の判断）。29.97 / 30fps を含むよう幅を持たせる。
- * これを超える素材は、今の撮り方では毎秒の供給がコマ数に届かず全部は撮れない（docs/ANIME-FRAMES.md
- * 「コマ送りが保証すべきこと」）うえ、作画のコマを数える対象でもない（タイムシートは 24fps 前後だけ）。
- * 判定（要注意・撮り逃し・抜け）を出しても意味が無いので出さず、「精度保証外」とだけ出す。
+ * コマの精度を保証する素材 fps の上限（Tauri v2 + WGC 直結の 120fps 上限・1ms PTS 記録前提）。
+ * 59.94 / 60fps を含むよう幅を持たせる。これを超える高フレームレート素材（120fps 等）は
+ * 毎秒の供給がコマ数に届かないため、判定（要注意・撮り逃し・抜け）を出さず「精度保証外」とだけ出す。
  */
-export const PRECISION_FPS_MAX = 30.5
+export const PRECISION_FPS_MAX = 60.5
 
 /** この素材 fps でコマの精度を保証するか。fps が分からない録画は今までどおり判定する（true）。 */
 export function isPrecisionGuaranteed(fps: number | null | undefined): boolean {
