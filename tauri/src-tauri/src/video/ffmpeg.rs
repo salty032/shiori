@@ -66,17 +66,29 @@ impl RecordingEncoder {
     }
 }
 
+fn gpu_recording_vf(output_size: Option<(u32, u32)>) -> String {
+    match output_size {
+        Some((w, h)) => {
+            format!("scale={w}:{h}:flags=lanczos:out_color_matrix=bt709:out_range=tv,format=nv12")
+        }
+        None => GPU_BT709_VF.to_string(),
+    }
+}
+
 /// Builds the FFmpeg arguments for streaming WGC raw BGRA Matroska input (`pipe:0`) into
 /// `out_path` with exact 1ms VFR PTS preservation (`-fps_mode passthrough -enc_time_base 1/1000`).
+/// When `output_size` is `Some((w, h))`, downscales with Lanczos in the same filter pass.
 pub fn build_recording_ffmpeg_args(
     encoder: RecordingEncoder,
     out_path: &Path,
     bitrate_bps: u32,
     cpu_threads: usize,
     keyframe_interval: &str,
+    output_size: Option<(u32, u32)>,
 ) -> Vec<String> {
     let bitrate_arg = bitrate_bps.max(1_000_000).to_string();
     let threads_arg = cpu_threads.max(1).to_string();
+    let gpu_vf = gpu_recording_vf(output_size);
     let mut args = vec![
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
@@ -100,7 +112,7 @@ pub fn build_recording_ffmpeg_args(
             // timebase scaling, and explicit BT.709 conversion keeps HD anime colors accurate.
             args.extend([
                 "-vf".to_string(),
-                GPU_BT709_VF.to_string(),
+                gpu_vf,
                 "-c:v".to_string(),
                 "h264_nvenc".to_string(),
                 "-profile:v".to_string(),
@@ -130,7 +142,7 @@ pub fn build_recording_ffmpeg_args(
         RecordingEncoder::H264Qsv => {
             args.extend([
                 "-vf".to_string(),
-                GPU_BT709_VF.to_string(),
+                gpu_vf,
                 "-c:v".to_string(),
                 "h264_qsv".to_string(),
                 "-profile:v".to_string(),
@@ -156,7 +168,7 @@ pub fn build_recording_ffmpeg_args(
         RecordingEncoder::H264Amf => {
             args.extend([
                 "-vf".to_string(),
-                GPU_BT709_VF.to_string(),
+                gpu_vf,
                 "-c:v".to_string(),
                 "h264_amf".to_string(),
                 "-profile:v".to_string(),
@@ -186,7 +198,7 @@ pub fn build_recording_ffmpeg_args(
         RecordingEncoder::H264Mf => {
             args.extend([
                 "-vf".to_string(),
-                GPU_BT709_VF.to_string(),
+                gpu_vf,
                 "-c:v".to_string(),
                 "h264_mf".to_string(),
                 "-rate_control".to_string(),
@@ -208,9 +220,15 @@ pub fn build_recording_ffmpeg_args(
             ]);
         }
         RecordingEncoder::Libvpx => {
+            if let Some((w, h)) = output_size {
+                args.extend([
+                    "-vf".to_string(),
+                    format!("scale={w}:{h}:flags=lanczos,format=yuv420p"),
+                ]);
+            } else {
+                args.extend(["-pix_fmt".to_string(), "yuv420p".to_string()]);
+            }
             args.extend([
-                "-pix_fmt".to_string(),
-                "yuv420p".to_string(),
                 "-c:v".to_string(),
                 "libvpx".to_string(),
                 "-deadline".to_string(),
@@ -1419,18 +1437,34 @@ mod tests {
             RecordingEncoder::Libvpx,
         ] {
             let out = Path::new("out.mkv");
-            let args = build_recording_ffmpeg_args(enc, out, 12_000_000, 4, "10");
+            let args = build_recording_ffmpeg_args(enc, out, 12_000_000, 4, "10", None);
             assert!(args.windows(2).any(|w| w == ["-fps_mode", "passthrough"]));
             assert!(args.windows(2).any(|w| w == ["-enc_time_base", "1/1000"]));
             assert!(args.windows(2).any(|w| w == ["-g", "10"]));
             assert!(args.windows(2).any(|w| w == ["-c:v", enc.name()]));
             if enc.is_mp4() {
                 assert!(args.windows(2).any(|w| w == ["-bf", "0"]));
+                assert!(args.windows(2).any(|w| w == ["-vf", GPU_BT709_VF]));
                 assert_eq!(enc.temp_ext(), "mkv");
                 assert_eq!(enc.final_ext(), "mp4");
             } else {
+                assert!(args.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
                 assert_eq!(enc.temp_ext(), "webm");
                 assert_eq!(enc.final_ext(), "webm");
+            }
+
+            let scaled = build_recording_ffmpeg_args(enc, out, 12_000_000, 4, "10", Some((1280, 720)));
+            if enc.is_mp4() {
+                assert!(scaled.windows(2).any(|w| {
+                    w == [
+                        "-vf",
+                        "scale=1280:720:flags=lanczos:out_color_matrix=bt709:out_range=tv,format=nv12",
+                    ]
+                }));
+            } else {
+                assert!(scaled.windows(2).any(|w| {
+                    w == ["-vf", "scale=1280:720:flags=lanczos,format=yuv420p"]
+                }));
             }
         }
     }

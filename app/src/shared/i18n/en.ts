@@ -592,7 +592,6 @@ export const en: Record<keyof typeof ja, string> = {
   'settings.usageModelAbsent': 'Not downloaded',
   'settings.videoExport': 'Video export',
   'settings.captureResize': 'Saved resolution',
-  'settings.captureResizeTarget': 'Images',
   'settings.captureResize.source': 'Auto',
   'settings.captureResize.fhd': '1080p',
   'settings.captureResize.hd': '720p',

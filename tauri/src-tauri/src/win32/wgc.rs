@@ -593,6 +593,8 @@ pub fn capture_window_wgc_cropped(
 pub struct WgcRecordingConfig {
     pub video_bitrate_bps: u32,
     pub encoder: RecordingEncoder,
+    /// Optional target `(width, height)` to downscale to inside FFmpeg during encoding.
+    pub output_size: Option<(u32, u32)>,
 }
 
 /// Runs a Windows Graphics Capture session on `device_name`:
@@ -631,8 +633,18 @@ pub fn run_wgc_recording(
     // H.264/VP8/YUV420 requires even dimensions
     let even_w = (crop.width & !1).max(2);
     let even_h = (crop.height & !1).max(2);
+    let scale_to = config.output_size.and_then(|(w, h)| {
+        let tw = (w & !1).max(2).min(even_w);
+        let th = (h & !1).max(2).min(even_h);
+        if tw < even_w || th < even_h {
+            Some((tw, th))
+        } else {
+            None
+        }
+    });
+    let (out_w, out_h) = scale_to.unwrap_or((even_w, even_h));
     let frame_bytes = (even_w as usize) * (even_h as usize) * 4;
-    let enc_threads = encoder_threads_for(even_w, even_h);
+    let enc_threads = encoder_threads_for(out_w, out_h);
     let encoder = config.encoder;
     let ffmpeg_args = build_recording_ffmpeg_args(
         encoder,
@@ -640,6 +652,7 @@ pub fn run_wgc_recording(
         config.video_bitrate_bps,
         enc_threads,
         KEYFRAME_INTERVAL_FRAMES,
+        scale_to,
     );
 
     struct RecordFlags {
@@ -1097,8 +1110,8 @@ pub fn run_wgc_recording(
         return Ok(WgcRecordingResult {
             video_path: out_video_webm,
             drawn_at,
-            width: even_w,
-            height: even_h,
+            width: out_w,
+            height: out_h,
         });
     }
     if let Err(err) = wait_res {
@@ -1123,8 +1136,13 @@ pub fn run_wgc_recording(
     } else {
         0.0
     };
+    let dim_log = if scale_to.is_some() {
+        format!("{even_w}x{even_h}->{out_w}x{out_h}")
+    } else {
+        format!("{out_w}x{out_h}")
+    };
     log_info(&format!(
-        "[wgc] encoded {} frames ({even_w}x{even_h}, {dur_sec:.2}s, {avg_fps:.1} fps, mode={capture_mode}, encoder={}, queue_dropped={dropped})",
+        "[wgc] encoded {} frames ({dim_log}, {dur_sec:.2}s, {avg_fps:.1} fps, mode={capture_mode}, encoder={}, queue_dropped={dropped})",
         drawn_at.len(),
         encoder.name()
     ));
@@ -1132,8 +1150,8 @@ pub fn run_wgc_recording(
     Ok(WgcRecordingResult {
         video_path: out_video_webm,
         drawn_at,
-        width: even_w,
-        height: even_h,
+        width: out_w,
+        height: out_h,
     })
 }
 

@@ -9,8 +9,10 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::browser::bridge::ExtensionBridge;
-use crate::browser::ws_server::{AppToExtensionMessage, ExtensionMessage};
-use crate::capture::pipeline::{compute_video_crop, CaptureDoneEvent};
+use crate::browser::ws_server::{AppToExtensionMessage, ExtensionMessage, VideoSize};
+use crate::capture::pipeline::{
+    compute_video_crop, resolve_capture_height_limit, CaptureDoneEvent,
+};
 use crate::capture::thumb::{extract_video_thumb, thumb_path_for};
 use crate::commands::AppState;
 use crate::db::ShioriDb;
@@ -18,7 +20,7 @@ use crate::system::busy::BusyTaskKind;
 use crate::system::diag_log::{log_error, log_info, log_warn};
 use crate::system::settings::SettingsStore;
 use crate::system::tray::set_tray_recording;
-use crate::types::Lang;
+use crate::types::{CaptureResize, Lang};
 use crate::video::ffmpeg::{
     detect_recording_encoder, get_frame_signatures, get_video_frame_pts, mux_video_and_pcm_audio,
     remux_video_to_mp4,
@@ -470,6 +472,14 @@ impl VideoRecorder {
             .map(|d| 1000.0 / d);
         let bitrate_bps = video_bitrate_for(supply_fps_est, hint_source_fps);
 
+        let source_video_size = latest.as_ref().and_then(|m| m.video_size).or(tc.video_size);
+        let output_size = resolve_video_output_size(
+            phys_crop.w,
+            phys_crop.h,
+            phys_crop.inset,
+            settings.capture_resize,
+            source_video_size,
+        );
         let wgc_crop = WgcCrop {
             x: phys_crop.x,
             y: phys_crop.y,
@@ -479,6 +489,7 @@ impl VideoRecorder {
         let wgc_cfg = WgcRecordingConfig {
             video_bitrate_bps: bitrate_bps,
             encoder,
+            output_size,
         };
         let dev_name = display.device_name.clone();
         let ff_wgc = ffmpeg_path.clone();
@@ -1387,5 +1398,130 @@ fn format_clip_saved_final(
             Lang::Ja => format!("録画を保存しました（{duration}{notes}）"),
             Lang::En => format!("Recording saved ({duration}{notes})"),
         }
+    }
+}
+
+const VIDEO_RESIZE_ASPECT_TOLERANCE: f64 = 0.01;
+
+/// Resolves the target even `(width, height)` for downscaling a recorded video according to
+/// `capture_resize` and the browser's reported stream resolution (`videoWidth x videoHeight`).
+/// Returns `None` when no downscaling is needed (never upscales).
+pub fn resolve_video_output_size(
+    crop_w: u32,
+    crop_h: u32,
+    inset: u32,
+    resize_mode: CaptureResize,
+    source_size: Option<VideoSize>,
+) -> Option<(u32, u32)> {
+    let even_w = (crop_w & !1).max(2);
+    let even_h = (crop_h & !1).max(2);
+    let source_h = source_size
+        .filter(|s| s.width.is_finite() && s.height.is_finite() && s.width > 0.0 && s.height > 0.0)
+        .map(|s| s.height.round() as u32);
+    let limit_h = resolve_capture_height_limit(resize_mode, source_h)?;
+    if even_h <= limit_h {
+        return None;
+    }
+
+    let target_h = (limit_h & !1).max(2);
+    if target_h >= even_h {
+        return None;
+    }
+
+    let exact_source_w = source_size.and_then(|src| {
+        if !src.width.is_finite() || !src.height.is_finite() || src.width <= 0.0 || src.height <= 0.0
+        {
+            return None;
+        }
+        let sw = src.width.round() as u32;
+        let sh = src.height.round() as u32;
+        if sh != limit_h || sw < 2 || sh < 2 {
+            return None;
+        }
+        let shown_aspect = f64::from(crop_w + 2 * inset) / f64::from(crop_h + 2 * inset);
+        let src_aspect = f64::from(sw) / f64::from(sh);
+        if (shown_aspect / src_aspect - 1.0).abs() <= VIDEO_RESIZE_ASPECT_TOLERANCE {
+            Some((sw & !1).max(2))
+        } else {
+            None
+        }
+    });
+
+    let target_w = match exact_source_w {
+        Some(sw) => sw,
+        None => {
+            let raw_w = ((f64::from(even_w) * f64::from(target_h)) / f64::from(even_h))
+                .round()
+                .max(2.0) as u32;
+            ((raw_w + 1) & !1).max(2)
+        }
+    }
+    .min(even_w);
+
+    if target_w < even_w || target_h < even_h {
+        Some((target_w, target_h))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vs(w: f64, h: f64) -> Option<VideoSize> {
+        Some(VideoSize {
+            width: w,
+            height: h,
+        })
+    }
+
+    #[test]
+    fn video_resize_respects_mode_and_never_upscales() {
+        // Screen mode ("No limit") never scales
+        assert_eq!(
+            resolve_video_output_size(1920, 1080, 0, CaptureResize::Screen, vs(1280.0, 720.0)),
+            None
+        );
+        // Source mode: 720p stream fullscreened on 1080p -> 1280x720
+        assert_eq!(
+            resolve_video_output_size(1920, 1080, 0, CaptureResize::Source, vs(1280.0, 720.0)),
+            Some((1280, 720))
+        );
+        // Source mode: 720p stream in 1694x952 windowed mode (with 1px inset) -> exact 1280x720
+        assert_eq!(
+            resolve_video_output_size(1694, 952, 1, CaptureResize::Source, vs(1280.0, 720.0)),
+            Some((1280, 720))
+        );
+        // Source mode: 1080p stream fullscreened on 4K -> 1920x1080
+        assert_eq!(
+            resolve_video_output_size(3840, 2160, 0, CaptureResize::Source, vs(1920.0, 1080.0)),
+            Some((1920, 1080))
+        );
+        // Source mode: 1080p stream in smaller 1694x952 window -> None (never upscales!)
+        assert_eq!(
+            resolve_video_output_size(1694, 952, 1, CaptureResize::Source, vs(1920.0, 1080.0)),
+            None
+        );
+        // Source mode: 1080p stream fullscreened on 1080p -> None
+        assert_eq!(
+            resolve_video_output_size(1920, 1080, 0, CaptureResize::Source, vs(1920.0, 1080.0)),
+            None
+        );
+        // HD cap on 1080p stream fullscreened on 1080p -> 1280x720
+        assert_eq!(
+            resolve_video_output_size(1920, 1080, 0, CaptureResize::Hd, vs(1920.0, 1080.0)),
+            Some((1280, 720))
+        );
+        // FHD cap on 4K stream on 4K monitor -> 1920x1080
+        assert_eq!(
+            resolve_video_output_size(3840, 2160, 0, CaptureResize::Fhd, vs(3840.0, 2160.0)),
+            Some((1920, 1080))
+        );
+        // Non-16:9 crop with HD cap produces even dimensions preserving aspect ratio
+        let res = resolve_video_output_size(1920, 800, 0, CaptureResize::Hd, None).unwrap();
+        assert_eq!(res.1, 720);
+        assert_eq!(res.0 % 2, 0);
+        assert_eq!(res.0, 1728);
     }
 }

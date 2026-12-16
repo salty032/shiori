@@ -129,12 +129,11 @@ export default function SettingsDataTab(p: Props) {
             </div>
           )}
           {captureRootStatus && <div style={{ ...s.statusLine, ...(captureRootStatus.error ? s.statusLineError : s.statusLineOk) }}>{captureRootStatus.text}</div>}
-          {/* 撮った静止画をどの解像度まで保存するか。容量の話なので保存場所と同じまとまりに置く
-              （4K 環境で C ドライブが埋まる、という声から入れた設定）。名前に「画像」を添えているのは、
-              録画には効かないことを説明を読まずに読み取らせるため。 */}
+          {/* 撮った静止画・録画をどの解像度まで保存するか。容量の話なので保存場所と同じまとまりに置く
+              （4K 環境で C ドライブが埋まる、という声から入れた設定）。 */}
           <div style={s.row}>
             <div style={s.cardText}>
-              <span style={s.label}>{t('settings.captureResize')}（{t('settings.captureResizeTarget')}）</span>
+              <span style={s.label}>{t('settings.captureResize')}</span>
               <span style={s.hint}>{t('settings.captureResizeHint')}</span>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: space.x4 }}>
