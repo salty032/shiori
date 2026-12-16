@@ -35,16 +35,6 @@ export function useContextMenuItems({ open, single, onExport, onDelete, showToas
           )
         },
       })
-      if (typeof window.api.openPinWindow === 'function') {
-        items.push({
-          label: t('action.pinWindow'),
-          onClick: () => {
-            window.api.openPinWindow?.(single.id).catch((err) => {
-              console.error('[pin] openPinWindow failed', err)
-            })
-          },
-        })
-      }
     }
     if (single) {
       items.push({ label: t('action.showInFolder'), onClick: () => window.api.showInFolder(single.id) })

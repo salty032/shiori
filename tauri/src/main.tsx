@@ -6,20 +6,6 @@ import { installTauriApi } from './tauriApi'
 const root = document.getElementById('root')!
 
 async function boot(): Promise<void> {
-  const params = new URLSearchParams(window.location.search)
-  const pinId = Number(params.get('pin'))
-  const pinPort = Number(params.get('port'))
-  if (Number.isInteger(pinId) && pinId > 0 && Number.isInteger(pinPort) && pinPort > 0) {
-    const { default: PinWindow } = await import('./PinWindow')
-    root.removeAttribute('data-loading')
-    createRoot(root).render(
-      <StrictMode>
-        <PinWindow imageId={pinId} httpPort={pinPort} />
-      </StrictMode>,
-    )
-    return
-  }
-
   await installTauriApi()
   const { default: App } = await import('../../app/src/renderer/src/App')
   root.removeAttribute('data-loading')

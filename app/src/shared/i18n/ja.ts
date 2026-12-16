@@ -273,7 +273,6 @@ export const ja = {
   'action.confirm': '確定',
   'action.change': '変更',
   'action.copy': 'コピー',
-  'action.pinWindow': '別窓でピン留め',
   'action.export': 'エクスポート',
   'action.clear': '解除',
   'action.stop': '中止',

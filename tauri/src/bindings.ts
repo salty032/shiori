@@ -62,8 +62,6 @@ export const commands = {
 	setStartup: (enabled: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_startup", { enabled }, options),
 	getDownloadedUpdate: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("get_downloaded_update", undefined, options),
 	updaterQuitAndInstall: (options?: InvokeOptions) => __TAURI_INVOKE<null>("updater_quit_and_install", undefined, options),
-	openPinWindow: (imageId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_pin_window", { imageId }, options),
-	setWindowOpacity: (opacity: number | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_window_opacity", { opacity }, options),
 };
 
 /** Built-in Tauri events */
