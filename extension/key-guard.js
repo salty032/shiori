@@ -29,7 +29,8 @@
 const shioriHeldKeys = new Set()
 
 function shioriIsStepKey(e) {
-  if (e.key !== ',' && e.key !== '.') return false
+  // 日本語 IME が ON のときは e.key が 'Process' になるため、物理キー e.code も見る。
+  if (e.key !== ',' && e.key !== '.' && e.code !== 'Comma' && e.code !== 'Period') return false
   // 修飾キー付き（Ctrl+. など）はサイト・ブラウザのものなので触らない。
   if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return false
   // , / . は文字入力なので、入力欄に入っている間は通す（検索欄に「、」が入るのを防ぐ）。
@@ -38,13 +39,18 @@ function shioriIsStepKey(e) {
   return true
 }
 
+function shioriHeldKeyId(e) {
+  return e.code || e.key
+}
+
 window.addEventListener('keydown', (e) => {
   if (!shioriIsStepKey(e)) return
   // content.js がまだ読み込まれていない（ページを開いた直後）間は、サイトに任せる。
   const step = window.__shioriFrameStepKey
   if (typeof step !== 'function') return
-  if (!step(e.key === '.' ? 1 : -1)) return
-  shioriHeldKeys.add(e.key)
+  const dir = (e.key === '.' || e.code === 'Period') ? 1 : -1
+  if (!step(dir)) return
+  shioriHeldKeys.add(shioriHeldKeyId(e))
   e.preventDefault()
   e.stopImmediatePropagation()
 }, true)
@@ -52,8 +58,9 @@ window.addEventListener('keydown', (e) => {
 // keydown を奪ったキーの続き（keypress / keyup）。**押しっぱなしの間 keydown は繰り返し届くが
 // keyup は 1 回だけ**なので、keyup で覚えを消す。
 function shioriSwallowTail(e) {
-  if (!shioriHeldKeys.has(e.key)) return
-  if (e.type === 'keyup') shioriHeldKeys.delete(e.key)
+  const id = shioriHeldKeyId(e)
+  if (!shioriHeldKeys.has(id)) return
+  if (e.type === 'keyup') shioriHeldKeys.delete(id)
   e.preventDefault()
   e.stopImmediatePropagation()
 }

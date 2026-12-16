@@ -64,8 +64,9 @@ const STEP_MAX_FRAME_SEC = 1 / 10    // 下限10fpsのコマ長。ここまで�
 const STEP_SAME_FRAME_SEC = 0.001    // mediaTime の変化がこれ未満なら同じコマ
 const STEP_SEED_RATIO = 0.9          // 初手を見積もりコマ長の何割手前に置くか（実測の揺らぎ分の余裕）
 const STEP_MAX_ATTEMPTS = 16         // 基準確定1 + 初手1 + STEP_PROBE_SEC 刻みで上限まで伸ばす回数
-const STEP_LANDING_TIMEOUT_MS = 120  // seeked すら来ない場合の最後の砦
-const STEP_SETTLE_FRAMES = 2         // seeked 後、新しい絵の提示を待つ描画フレーム数
+const STEP_LANDING_TIMEOUT_MS = 450  // seeked すら来ない場合の最後の砦（長い GOP のデコード完了を待てる余裕）
+const STEP_SETTLE_FRAMES = 2         // seeked 後、新しい絵の提示を待つ最低描画フレーム数
+const STEP_SETTLE_MIN_MS = 32        // 高リフレッシュレート(144/200Hz等)でも 2rAF で早合点しないための最低待ち時間(ms)
 const STEP_SEEK_START_MS = 40        // シークが始まった気配（seeking）を待つ上限。実測5msに対する余裕
 
 // 【計測用】コマ送りが1手で実際にどこへ着いたかを Console にそのまま出す。
@@ -198,13 +199,18 @@ function requestFrameStep(video, dir) {
 
 // 1手の終わり。**runStepAttempt からの出口はすべてここを通す**（どれか1つでも
 // 素通りさせると stepping が立ったままになり、以降の入力が待ち行列で詰まる）。
-function endStep(video) {
+// failed=true（尺の端やデコード詰まりで動けなかった）のときは、同じ方向へ積まれた
+// 残りの待ち行列を空回りさせずに切り捨てて即解放する。
+function endStep(video, failed = false, dir = 0) {
   sendTimecode({ force: true })
+  if (failed && dir !== 0 && pendingSteps * dir > 0) {
+    pendingSteps = 0
+  }
   if (pendingSteps !== 0) {
-    const dir = pendingSteps > 0 ? 1 : -1
-    pendingSteps -= dir
+    const nextDir = pendingSteps > 0 ? 1 : -1
+    pendingSteps -= nextDir
     stepStartedFrom = confirmedFrameTime
-    stepFrame(video, dir)
+    stepFrame(video, nextDir)
     showStepReadout(video)
     return
   }
@@ -219,31 +225,17 @@ function stepFrame(video, dir) {
   // lastFrameTime が現在位置から乖離していれば（外部シーク等）currentTime を基準にし直す。
   const nearCurrent = lastFrameTime !== null && Math.abs(lastFrameTime - video.currentTime) <= dur * 1.5
   const base = nearCurrent ? lastFrameTime : video.currentTime
-  // 楽観更新で入った推定値は実コマの先頭とは限らないので、currentTime へ落ちたときと同じく
-  // 「先頭が未確定」として扱う（着地からコマ長を実測してよいのは先頭が確定しているときだけ）。
   const exact = nearCurrent && !lastFrameTimeEstimated
   stepLog((dir > 0 ? '前へ' : '後へ') + '  基準=' + base + (exact ? '(実測)' : '(未確定)'))
-  // 楽観更新（連打でシーク完了前に次キーが来ても進めるよう移動先フレーム開始を推定）。
-  // 着地時に実測 mediaTime で上書き補正される。推定値だと分かるよう印を付け、
-  // これを基準にしたステップでは着地差をコマ長の実測値として採用しない。
-  lastFrameTime = Math.max(0, base + dir * dur)
-  lastFrameTimeEstimated = true
   runStepAttempt(video, seq, initialFrameStep(dir, base, dur, exact, getSeedFrameSec()))
 }
 
 function runStepAttempt(video, seq, step) {
-  const target = seekVideo(video, step.base + step.offset)
   if (!('requestVideoFrameCallback' in video)) {
-    endStep(video)
+    try { seekVideo(video, step.base + step.offset) } catch {}
+    endStep(video, false, step.dir)
     return
   }
-  // 尺の端でクランプされて前回と同じ位置になったら、これ以上伸ばしても動かない
-  if (step.target !== null && Math.abs(target - step.target) < 1e-6) {
-    stepLog('  試行' + (step.attempt + 1) + ' → ' + target + ' : シークが動かない（尺の端）')
-    endStep(video)
-    return
-  }
-  step.target = target
   let settled = false
   // 着地の presentedFrames（合成へ送られたコマの累積数）。stepLog に添えるためだけに持つ。
   let landedPresented = null
@@ -253,6 +245,7 @@ function runStepAttempt(video, seq, step) {
   let onSeeked = null
   let onSeeking = null
   let seekStartTimer = null
+  let target = null
   const cleanup = () => {
     if (landingTimer !== null) { clearTimeout(landingTimer); landingTimer = null }
     if (seekStartTimer !== null) { clearTimeout(seekStartTimer); seekStartTimer = null }
@@ -284,11 +277,13 @@ function runStepAttempt(video, seq, step) {
     }
     if (verdict.done) {
       stepLog('確定 ' + (landed === null ? '(動かなかった)' : landed))
-      endStep(video)
+      endStep(video, landed === null, step.dir)
       return
     }
     runStepAttempt(video, seq, verdict.next)
   }
+
+  // リスナーと rVFC をシーク発行より先に登録し、同期・即時の seeking/seeked 取りこぼしを防ぐ。
   cbId = video.requestVideoFrameCallback((_now, meta) => {
     cbId = null
     landedPresented = meta.presentedFrames ?? null
@@ -299,21 +294,23 @@ function runStepAttempt(video, seq, step) {
   // 前進の初手は狙って同じコマの中へ着けるため、同じコマへのシークで rVFC が発火しない
   // 環境では毎手この判定が要る（＝ここの速さがコマ送り全体の体感を決める）。必要なのは
   // 「シークが終わったのに新しい絵が来ない」の確認だけなので、seeked を待ってから描画
-  // STEP_SETTLE_FRAMES 回ぶんだけ猶予を置く。新しい絵が出るなら seeked の直後の提示で
-  // 来るので、これで取りこぼさずに数十msで結論が出る。
-  //
-  // 早合点しても壊れないことは刻み方が保証している：仮に本当は動いていたのに「動いて
-  // いない」と判定しても、次に伸ばす幅は最短コマ長以下（STEP_PROBE_SEC）なので隣のコマを
-  // 飛び越さない。遅れて届いた rVFC も次アテンプトの着地として実 mediaTime で評価される。
-  const settleTick = () => {
+  // STEP_SETTLE_FRAMES 回ぶん・かつ最低 STEP_SETTLE_MIN_MS（高リフレッシュレート画面での
+  // 早合点防止）だけ猶予を置く。新しい絵が出るなら seeked の直後の提示で来るため、
+  // 200Hz 環境でもデコーダの提示前に次シークを被せてスタックするのを防げる。
+  let settleFramesLeft = STEP_SETTLE_FRAMES
+  let settleStartNow = null
+  const settleTick = (now) => {
     settleRaf = null
     if (settled) return
-    if (--settleFramesLeft <= 0) { onLand(null); return }
+    if (settleFramesLeft > 0) settleFramesLeft--
+    if (typeof now === 'number' && settleStartNow === null) settleStartNow = now
+    const elapsedOk = typeof now !== 'number' || settleStartNow === null || (now - settleStartNow) >= STEP_SETTLE_MIN_MS
+    if (settleFramesLeft <= 0 && elapsedOk) { onLand(null); return }
     settleRaf = requestAnimationFrame(settleTick)
   }
-  let settleFramesLeft = STEP_SETTLE_FRAMES
   onSeeked = () => {
     if (settled || settleRaf !== null) return
+    if (seekStartTimer !== null) { clearTimeout(seekStartTimer); seekStartTimer = null }
     settleRaf = requestAnimationFrame(settleTick)
   }
   video.addEventListener('seeked', onSeeked)
@@ -323,12 +320,10 @@ function runStepAttempt(video, seq, step) {
   // Netflix は独自プレイヤー経由でシークするが、**同じコマの中への細かいシークを黙って
   // 捨てる**（実測：40ms のシークは位置が1msも動かず seeking も来ない。一方 500ms の
   // シークは seeking が 5ms で来て正確に着地する）。前進の初手は狙って同じコマ内へ置く
-  // ため、Netflix では毎手これに当たり、最後の砦の 120ms をまるまる待っていた。
+  // ため、Netflix では毎手これに当たり、最後の砦のタイマーをまるまる待っていた。
   //
   // seeking が来ないことに加えて video.seeking も見るのは、イベントの配送が一瞬詰まった
   // だけの場合に「無視された」と早合点しないため（シーク中なら状態は必ず true になる）。
-  // 早合点しても刻み方が飛び越しを防ぐが、Netflix では進行中のシークに次を重ねることに
-  // なり無駄が増えるので、状態でもう一段確かめる。
   onSeeking = () => {
     if (seekStartTimer !== null) { clearTimeout(seekStartTimer); seekStartTimer = null }
   }
@@ -342,6 +337,24 @@ function runStepAttempt(video, seq, step) {
   // seeked が来ない環境（シークは始まったが完了通知が届かない等）の最後の砦。
   landingTimer = setTimeout(() => { landingTimer = null; onLand(null) }, STEP_LANDING_TIMEOUT_MS)
   abortStepAttempt = abort
+
+  try {
+    target = seekVideo(video, step.base + step.offset)
+  } catch {
+    settled = true
+    cleanup()
+    endStep(video, true, step.dir)
+    return
+  }
+  // 尺の端でクランプされて前回と同じ位置になったら、これ以上伸ばしても動かない
+  if (step.target !== null && Math.abs(target - step.target) < 1e-6) {
+    settled = true
+    cleanup()
+    stepLog('  試行' + (step.attempt + 1) + ' → ' + target + ' : シークが動かない（尺の端）')
+    endStep(video, true, step.dir)
+    return
+  }
+  step.target = target
 }
 
 // ── コマ送りの読み取り表示 ───────────────────────────────────────
@@ -461,7 +474,7 @@ function startStepGuard(video) {
   const deadline = performance.now() + 1000
   stepGuardTimer = setInterval(() => {
     if (performance.now() >= deadline || !document.contains(video)) { stopStepGuard(); return }
-    pauseVideo(video)
+    if (!video.paused) pauseVideo(video)
   }, 50)
   // **人が再生しようとしたら見張りは即やめる。** 見張りは「サイトが勝手に再開した」場合の
   // ためのものなのに、押した本人の再生まで 50ms 以内に止め直していた。コマ送りの直後 1 秒だけ
@@ -469,7 +482,7 @@ function startStepGuard(video) {
   // 見えるだけ）。クリックでもキーでも、人の操作が来た時点で見張りの役目は終わりとみなす。
   // コマ送りの連打（, / .）だけは解除の合図にしない——連打の途中で再開されては意味が無い。
   stepGuardRelease = (e) => {
-    if (e.type === 'keydown' && (e.key === ',' || e.key === '.')) return
+    if (e.type === 'keydown' && (e.key === ',' || e.key === '.' || e.code === 'Comma' || e.code === 'Period')) return
     stopStepGuard()
   }
   document.addEventListener('pointerdown', stepGuardRelease, true)

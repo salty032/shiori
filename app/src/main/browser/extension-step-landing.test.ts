@@ -58,7 +58,7 @@ function createHarness(opts: { frameSec?: number, srcFrameSec?: number, seedSec?
   const frameCbs = new Map<number, FrameCb>()
   const seekedListeners = new Set<() => void>()
   const seekingListeners = new Set<() => void>()
-  let rafs: (() => void)[] = []
+  let rafs: ((now?: number) => void)[] = []
   let nextRafId = 0
 
   const video = {
@@ -177,11 +177,11 @@ return {
       video.seeking = false
       for (const fn of [...seekedListeners]) fn()
     },
-    /** 描画フレームを1回進める。 */
-    drawFrame(): void {
+    /** 描画フレームを1回進める。now(ms)を渡すと高リフレッシュレート環境の経過時間を再現できる。 */
+    drawFrame(now?: number): void {
       const due = rafs
       rafs = []
-      for (const fn of due) fn()
+      for (const fn of due) fn(now)
     },
     /** ブラウザが「t を含むコマ」を提示したことにする（rVFC 発火）。 */
     present(t: number): void {
@@ -465,5 +465,62 @@ describe('コマ送り1手の進行（extension/content.js）', () => {
     expect(h.seeks.length - seeksBefore).toBe(1)
     expect(h.displayedFrame()).toBe(2)
     expect(h.timecodes()).toBe(1)
+  })
+
+  it('高リフレッシュレート（200Hz・5ms間隔）では 2 rAF(10ms) で早合点せず新しい絵を待つ', () => {
+    const h = createHarness()
+    h.seedDisplayed(0)
+
+    // 1 回目の試行（初手・同じコマ内）を終わらせて、2 回目（隣のコマを狙う試行）に入る
+    h.stepFrame(h.video, 1)
+    h.settleWithoutNewFrame()
+    expect(h.seeks).toHaveLength(2)
+
+    h.completeSeek()
+
+    // 200Hz 相当（5ms 刻み）で 2 回描画しても 10ms しか経っていないので次シークへ早合点しない
+    h.drawFrame(100)
+    h.drawFrame(105)
+    h.drawFrame(110)
+    expect(h.seeks).toHaveLength(2)
+
+    // 32ms 以上経つ前に rVFC が届けば、その試行のまま正しく着地できる
+    h.present(h.lastSeek())
+    expect(h.displayedFrame()).toBe(1)
+    expect(h.seeks).toHaveLength(2)
+    expect(h.stepping()).toBe(false)
+  })
+
+  it('高リフレッシュレートでも本当に絵が出ないときは最低待機後に次シークへ進む', () => {
+    const h = createHarness()
+    h.seedDisplayed(0)
+
+    h.stepFrame(h.video, 1)
+    h.completeSeek()
+
+    for (let t = 100; t <= 125; t += 5) h.drawFrame(t)
+    expect(h.seeks).toHaveLength(1)
+
+    h.drawFrame(135) // 35ms >= STEP_SETTLE_MIN_MS
+    expect(h.seeks).toHaveLength(2)
+  })
+
+  it('動けずに終わったときは同方向の待ち行列を即クリアし lastFrameTime を汚染しない', () => {
+    // 5fps 素材（STEP_MAX_FRAME_SEC を超えて動かない）で 3 連打する
+    const h = createHarness({ frameSec: FRAME, srcFrameSec: 1 / 5, seedSec: FRAME })
+    h.seedDisplayed(1)
+    const before = h.lastFrameTime()
+
+    h.stepFrame(h.video, 1)
+    h.stepFrame(h.video, 1)
+    h.stepFrame(h.video, 1)
+    expect(h.pendingSteps()).toBe(2)
+
+    // 1 手目が上限まで試して動けずに終わると、同方向の残り 2 手を空回りさせず即解放する
+    let guard = 0
+    while (h.stepping() && guard++ < 40) h.settleWithoutNewFrame()
+    expect(h.stepping()).toBe(false)
+    expect(h.pendingSteps()).toBe(0)
+    expect(h.lastFrameTime()).toBe(before)
   })
 })

@@ -51,7 +51,9 @@ function resetFrameTracking() {
   lastFrameTime = null
   lastFrameTimeEstimated = false
   confirmedFrameTime = null
-  // 待ち行列は前の動画のもの。進行中の1手（stepping）は自分で終わって片付くので触らない。
+  // 動画差し替え（広告切替・画質変更等）で進行中のステップが残らないよう即座に畳む。
+  if (typeof abortStepAttempt === 'function') abortStepAttempt()
+  stepping = false
   pendingSteps = 0
   droppedSteps = 0
   frameDiffs = []
