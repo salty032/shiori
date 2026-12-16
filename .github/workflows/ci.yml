@@ -75,7 +75,9 @@ jobs:
 
       - name: Build Tauri frontend & stage VC++ CRT DLLs
         working-directory: tauri
-        run: npm run build
+        run: |
+          node scripts/check-release-version.mjs
+          npm run build
 
       - name: Run Rust unit & real-file M4 E2E tests
         working-directory: tauri

@@ -10,11 +10,8 @@ permissions:
 
 jobs:
   release:
-    # better-sqlite3 / onnxruntime-node のネイティブビルドのため Windows で実行する
+    # Windows 専用アプリ（Tauri v2 + NSIS + Win32 WGC/WASAPI/OCR）のため Windows でビルドする
     runs-on: windows-latest
-    defaults:
-      run:
-        working-directory: app
     steps:
       - uses: actions/checkout@v4
 
@@ -22,64 +19,96 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: app/package-lock.json
+          cache-dependency-path: |
+            app/package-lock.json
+            tauri/package-lock.json
 
-      # タグと package.json の版が食い違ったまま配ると、**画面のどこにも出ないまま
-      # 実害が出る**。拡張はバンドルの版が上のときだけ配布側へコピーされるので、版を
-      # 上げ忘れた回のリリースは拡張の中身が届かず、直したはずのものが黙って効かない。
-      # アプリの自動更新も新しい版として認識しない。ビルドの前に落とす。
-      - name: Tag must match app/package.json version
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tauri/src-tauri
+
+      # タグと各設定ファイルの版が食い違ったまま配ると、画面に何も出ないまま
+      # 拡張の自動更新やアプリの自動更新が黙って効かなくなる。ビルドの前に落とす。
+      - name: Verify release tag matches Tauri and extension versions
+        shell: pwsh
+        run: node tauri/scripts/check-release-version.mjs --tag "$env:GITHUB_REF_NAME"
+
+      # 同梱する LGPL ffmpeg.exe と差分テスト用の app 依存のみ取得する（Electron rebuild は不要）。
+      - name: Install app dependencies & fetch LGPL ffmpeg
+        working-directory: app
+        run: |
+          npm ci --ignore-scripts
+          node scripts/fetch-ffmpeg.mjs
+
+      - name: Install Tauri frontend dependencies
+        working-directory: tauri
+        run: npm ci
+
+      # リリースビルド前にフロント・Rust 単体・実ファイル E2E・TS/Rust 差分チェックを全通過させる。
+      - name: Verify Tauri build, Rust tests, and Electron parity
+        working-directory: tauri
+        run: |
+          npm run build
+          cargo test --manifest-path src-tauri/Cargo.toml
+          cargo build --manifest-path src-tauri/Cargo.toml --features parity-probe --bin parity_probe
+          npm run test:parity
+
+      - name: Build Tauri v2 NSIS installer
+        working-directory: tauri
+        run: npm run tauri:build
+
+      # 既存 Electron v1.9.x ユーザーにも自動更新で v2 を届けるための latest.yml を生成する。
+      - name: Generate electron-updater compatible latest.yml
         shell: pwsh
         run: |
-          $pkg = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $tag = $env:GITHUB_REF_NAME -replace '^v', ''
-          if ($pkg -ne $tag) {
-            Write-Error "tag $env:GITHUB_REF_NAME does not match app/package.json version $pkg"
+          $ver = $env:GITHUB_REF_NAME -replace '^v', ''
+          $exe = "tauri/src-tauri/target/release/bundle/nsis/Shiori_${ver}_x64-setup.exe"
+          if (-not (Test-Path $exe)) {
+            Write-Error "Expected NSIS installer not found: $exe"
+            exit 1
+          }
+          node tauri/scripts/generate-latest-yml.mjs $exe "tauri/src-tauri/target/release/bundle/nsis"
+
+      # 同梱する ffmpeg は LGPL v3 なので、バイナリを配るなら対応するソースも渡せる
+      # 状態にしておく必要がある。NOTICE.md に「各リリースに添付しています」とあるため
+      # インストーラと同じ Release へ必ず自動添付する。
+      - name: Fetch FFmpeg source archive (LGPL)
+        working-directory: app
+        run: node scripts/fetch-ffmpeg-source.mjs
+
+      # 全部揃うまでは draft で作成し、プレリリースタグ（-beta.1 等）は必ず --prerelease を
+      # 付けて既存安定版ユーザーへの自動更新誤配信を防ぐ。
+      - name: Create draft release and upload artifacts
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $ver = $tag -replace '^v', ''
+          $isPrerelease = $ver.Contains('-')
+          $nsisDir = "tauri/src-tauri/target/release/bundle/nsis"
+          $exe = "$nsisDir/Shiori_${ver}_x64-setup.exe"
+          $yml = "$nsisDir/latest.yml"
+          $srcArchive = Get-ChildItem "app/dist/ffmpeg-*-source.tar.gz" | Select-Object -First 1
+          if (-not $srcArchive) {
+            Write-Error "FFmpeg LGPL source archive not found in app/dist"
             exit 1
           }
 
-      - run: npm ci
-
-      # electron-builder は publish 先のリリースが未作成だと、複数アーティファクト
-      # （exe / blockmap / latest.yml）の並列アップロードがそれぞれ「リリース作成」を
-      # 同時に走らせ、同一タグのリリースが 2 つできることがある（既知のレース）。
-      # 先に空のリリースを 1 つ用意し、electron-builder には既存リリースへ添付だけ
-      # させて回避する。再実行で既に存在する場合は作らずに続行する。
-      # **draft で作る。** 公開は全部上がってから（最後の Publish release ステップ）。
-      # 先に公開すると、この後のビルドや FFmpeg ソースの添付が落ちた回に、**中身が空か
-      # 半端なリリースが公開されたまま残る**。draft なら人目には出ない。
-      - name: Ensure draft release exists (avoid duplicate-release race)
-        shell: pwsh
-        run: |
-          gh release view "$env:GITHUB_REF_NAME" --repo "$env:GITHUB_REPOSITORY" *> $null
+          gh release view "$tag" --repo "$env:GITHUB_REPOSITORY" *> $null
           if ($LASTEXITCODE -ne 0) {
-            gh release create "$env:GITHUB_REF_NAME" --repo "$env:GITHUB_REPOSITORY" --draft --title "$env:GITHUB_REF_NAME" --notes "Shiori $env:GITHUB_REF_NAME"
+            $createArgs = @("release", "create", $tag, "--repo", $env:GITHUB_REPOSITORY, "--draft", "--title", $tag, "--notes", "Shiori $tag")
+            if ($isPrerelease) { $createArgs += "--prerelease" }
+            & gh @createArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+
+          gh release upload "$tag" $exe $yml $srcArchive.FullName --repo "$env:GITHUB_REPOSITORY" --clobber
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - run: npm run release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      # 同梱する ffmpeg は LGPL v3 なので、バイナリを配るなら対応するソースも渡せる
-      # 状態にしておく必要がある。NOTICE.md には「各リリースに添付しています」と
-      # 書いてあるため、**添付を忘れた時点で表記が嘘になる**。手で上げる前提だと
-      # 必ず抜けるので、インストーラを上げた直後に同じ Release へ添付する。
-      # 落とすのは同梱バイナリのビルド名に埋まっているコミットちょうど
-      # （app/scripts/ffmpeg-build.mjs が原本）。
-      - name: Attach FFmpeg source (LGPL)
-        shell: pwsh
-        run: |
-          node scripts/fetch-ffmpeg-source.mjs
-          $archive = Get-ChildItem dist/ffmpeg-*-source.tar.gz | Select-Object -First 1
-          gh release upload "$env:GITHUB_REF_NAME" $archive.FullName --repo "$env:GITHUB_REPOSITORY" --clobber
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      # **ここまで来て初めて公開する。** 自動更新はこの latest.yml を見に行くので、
-      # draft のままだと更新が配られない。**このステップが落ちた回は、更新が黙って
-      # 止まる**——ワークフローが赤くなるので、そのときは手で draft を外すこと。
+      # **ここまで来て初めて公開する。** すべてのアセット（インストーラ・latest.yml・FFmpeg ソース）が
+      # 揃った後に draft を外す。プレリリース時は --prerelease フラグがそのまま維持される。
       - name: Publish release
         shell: pwsh
         run: gh release edit "$env:GITHUB_REF_NAME" --repo "$env:GITHUB_REPOSITORY" --draft=false
