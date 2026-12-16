@@ -108,6 +108,8 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::set_startup,
         commands::get_downloaded_update,
         commands::updater_quit_and_install,
+        commands::open_pin_window,
+        commands::set_window_opacity,
     ])
 }
 

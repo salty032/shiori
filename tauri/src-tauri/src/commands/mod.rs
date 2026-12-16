@@ -825,3 +825,39 @@ pub async fn updater_quit_and_install(app: AppHandle) -> Result<(), String> {
         .await
         .map_err(|e| format!("Update install task failed: {e}"))?
 }
+
+// ── Always-on-top Pinned Reference Window ──
+
+#[tauri::command]
+pub async fn open_pin_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    image_id: JsInt,
+) -> Result<(), String> {
+    let db = state.db.clone();
+    let id = image_id.0;
+    let http_port = state.http_port;
+    let row = tauri::async_runtime::spawn_blocking(move || db.get_image(id))
+        .await
+        .map_err(|e| format!("Pin window lookup failed: {e}"))??
+        .ok_or_else(|| "Image not found".to_string())?;
+    if row.media_type == Some(crate::types::MediaType::Video) {
+        return Err("Only still images can be pinned".to_string());
+    }
+    crate::system::window::open_pin_window(
+        &app,
+        http_port,
+        id,
+        row.title.as_deref(),
+        row.width,
+        row.height,
+    )
+}
+
+#[tauri::command]
+pub fn set_window_opacity(window: tauri::WebviewWindow, opacity: f32) -> Result<(), String> {
+    if !window.label().starts_with("pin-") {
+        return Err("Opacity change is restricted to pinned reference windows".to_string());
+    }
+    crate::system::window::set_window_opacity(&window, opacity)
+}

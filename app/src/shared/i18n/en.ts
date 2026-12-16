@@ -257,6 +257,7 @@ export const en: Record<keyof typeof ja, string> = {
   'action.confirm': 'Set',
   'action.change': 'Change',
   'action.copy': 'Copy',
+  'action.pinWindow': 'Pin in floating window',
   'action.export': 'Export',
   'action.clear': 'Clear',
   'action.stop': 'Stop',

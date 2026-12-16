@@ -128,6 +128,8 @@ export interface ShioriApi {
   clipboardPaste: () => Promise<{ ok: true; id: number } | { ok: false; reason: 'empty' | 'error' }>
   clipboardCopyImage: (id: number) => Promise<boolean>
   getPathForFile: (file: File) => string
+  // 最前面ピン留めサブウィンドウ（Tauri v2 のみ提供）。
+  openPinWindow?: (imageId: number) => Promise<void>
 }
 
 // IPC channel names shared by main, preload, and renderer.

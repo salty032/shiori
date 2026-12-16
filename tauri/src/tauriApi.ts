@@ -435,6 +435,11 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
     },
     getDownloadedUpdate: () => commands.getDownloadedUpdate(),
 
+    // ── 最前面ピン留めサブウィンドウ ──
+    openPinWindow: async (imageId: number) => {
+      await commands.openPinWindow(imageId)
+    },
+
     // ── Push チャンネル ──
     onAppNotice: notice.on,
     onImagesDragTruncated: dragTruncated.on,

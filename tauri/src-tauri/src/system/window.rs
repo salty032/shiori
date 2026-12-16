@@ -178,3 +178,130 @@ pub fn show_or_create_main_window(app: &AppHandle, open_settings_after: bool) {
         PENDING_OPEN_SETTINGS.store(false, Ordering::SeqCst);
     }
 }
+
+const MAX_PIN_WINDOWS: usize = 12;
+
+/// Computes an ergonomic initial size for a borderless reference pin window preserving the
+/// image's aspect ratio (long edge ~520px, clamped to sensible min/max bounds).
+pub fn pin_window_initial_size(width: Option<i32>, height: Option<i32>) -> (f64, f64) {
+    let (w, h) = match (width, height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => (f64::from(w), f64::from(h)),
+        _ => (16.0, 9.0),
+    };
+    let aspect = (w / h).clamp(0.35, 3.0);
+    let target_long = 520.0;
+    let (out_w, out_h) = if aspect >= 1.0 {
+        (target_long, (target_long / aspect).round())
+    } else {
+        ((target_long * aspect).round(), target_long)
+    };
+    (out_w.clamp(220.0, 720.0), out_h.clamp(140.0, 640.0))
+}
+
+/// Opens (or focuses an existing) lightweight always-on-top borderless reference window for an
+/// image (`index.html?pin=<id>&port=<http_port>`).
+pub fn open_pin_window(
+    app: &AppHandle,
+    http_port: u16,
+    image_id: i64,
+    title: Option<&str>,
+    width: Option<i32>,
+    height: Option<i32>,
+) -> Result<(), String> {
+    let label = format!("pin-{image_id}");
+    if let Some(existing) = app.get_webview_window(&label) {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let pin_count = app
+        .webview_windows()
+        .keys()
+        .filter(|k| k.starts_with("pin-"))
+        .count();
+    if pin_count >= MAX_PIN_WINDOWS {
+        return Err(format!("Too many pinned windows open (max {MAX_PIN_WINDOWS})"));
+    }
+
+    let (w, h) = pin_window_initial_size(width, height);
+    let win_title = match title.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => format!("Shiori - {t}"),
+        None => "Shiori".to_string(),
+    };
+    let url = WebviewUrl::App(format!("index.html?pin={image_id}&port={http_port}").into());
+
+    let win = WebviewWindowBuilder::new(app, &label, url)
+        .title(&win_title)
+        .inner_size(w, h)
+        .min_inner_size(160.0, 90.0)
+        .decorations(false)
+        .always_on_top(true)
+        .resizable(true)
+        .shadow(true)
+        .background_color(tauri::window::Color(0x0d, 0x0d, 0x10, 0xff))
+        .on_navigation(|url| {
+            if is_allowed_app_navigation(url) {
+                true
+            } else {
+                let _ = open_external_url(url.as_str());
+                false
+            }
+        })
+        .on_new_window(|url, _| {
+            let _ = open_external_url(url.as_str());
+            tauri::webview::NewWindowResponse::Deny
+        })
+        .build()
+        .map_err(|e| format!("Failed to create pin window: {e}"))?;
+
+    let _ = win.show();
+    let _ = win.set_focus();
+    Ok(())
+}
+
+/// Applies native Win32 window opacity (`0.25..=1.0`) to a pinned reference window using
+/// `WS_EX_LAYERED` + `SetLayeredWindowAttributes(LWA_ALPHA)`.
+#[cfg(windows)]
+pub fn set_window_opacity(window: &WebviewWindow, opacity: f32) -> Result<(), String> {
+    use windows::Win32::Foundation::{COLORREF, HWND};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, GWL_EXSTYLE, LWA_ALPHA,
+        WS_EX_LAYERED,
+    };
+
+    let clamped = opacity.clamp(0.25, 1.0);
+    let alpha = (clamped * 255.0).round() as u8;
+    let raw_hwnd = window
+        .hwnd()
+        .map_err(|e| format!("Failed to get window HWND: {e}"))?;
+    let hwnd = HWND(raw_hwnd.0);
+    unsafe {
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let layered = WS_EX_LAYERED.0 as isize;
+        if (ex_style & layered) == 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style | layered);
+        }
+        SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA)
+            .map_err(|e| format!("SetLayeredWindowAttributes failed: {e}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn set_window_opacity(_window: &WebviewWindow, _opacity: f32) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_window_initial_size_preserves_aspect_within_bounds() {
+        assert_eq!(pin_window_initial_size(Some(1920), Some(1080)), (520.0, 293.0));
+        assert_eq!(pin_window_initial_size(Some(1080), Some(1920)), (293.0, 520.0));
+        assert_eq!(pin_window_initial_size(None, None), (520.0, 293.0));
+    }
+}
