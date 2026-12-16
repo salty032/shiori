@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::system::diag_log::{log_info, log_warn};
-use crate::video::ffmpeg::ffmpeg_command_low_priority;
+use crate::video::ffmpeg::{
+    build_recording_ffmpeg_args, ffmpeg_command_low_priority, RecordingEncoder,
+};
 use crate::win32::display::{CapturedBitmap, PhysicalRect};
 
 /// Matches `app/src/shared/recorder-api.ts` (`RECORDING_KEYFRAME_INTERVAL_FRAMES = 10`).
@@ -590,6 +592,7 @@ pub fn capture_window_wgc_cropped(
 #[derive(Debug, Clone)]
 pub struct WgcRecordingConfig {
     pub video_bitrate_bps: u32,
+    pub encoder: RecordingEncoder,
 }
 
 /// Runs a Windows Graphics Capture session on `device_name`:
@@ -625,13 +628,19 @@ pub fn run_wgc_recording(
     };
     use windows_capture::window::Window;
 
-    // VP8/YUV420 requires even dimensions
+    // H.264/VP8/YUV420 requires even dimensions
     let even_w = (crop.width & !1).max(2);
     let even_h = (crop.height & !1).max(2);
     let frame_bytes = (even_w as usize) * (even_h as usize) * 4;
-    let bitrate_arg = config.video_bitrate_bps.max(1_000_000).to_string();
     let enc_threads = encoder_threads_for(even_w, even_h);
-    let threads_arg = enc_threads.to_string();
+    let encoder = config.encoder;
+    let ffmpeg_args = build_recording_ffmpeg_args(
+        encoder,
+        &out_video_webm,
+        config.video_bitrate_bps,
+        enc_threads,
+        KEYFRAME_INTERVAL_FRAMES,
+    );
 
     struct RecordFlags {
         crop: WgcCrop,
@@ -952,36 +961,7 @@ pub fn run_wgc_recording(
     };
 
     let mut child = match ffmpeg_command_low_priority(ffmpeg_path)
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-f",
-            "matroska",
-            "-i",
-            "pipe:0",
-            "-fps_mode",
-            "passthrough",
-            "-enc_time_base",
-            "1/1000",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:v",
-            "libvpx",
-            "-deadline",
-            "realtime",
-            "-cpu-used",
-            "12",
-            "-threads",
-            &threads_arg,
-            "-b:v",
-            &bitrate_arg,
-            "-g",
-            KEYFRAME_INTERVAL_FRAMES,
-            "-an",
-            &out_video_webm.to_string_lossy(),
-        ])
+        .args(&ffmpeg_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -1144,8 +1124,9 @@ pub fn run_wgc_recording(
         0.0
     };
     log_info(&format!(
-        "[wgc] encoded {} frames ({even_w}x{even_h}, {dur_sec:.2}s, {avg_fps:.1} fps, mode={capture_mode}, libvpx threads={enc_threads}, queue_dropped={dropped})",
-        drawn_at.len()
+        "[wgc] encoded {} frames ({even_w}x{even_h}, {dur_sec:.2}s, {avg_fps:.1} fps, mode={capture_mode}, encoder={}, queue_dropped={dropped})",
+        drawn_at.len(),
+        encoder.name()
     ));
 
     Ok(WgcRecordingResult {

@@ -19,7 +19,10 @@ use crate::system::diag_log::{log_error, log_info, log_warn};
 use crate::system::settings::SettingsStore;
 use crate::system::tray::set_tray_recording;
 use crate::types::Lang;
-use crate::video::ffmpeg::{get_frame_signatures, get_video_frame_pts, mux_video_and_pcm_audio};
+use crate::video::ffmpeg::{
+    detect_recording_encoder, get_frame_signatures, get_video_frame_pts, mux_video_and_pcm_audio,
+    remux_video_to_mp4,
+};
 use crate::video::frames::{
     apply_anime_gap_estimates, check_table_against_file, count_frame_table,
     find_frame_divergence, fit_grid_period_ms, is_steady_sequence, match_frames,
@@ -404,9 +407,10 @@ impl VideoRecorder {
         let audio_init_failed = Arc::new(AtomicBool::new(false));
         let wgc_gate = Arc::new(Mutex::new(WgcGateState::default()));
 
+        let encoder = detect_recording_encoder(&ffmpeg_path);
         let run_id = uuid::Uuid::new_v4();
         let temp_dir = std::env::temp_dir();
-        let temp_video = temp_dir.join(format!("shiori-rec-{run_id}.webm"));
+        let temp_video = temp_dir.join(format!("shiori-rec-{run_id}.{}", encoder.temp_ext()));
         let temp_pcm = temp_dir.join(format!("shiori-rec-{run_id}.pcm"));
 
         let browser_window = compute_video_crop(
@@ -474,6 +478,7 @@ impl VideoRecorder {
         };
         let wgc_cfg = WgcRecordingConfig {
             video_bitrate_bps: bitrate_bps,
+            encoder,
         };
         let dev_name = display.device_name.clone();
         let ff_wgc = ffmpeg_path.clone();
@@ -771,7 +776,11 @@ impl VideoRecorder {
             let ym = Local::now().format("%Y-%m").to_string();
             let sub_dir = active_capture_dir.join(ym);
             std::fs::create_dir_all(&sub_dir).map_err(|e| e.to_string())?;
-            let final_path = sub_dir.join(format!("cap_{now_ms}_{}.webm", uuid::Uuid::new_v4()));
+            let final_path = sub_dir.join(format!(
+                "cap_{now_ms}_{}.{}",
+                uuid::Uuid::new_v4(),
+                encoder.final_ext()
+            ));
 
             let muxed = match audio_res {
                 Some(ref a) if a.total_bytes > 0 && a.pcm_path.is_file() => {
@@ -794,7 +803,10 @@ impl VideoRecorder {
             };
 
             if !muxed {
-                if std::fs::rename(&wgc.video_path, &final_path).is_err() {
+                if encoder.is_mp4() {
+                    remux_video_to_mp4(&ff_save, &wgc.video_path, &final_path)
+                        .map_err(|e| format!("Failed to finalize MP4 clip: {e}"))?;
+                } else if std::fs::rename(&wgc.video_path, &final_path).is_err() {
                     std::fs::copy(&wgc.video_path, &final_path)
                         .map_err(|e| format!("Failed to save clip file: {e}"))?;
                 }

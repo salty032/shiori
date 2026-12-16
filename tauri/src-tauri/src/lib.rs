@@ -486,6 +486,12 @@ pub fn run() {
                 .await;
 
                 let db_counts = db_bg.clone();
+                let ffmpeg_probe = ffmpeg_bg.clone();
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    let _ = crate::video::ffmpeg::detect_recording_encoder(&ffmpeg_probe);
+                })
+                .await;
+
                 let fixed = tauri::async_runtime::spawn_blocking(move || {
                     db_counts.backfill_frame_counts()
                 })

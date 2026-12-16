@@ -2,9 +2,11 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use crate::system::diag_log::log_info;
 
 pub const MAX_ANALYZED_FRAMES: usize = 20_000;
 pub const SIGNATURE_GRID: usize = 32;
@@ -12,6 +14,308 @@ pub const SIGNATURE_BYTES: usize = SIGNATURE_GRID * SIGNATURE_GRID;
 pub const RECORDING_AUDIO_BITRATE: &str = "192k";
 const FFPROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(300);
+const ENCODER_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+const GPU_NVENC_CQ: &str = "22";
+const GPU_NVENC_MAXRATE: &str = "25M";
+const GPU_QSV_QUALITY: &str = "22";
+const GPU_AMF_QP: &str = "22";
+
+/// Hardware-accelerated H.264 encoders probed in priority order, with automatic fallback to
+/// CPU `libvpx` (VP8/WebM) on systems without a supported GPU encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordingEncoder {
+    H264Nvenc,
+    H264Qsv,
+    H264Amf,
+    H264Mf,
+    Libvpx,
+}
+
+impl RecordingEncoder {
+    pub fn name(self) -> &'static str {
+        match self {
+            RecordingEncoder::H264Nvenc => "h264_nvenc",
+            RecordingEncoder::H264Qsv => "h264_qsv",
+            RecordingEncoder::H264Amf => "h264_amf",
+            RecordingEncoder::H264Mf => "h264_mf",
+            RecordingEncoder::Libvpx => "libvpx",
+        }
+    }
+
+    pub fn is_mp4(self) -> bool {
+        !matches!(self, RecordingEncoder::Libvpx)
+    }
+
+    /// Intermediate recording container written while piping live WGC frames (Matroska for H.264
+    /// so an interrupted recording never corrupts an MP4 `moov` atom).
+    pub fn temp_ext(self) -> &'static str {
+        if self.is_mp4() {
+            "mkv"
+        } else {
+            "webm"
+        }
+    }
+
+    pub fn final_ext(self) -> &'static str {
+        if self.is_mp4() {
+            "mp4"
+        } else {
+            "webm"
+        }
+    }
+}
+
+/// Builds the FFmpeg arguments for streaming WGC raw BGRA Matroska input (`pipe:0`) into
+/// `out_path` with exact 1ms VFR PTS preservation (`-fps_mode passthrough -enc_time_base 1/1000`).
+pub fn build_recording_ffmpeg_args(
+    encoder: RecordingEncoder,
+    out_path: &Path,
+    bitrate_bps: u32,
+    cpu_threads: usize,
+    keyframe_interval: &str,
+) -> Vec<String> {
+    let bitrate_arg = bitrate_bps.max(1_000_000).to_string();
+    let threads_arg = cpu_threads.max(1).to_string();
+    let mut args = vec![
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-y".to_string(),
+        "-f".to_string(),
+        "matroska".to_string(),
+        "-i".to_string(),
+        "pipe:0".to_string(),
+        "-fps_mode".to_string(),
+        "passthrough".to_string(),
+        "-enc_time_base".to_string(),
+        "1/1000".to_string(),
+    ];
+
+    match encoder {
+        RecordingEncoder::H264Nvenc => {
+            // NVENC accepts native BGRA directly on GPU (eliminating CPU swscale) and writes
+            // matching VUI color metadata for exact RGB reconstruction.
+            args.extend([
+                "-pix_fmt".to_string(),
+                "bgra".to_string(),
+                "-c:v".to_string(),
+                "h264_nvenc".to_string(),
+                "-preset".to_string(),
+                "p4".to_string(),
+                "-tune".to_string(),
+                "ll".to_string(),
+                "-rc".to_string(),
+                "vbr".to_string(),
+                "-cq".to_string(),
+                GPU_NVENC_CQ.to_string(),
+                "-b:v".to_string(),
+                "0".to_string(),
+                "-maxrate".to_string(),
+                GPU_NVENC_MAXRATE.to_string(),
+                "-bufsize".to_string(),
+                GPU_NVENC_MAXRATE.to_string(),
+                "-g".to_string(),
+                keyframe_interval.to_string(),
+                "-bf".to_string(),
+                "0".to_string(),
+            ]);
+        }
+        RecordingEncoder::H264Qsv => {
+            args.extend([
+                "-pix_fmt".to_string(),
+                "nv12".to_string(),
+                "-c:v".to_string(),
+                "h264_qsv".to_string(),
+                "-preset".to_string(),
+                "veryfast".to_string(),
+                "-global_quality".to_string(),
+                GPU_QSV_QUALITY.to_string(),
+                "-g".to_string(),
+                keyframe_interval.to_string(),
+                "-bf".to_string(),
+                "0".to_string(),
+            ]);
+        }
+        RecordingEncoder::H264Amf => {
+            args.extend([
+                "-pix_fmt".to_string(),
+                "nv12".to_string(),
+                "-c:v".to_string(),
+                "h264_amf".to_string(),
+                "-quality".to_string(),
+                "balanced".to_string(),
+                "-rc".to_string(),
+                "cqp".to_string(),
+                "-qp_i".to_string(),
+                GPU_AMF_QP.to_string(),
+                "-qp_p".to_string(),
+                GPU_AMF_QP.to_string(),
+                "-g".to_string(),
+                keyframe_interval.to_string(),
+                "-bf".to_string(),
+                "0".to_string(),
+            ]);
+        }
+        RecordingEncoder::H264Mf => {
+            args.extend([
+                "-pix_fmt".to_string(),
+                "nv12".to_string(),
+                "-c:v".to_string(),
+                "h264_mf".to_string(),
+                "-b:v".to_string(),
+                bitrate_arg,
+                "-g".to_string(),
+                keyframe_interval.to_string(),
+                "-bf".to_string(),
+                "0".to_string(),
+            ]);
+        }
+        RecordingEncoder::Libvpx => {
+            args.extend([
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+                "-c:v".to_string(),
+                "libvpx".to_string(),
+                "-deadline".to_string(),
+                "realtime".to_string(),
+                "-cpu-used".to_string(),
+                "12".to_string(),
+                "-threads".to_string(),
+                threads_arg,
+                "-b:v".to_string(),
+                bitrate_arg,
+                "-g".to_string(),
+                keyframe_interval.to_string(),
+            ]);
+        }
+    }
+
+    args.push("-an".to_string());
+    args.push(out_path.to_string_lossy().to_string());
+    args
+}
+
+fn probe_hardware_encoder(ffmpeg: &Path, encoder: RecordingEncoder) -> bool {
+    let mut args = vec![
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-f".to_string(),
+        "lavfi".to_string(),
+        "-i".to_string(),
+        "color=c=black:s=256x256:r=30:d=0.1".to_string(),
+        "-frames:v".to_string(),
+        "1".to_string(),
+    ];
+    match encoder {
+        RecordingEncoder::H264Nvenc => args.extend([
+            "-pix_fmt".to_string(),
+            "bgra".to_string(),
+            "-c:v".to_string(),
+            "h264_nvenc".to_string(),
+            "-preset".to_string(),
+            "p4".to_string(),
+            "-tune".to_string(),
+            "ll".to_string(),
+            "-rc".to_string(),
+            "vbr".to_string(),
+            "-cq".to_string(),
+            GPU_NVENC_CQ.to_string(),
+            "-b:v".to_string(),
+            "0".to_string(),
+            "-g".to_string(),
+            "10".to_string(),
+            "-bf".to_string(),
+            "0".to_string(),
+        ]),
+        RecordingEncoder::H264Qsv => args.extend([
+            "-pix_fmt".to_string(),
+            "nv12".to_string(),
+            "-c:v".to_string(),
+            "h264_qsv".to_string(),
+            "-preset".to_string(),
+            "veryfast".to_string(),
+            "-global_quality".to_string(),
+            GPU_QSV_QUALITY.to_string(),
+            "-g".to_string(),
+            "10".to_string(),
+            "-bf".to_string(),
+            "0".to_string(),
+        ]),
+        RecordingEncoder::H264Amf => args.extend([
+            "-pix_fmt".to_string(),
+            "nv12".to_string(),
+            "-c:v".to_string(),
+            "h264_amf".to_string(),
+            "-quality".to_string(),
+            "balanced".to_string(),
+            "-rc".to_string(),
+            "cqp".to_string(),
+            "-qp_i".to_string(),
+            GPU_AMF_QP.to_string(),
+            "-qp_p".to_string(),
+            GPU_AMF_QP.to_string(),
+            "-g".to_string(),
+            "10".to_string(),
+            "-bf".to_string(),
+            "0".to_string(),
+        ]),
+        RecordingEncoder::H264Mf => args.extend([
+            "-pix_fmt".to_string(),
+            "nv12".to_string(),
+            "-c:v".to_string(),
+            "h264_mf".to_string(),
+            "-b:v".to_string(),
+            "4000000".to_string(),
+            "-g".to_string(),
+            "10".to_string(),
+            "-bf".to_string(),
+            "0".to_string(),
+        ]),
+        RecordingEncoder::Libvpx => return true,
+    }
+    args.extend(["-f".to_string(), "null".to_string(), "-".to_string()]);
+
+    let Ok(mut child) = ffmpeg_command_low_priority(ffmpeg)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    matches!(wait_child_with_timeout(&mut child, ENCODER_PROBE_TIMEOUT), Ok(s) if s.success())
+}
+
+/// Probes and caches the fastest working recording encoder on this machine.
+/// Priority: NVENC -> QSV -> AMF -> MediaFoundation -> CPU `libvpx` fallback.
+pub fn detect_recording_encoder(ffmpeg: &Path) -> RecordingEncoder {
+    static DETECTED: OnceLock<RecordingEncoder> = OnceLock::new();
+    if !ffmpeg.is_file() {
+        return RecordingEncoder::Libvpx;
+    }
+    *DETECTED.get_or_init(|| {
+        let candidates = [
+            RecordingEncoder::H264Nvenc,
+            RecordingEncoder::H264Qsv,
+            RecordingEncoder::H264Amf,
+            RecordingEncoder::H264Mf,
+        ];
+        for cand in candidates {
+            if probe_hardware_encoder(ffmpeg, cand) {
+                log_info(&format!(
+                    "[clip] selected recording encoder: {} ({})",
+                    cand.name(),
+                    cand.final_ext()
+                ));
+                return cand;
+            }
+        }
+        log_info("[clip] selected recording encoder: libvpx (webm, cpu fallback)");
+        RecordingEncoder::Libvpx
+    })
+}
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -277,47 +581,59 @@ pub fn get_frame_signatures(ffmpeg: &Path, video_path: &Path) -> Result<DecodedS
     Ok(DecodedSignatures { pts, signatures })
 }
 
-/// Remuxes a VP8/WebM video file with raw 32-bit float PCM audio into final `.webm` (Opus 192k,
-/// matching Electron `RECORDING_AUDIO_BITS_PER_SECOND = 192_000`). Zero video re-encoding (`-c:v copy`).
+/// Remuxes recorded video with raw 32-bit float PCM audio into the final container
+/// (`.mp4` with AAC 192k + `+faststart`, or `.webm` with Opus 192k). Zero video re-encoding (`-c:v copy`).
 pub fn mux_video_and_pcm_audio(
     ffmpeg: &Path,
-    video_webm: &Path,
+    video_in: &Path,
     audio_pcm: &Path,
     sample_rate: u32,
     channels: u16,
-    out_webm: &Path,
+    out_path: &Path,
 ) -> Result<(), String> {
     let sr = sample_rate.to_string();
     let ch = channels.to_string();
+    let is_mp4 = out_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("mp4"))
+        .unwrap_or(false);
+    let audio_codec = if is_mp4 { "aac" } else { "libopus" };
+
+    let mut args = vec![
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-y".to_string(),
+        "-i".to_string(),
+        video_in.to_string_lossy().to_string(),
+        "-f".to_string(),
+        "f32le".to_string(),
+        "-ar".to_string(),
+        sr,
+        "-ac".to_string(),
+        ch,
+        "-i".to_string(),
+        audio_pcm.to_string_lossy().to_string(),
+        "-map".to_string(),
+        "0:v:0".to_string(),
+        "-map".to_string(),
+        "1:a:0".to_string(),
+        "-c:v".to_string(),
+        "copy".to_string(),
+        "-c:a".to_string(),
+        audio_codec.to_string(),
+        "-b:a".to_string(),
+        RECORDING_AUDIO_BITRATE.to_string(),
+        "-shortest".to_string(),
+    ];
+    if is_mp4 {
+        args.extend(["-movflags".to_string(), "+faststart".to_string()]);
+    }
+    args.push(out_path.to_string_lossy().to_string());
+
     let mut child = ffmpeg_command(ffmpeg)
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-i",
-            &video_webm.to_string_lossy(),
-            "-f",
-            "f32le",
-            "-ar",
-            &sr,
-            "-ac",
-            &ch,
-            "-i",
-            &audio_pcm.to_string_lossy(),
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-c:v",
-            "copy",
-            "-c:a",
-            "libopus",
-            "-b:a",
-            RECORDING_AUDIO_BITRATE,
-            "-shortest",
-            &out_webm.to_string_lossy(),
-        ])
+        .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -337,6 +653,49 @@ pub fn mux_video_and_pcm_audio(
     let err_text = stderr_handle.join().unwrap_or_default();
     if !status.success() {
         return Err(format!("ffmpeg mux failed ({status}): {err_text}"));
+    }
+    Ok(())
+}
+
+/// Losslessly remuxes a video-only intermediate `.mkv` recording into a fast-start `.mp4`
+/// (`-c:v copy -an -movflags +faststart`), preserving exact VFR 1ms PTS.
+pub fn remux_video_to_mp4(ffmpeg: &Path, video_in: &Path, out_mp4: &Path) -> Result<(), String> {
+    let mut child = ffmpeg_command(ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            &video_in.to_string_lossy(),
+            "-map",
+            "0:v:0",
+            "-c:v",
+            "copy",
+            "-an",
+            "-movflags",
+            "+faststart",
+            &out_mp4.to_string_lossy(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to spawn ffmpeg mp4 remux: {e}"))?;
+
+    let mut stderr_pipe = child.stderr.take();
+    let stderr_handle = thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(ref mut p) = stderr_pipe {
+            let _ = p.read_to_string(&mut s);
+        }
+        s
+    });
+
+    let status = wait_child_with_timeout(&mut child, FFMPEG_TIMEOUT)?;
+    let err_text = stderr_handle.join().unwrap_or_default();
+    if !status.success() {
+        return Err(format!("ffmpeg mp4 remux failed ({status}): {err_text}"));
     }
     Ok(())
 }
@@ -521,7 +880,13 @@ where
         && src_duration
             .map(|d| out_sec >= d - TRIM_WHOLE_CLIP_TOLERANCE_SEC)
             .unwrap_or(false);
-    if remove_audio && whole_clip {
+    let same_container = input_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .zip(out_path.extension().and_then(|s| s.to_str()))
+        .map(|(a, b)| a.eq_ignore_ascii_case(b))
+        .unwrap_or(false);
+    if remove_audio && whole_clip && same_container {
         let mut child = ffmpeg_command(ffmpeg)
             .args([
                 "-hide_banner",
@@ -994,5 +1359,36 @@ mod tests {
             pts.len(),
             "H.264 export must preserve exact VFR frame count (no duplicated/dropped frames)"
         );
+
+        // 8. remux_video_to_mp4 preserves exact frame count
+        let remuxed = tmp.path().join("remuxed.mp4");
+        remux_video_to_mp4(&ffmpeg, &mp4, &remuxed).expect("remux_video_to_mp4");
+        assert_eq!(get_video_frame_pts(&ffmpeg, &remuxed).len(), mp4_pts.len());
+    }
+
+    #[test]
+    fn recording_encoder_args_preserve_vfr_pts_and_keyframe_interval() {
+        for enc in [
+            RecordingEncoder::H264Nvenc,
+            RecordingEncoder::H264Qsv,
+            RecordingEncoder::H264Amf,
+            RecordingEncoder::H264Mf,
+            RecordingEncoder::Libvpx,
+        ] {
+            let out = Path::new("out.mkv");
+            let args = build_recording_ffmpeg_args(enc, out, 12_000_000, 4, "10");
+            assert!(args.windows(2).any(|w| w == ["-fps_mode", "passthrough"]));
+            assert!(args.windows(2).any(|w| w == ["-enc_time_base", "1/1000"]));
+            assert!(args.windows(2).any(|w| w == ["-g", "10"]));
+            assert!(args.windows(2).any(|w| w == ["-c:v", enc.name()]));
+            if enc.is_mp4() {
+                assert!(args.windows(2).any(|w| w == ["-bf", "0"]));
+                assert_eq!(enc.temp_ext(), "mkv");
+                assert_eq!(enc.final_ext(), "mp4");
+            } else {
+                assert_eq!(enc.temp_ext(), "webm");
+                assert_eq!(enc.final_ext(), "webm");
+            }
+        }
     }
 }
