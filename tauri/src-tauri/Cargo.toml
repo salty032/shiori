@@ -62,6 +62,10 @@ windows = { version = "0.62", features = [
 [dev-dependencies]
 tempfile = "3"
 
+[profile.dev]
+# Skip 250+ MB MSVC PDB symbol generation for static ONNX Runtime during dev/test links
+debug = 0
+
 # Optimize image/PNG/zlib codecs even in debug builds so Alt+S capture speed matches release
 [profile.dev.package.image]
 opt-level = 3
