@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { FramePrefetcher, rowsAhead } from './framePrefetch'
+import { FramePrefetcher, frameCacheBudget, rowsAhead, rowsAround } from './framePrefetch'
 
 // 偽の動画。currentTime を変えると少し後に seeked を出す（stuck のときは出さない）。
 // createImageBitmap は、その瞬間の currentTime を覚えた偽の絵を返す。
@@ -90,6 +90,37 @@ describe('FramePrefetcher', () => {
     expect(await pending).toBeNull()
     expect(made.closed).toBe(true)
   })
+
+  it('peek はキャッシュ済みの絵を同期で返し、未作成なら null', async () => {
+    const pre = new FramePrefetcher('clip.webm', targetOf)
+    expect(pre.peek(2)).toBeNull()
+    const b = await pre.get(2)
+    expect(pre.peek(2)).toBe(b)
+    pre.dispose()
+  })
+
+  it('seed は表示中の <video> からシークなしでキャッシュへ取り込む', async () => {
+    const pre = new FramePrefetcher('clip.webm', targetOf)
+    const visible = document.createElement('video')
+    Object.defineProperty(visible, 'readyState', { get: () => 4 })
+    Object.defineProperty(visible, 'seeking', { get: () => false })
+    visible.currentTime = 0.55
+    pre.seed(5, visible)
+    await new Promise((r) => setTimeout(r, 10))
+    const cached = pre.peek(5) as unknown as FakeBitmap | null
+    expect(cached).not.toBeNull()
+    expect(cached!.at).toBeCloseTo(0.55, 9)
+    pre.dispose()
+  })
+
+  it('concurrency: 2 で複数行を重複なく並列先読みできる', async () => {
+    const pre = new FramePrefetcher('clip.webm', targetOf, { concurrency: 2 })
+    pre.want([1, 2, 3, 4])
+    await Promise.all([pre.get(1), pre.get(2), pre.get(3), pre.get(4)])
+    expect(bitmaps).toHaveLength(4)
+    expect(new Set(bitmaps.map((b) => Math.round(b.at * 100)))).toEqual(new Set([15, 25, 35, 45]))
+    pre.dispose()
+  })
 })
 
 describe('rowsAhead（これから絵が要る行の並び）', () => {
@@ -101,5 +132,48 @@ describe('rowsAhead（これから絵が要る行の並び）', () => {
   })
   it('ループするなら頭へ回る', () => {
     expect(rowsAhead(8, 10, 4, true)).toEqual([9, 0, 1, 2])
+  })
+})
+
+describe('rowsAround（手動コマ送りの双方向キャッシュ窓）', () => {
+  it('逆コマ送り（dir=-1）では -1 と +1 を最優先し、残りは後ろ側を厚く積む', () => {
+    const rows = rowsAround(20, 50, -1, 10)
+    expect(rows).toHaveLength(10)
+    expect(rows[0]).toBe(19)
+    expect(rows[1]).toBe(21)
+    expect(rows[rows.length - 1]).toBe(20)
+    const behind = rows.filter((r) => r < 20)
+    const ahead = rows.filter((r) => r > 20)
+    expect(behind.length).toBeGreaterThan(ahead.length)
+  })
+
+  it('正コマ送り（dir=+1）では +1 と -1 を最優先し、残りは前側を厚く積む', () => {
+    const rows = rowsAround(20, 50, 1, 10)
+    expect(rows[0]).toBe(21)
+    expect(rows[1]).toBe(19)
+    expect(rows[rows.length - 1]).toBe(20)
+    const ahead = rows.filter((r) => r > 20)
+    const behind = rows.filter((r) => r < 20)
+    expect(ahead.length).toBeGreaterThan(behind.length)
+  })
+
+  it('停止直後（dir=0）は前後均等に広げる', () => {
+    expect(rowsAround(10, 30, 0, 7)).toEqual([9, 11, 8, 12, 7, 13, 10])
+  })
+
+  it('端に近いときは反対側へ枠を回して予算を使い切る', () => {
+    const rows = rowsAround(1, 30, -1, 8)
+    expect(rows).toHaveLength(8)
+    expect(rows[0]).toBe(0)
+    expect(rows[1]).toBe(2)
+    expect(rows[rows.length - 1]).toBe(1)
+  })
+})
+
+describe('frameCacheBudget（解像度に応じたメモリ上限）', () => {
+  it('1080p は約 24 コマ、720p は上限 32 コマ、4K は下限 8 コマに収まる', () => {
+    expect(frameCacheBudget(1920, 1080)).toBe(25)
+    expect(frameCacheBudget(1280, 720)).toBe(32)
+    expect(frameCacheBudget(3840, 2160)).toBe(8)
   })
 })

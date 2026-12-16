@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useImperativeHandle, forwardRef, memo, Fragment } from 'react'
+import { useState, useEffect, useLayoutEffect, useRef, useImperativeHandle, forwardRef, memo, Fragment } from 'react'
 import { mediaUrl } from '../utils'
 import { clipStatus } from './frameReadout'
 import { isPrecisionGuaranteed } from '../../../shared/frame-severity'
@@ -6,6 +6,8 @@ import { useT } from '../i18n'
 import { useLatestRef } from '../hooks/useLatestRef'
 import { useFramePosition } from './useFramePosition'
 import { useFramePlay } from './useFramePlay'
+import { FramePrefetcher, drawFrameOverlay, frameCacheBudget, rowsAround, syncFrameOverlayGeometry } from './framePrefetch'
+import { frameSeekSec } from './frameStep'
 import { watchVideoFrames } from './videoFrameCallback'
 import { font, radius, weight } from '../styles'
 import type { ClipFrames } from '../../../shared/api.video'
@@ -44,6 +46,11 @@ function fmtDur(sec: number): string {
 // 再生中、ポインタが止まってからコントロールバーを引くまでの時間（ビューアのみ）。
 // 短いと映像を見ている間に何度も出入りしてちらつき、長いと映像の下端が隠れ続ける。
 const CONTROLS_IDLE_MS = 2500
+// キャッシュヒットで手動コマ送りしている間、裏の <video>.currentTime 同期をまとめる待ち時間。
+// 連打・押しっぱなし中に不要なシークを走らせず、手が止まってから 1 回だけ実位置を合わせる。
+const VIDEO_SYNC_DEBOUNCE_MS = 160
+// ビューアで前後先読みに使う並列デコーダ数。
+const VIEWER_PREFETCH_CONCURRENCY = 2
 
 // コマ表示の置き場所。コントロールバー（ホバー時だけ出る）の上に重ねる。
 // **バーの中に入れないのは、バーがホバー中しか出ないため** —— キーボードでコマ送りして
@@ -118,21 +125,195 @@ type Props = {
 
 const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ id, wrapperStyle, videoStyle, clipMedia, autoPlay, pauseWhen, onVideoClick, fps, clipFps, showRateLoop, preloadFrameTable, clipSource, onFramesReady, onFrameIndex }, ref) {
   const videoRef = useRef<HTMLVideoElement>(null)
-  // コマ再生で、先に作った絵を映像の真上に重ねる先（useFramePlay）。
+  // コマ再生・手動コマ送りキャッシュで、先に作った絵を映像の真上に重ねる先。
   const frameOverlayRef = useRef<HTMLCanvasElement>(null)
   const stepSec = 1 / Math.max(1, fps || 24)
+  const stepSecRef = useRef(stepSec)
+  stepSecRef.current = stepSec
   const { t } = useT()
   const [legendOpen, setLegendOpen] = useState(false)
+  // コマ再生（自動でコマを送り続ける）が走っているか、と 1 コマの表示時間。
+  const [framePlay, setFramePlay] = useState(false)
+  const framePlayRef = useRef(framePlay)
+  framePlayRef.current = framePlay
+  // ビューアのクリップ共有先読みキャッシュ（手動コマ送り・コマ再生で共有し、id 切り替え時に破棄）。
+  const prefetcherRef = useRef<FramePrefetcher | null>(null)
+  const overlayRowRef = useRef<number | null>(null)
+  const pendingVideoSyncRef = useRef<{ row: number; target: number } | null>(null)
+  const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pendingMissSeekRef = useRef<{ row: number; target: number } | null>(null)
+  const activeSeekRowRef = useRef<number | null>(null)
+  const lastStepDirRef = useRef(0)
+
+  function clearSyncTimer(): void {
+    if (syncTimerRef.current) {
+      clearTimeout(syncTimerRef.current)
+      syncTimerRef.current = null
+    }
+  }
+
+  function hideManualOverlay(): void {
+    overlayRowRef.current = null
+    const canvas = frameOverlayRef.current
+    if (canvas) canvas.style.visibility = 'hidden'
+  }
+
+  function ensurePrefetcher(): FramePrefetcher | null {
+    if (!preloadFrameTable) return null
+    const v = videoRef.current
+    const frames = framesRef.current
+    if (!v || !frames || frames.pts.length === 0) return null
+    const src = v.currentSrc || v.src
+    if (!src) return null
+    if (!prefetcherRef.current) {
+      prefetcherRef.current = new FramePrefetcher(
+        src,
+        (row) => {
+          const curFrames = framesRef.current
+          if (!curFrames || curFrames.pts.length === 0) return 0
+          const limit = isFinite(v.duration) ? v.duration : Number.MAX_SAFE_INTEGER
+          return frameSeekSec(curFrames, row, stepSecRef.current, limit)
+        },
+        { concurrency: VIEWER_PREFETCH_CONCURRENCY }
+      )
+    }
+    return prefetcherRef.current
+  }
+
+  function warmAround(row: number, dir: number): void {
+    if (!preloadFrameTable) return
+    const v = videoRef.current
+    const frames = framesRef.current
+    if (!v || !frames || frames.pts.length === 0) return
+    const pre = ensurePrefetcher()
+    if (!pre) return
+    const budget = frameCacheBudget(v.videoWidth, v.videoHeight)
+    pre.want(rowsAround(row, frames.pts.length, dir, budget))
+  }
+
+  function warmAtCurrent(dir: number): void {
+    if (!preloadFrameTable || framePlayRef.current) return
+    const v = videoRef.current
+    const frames = framesRef.current
+    if (!v || !v.paused || v.seeking || !frames || frames.pts.length === 0) return
+    const row = currentFrameIdx()
+    const pre = ensurePrefetcher()
+    if (!pre) return
+    pre.seed(row, v)
+    warmAround(row, dir)
+  }
+
+  function flushPendingSync(applyTarget: boolean): void {
+    clearSyncTimer()
+    pendingMissSeekRef.current = null
+    const pending = pendingVideoSyncRef.current
+    pendingVideoSyncRef.current = null
+    const v = videoRef.current
+    if (applyTarget && pending && v) {
+      position.markSelfSeek()
+      activeSeekRowRef.current = pending.row
+      v.currentTime = pending.target
+    }
+    hideManualOverlay()
+  }
+
+  function handleManualSeekFrame(row: number, target: number, delta: number): boolean {
+    if (!preloadFrameTable || framePlayRef.current) return false
+    const v = videoRef.current
+    const canvas = frameOverlayRef.current
+    if (!v) return false
+    updateVcTime(target)
+    const pre = ensurePrefetcher()
+    const cached = pre?.peek(row) ?? null
+    const dir = Math.sign(delta)
+    lastStepDirRef.current = dir
+    if (cached && canvas) {
+      drawFrameOverlay(canvas, v, cached)
+      overlayRowRef.current = row
+      pendingMissSeekRef.current = null
+      pendingVideoSyncRef.current = { row, target }
+      clearSyncTimer()
+      syncTimerRef.current = setTimeout(() => {
+        syncTimerRef.current = null
+        const sync = pendingVideoSyncRef.current
+        if (!sync || framePlayRef.current) return
+        pendingVideoSyncRef.current = null
+        const curVideo = videoRef.current
+        if (!curVideo) return
+        position.markSelfSeek()
+        activeSeekRowRef.current = sync.row
+        curVideo.currentTime = sync.target
+      }, VIDEO_SYNC_DEBOUNCE_MS)
+      warmAround(row, dir)
+      return true
+    }
+    // キャッシュ未ヒット: 古い重ね合わせ絵は即座に引っ込め、別のコマの絵を見せない。
+    hideManualOverlay()
+    clearSyncTimer()
+    pendingVideoSyncRef.current = null
+    if (v.seeking) {
+      // 連打・押しっぱなし中に進行中のシークを潰して映像が固まるのを防ぐ。
+      pendingMissSeekRef.current = { row, target }
+    } else {
+      pendingMissSeekRef.current = null
+      position.markSelfSeek()
+      activeSeekRowRef.current = row
+      v.currentTime = target
+    }
+    warmAround(row, dir)
+    return true
+  }
+
   // いま素材の何コマ目に居るか（コマ表の取得・±1 コマ・コマ番号の表示）は useFramePosition が持つ。
   // ここは再生・シークバー・音量・コマ再生と、画面の組み立て。
   const position = useFramePosition({
-    videoRef, id, preloadFrameTable, stepSec, clipSource, clipFps, onFramesReady, onFrameIndex,
+    videoRef, id, preloadFrameTable, stepSec, clipSource, clipFps,
+    onFramesReady: (frames) => {
+      onFramesReady?.(frames)
+      if (frames && frames.pts.length > 0) warmAtCurrent(0)
+    },
+    onFrameIndex,
     onManualStep: () => setFramePlay(false),
+    onSeekFrame: handleManualSeekFrame,
   })
   const {
     readout, readoutRef, frameLabelRef, framesRef, gapIndexRef, frameEnd,
     currentFrameIdx, syncFrameIdx, stepFrame, goToFrame
   } = position
+
+  // クリップ切替・終了時に先読みキャッシュと保留タイマーを確実に片付ける。
+  useEffect(() => {
+    const canvas = frameOverlayRef.current
+    if (canvas) canvas.style.visibility = 'hidden'
+    return () => {
+      clearSyncTimer()
+      pendingVideoSyncRef.current = null
+      pendingMissSeekRef.current = null
+      activeSeekRowRef.current = null
+      overlayRowRef.current = null
+      lastStepDirRef.current = 0
+      prefetcherRef.current?.dispose()
+      prefetcherRef.current = null
+    }
+  }, [id, preloadFrameTable])
+
+  // ズーム・パン中は <canvas> オーバーレイも同じ変換へ即座に同期する。
+  useLayoutEffect(() => {
+    const canvas = frameOverlayRef.current
+    const v = videoRef.current
+    if (canvas && v) syncFrameOverlayGeometry(canvas, v)
+  }, [videoStyle?.transform, videoStyle?.transformOrigin])
+
+  // ウィンドウリサイズや詳細パネル開閉で <video> の実寸が変わっても <canvas> を追従させる。
+  useEffect(() => {
+    if (!preloadFrameTable || typeof ResizeObserver === 'undefined') return
+    const v = videoRef.current
+    const canvas = frameOverlayRef.current
+    if (!v || !canvas) return
+    const ro = new ResizeObserver(() => syncFrameOverlayGeometry(canvas, v))
+    ro.observe(v)
+    return () => ro.disconnect()
+  }, [id, preloadFrameTable])
 
   // 下の effect から呼ぶコマ送りの関数と刻み幅は、描画ごとに作り直される（言語・表の読み込み）。
   // 付け直さずに、呼ぶ時点の最新を使う。
@@ -193,6 +374,48 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
     drainScrubSeek()
     const v = videoRef.current
     if (snapAfterScrubRef.current && v && !v.seeking) snapToFrameShown()
+    if (!v || framePlayRef.current) return
+    if (preloadFrameTable && v.paused && !v.seeking && framesRef.current && framesRef.current.pts.length > 0) {
+      const landedRow = activeSeekRowRef.current ?? currentFrameIdx()
+      activeSeekRowRef.current = null
+      const pre = ensurePrefetcher()
+      pre?.seed(landedRow, v)
+      const pendingMiss = pendingMissSeekRef.current
+      if (pendingMiss) {
+        pendingMissSeekRef.current = null
+        const cached = pre?.peek(pendingMiss.row) ?? null
+        const canvas = frameOverlayRef.current
+        if (cached && canvas) {
+          drawFrameOverlay(canvas, v, cached)
+          overlayRowRef.current = pendingMiss.row
+          pendingVideoSyncRef.current = pendingMiss
+          clearSyncTimer()
+          syncTimerRef.current = setTimeout(() => {
+            syncTimerRef.current = null
+            const sync = pendingVideoSyncRef.current
+            if (!sync || framePlayRef.current) return
+            pendingVideoSyncRef.current = null
+            const curVideo = videoRef.current
+            if (!curVideo) return
+            position.markSelfSeek()
+            activeSeekRowRef.current = sync.row
+            curVideo.currentTime = sync.target
+          }, VIDEO_SYNC_DEBOUNCE_MS)
+        } else {
+          position.markSelfSeek()
+          activeSeekRowRef.current = pendingMiss.row
+          v.currentTime = pendingMiss.target
+        }
+        return
+      }
+      const wasDebouncedOverlay = overlayRowRef.current !== null && pendingVideoSyncRef.current === null
+      if (wasDebouncedOverlay) {
+        hideManualOverlay()
+      }
+      if (!wasDebouncedOverlay && pendingScrubRef.current === null && pendingVideoSyncRef.current === null) {
+        warmAround(currentFrameIdx(), lastStepDirRef.current)
+      }
+    }
   }
 
   const seekFillRef = useRef<HTMLDivElement>(null)
@@ -221,8 +444,6 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
   const [vcVolume, setVcVolume] = useState(1)
   const [vcMuted, setVcMuted] = useState(false)
   const [vcLoop, setVcLoop] = useState(lastLoop)
-  // コマ再生（自動でコマを送り続ける）が走っているか、と 1 コマの表示時間。
-  const [framePlay, setFramePlay] = useState(false)
   // 再生の速さ。null は等速、数値はコマ再生で 1 コマを何秒見せるか。
   const [speed, setSpeed] = useState<PlaybackSpeed>(lastSpeed)
   // ループの現在値をコマ再生のループ（描画外で回る）から読むため ref にも持つ。
@@ -253,6 +474,7 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
     if (framePlay) { setFramePlay(false); return }
     if (!v.paused) { v.pause(); return }
     if (speed === null) {
+      flushPendingSync(true)
       // 終端で止まっているところで押すのがいちばん普通の流れ（コマ再生側も同じ扱い）。
       // play() だけでもブラウザが先頭へ戻すが、それだとシークバーとコマ表示は
       // 戻ったことを知らないまま一瞬右端に残る。
@@ -260,6 +482,10 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
       v.play()
       return
     }
+    clearSyncTimer()
+    pendingVideoSyncRef.current = null
+    pendingMissSeekRef.current = null
+    overlayRowRef.current = null
     setFramePlay(true)
   }
   togglePlaybackRef.current = togglePlayback
@@ -270,7 +496,7 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
     setSpeed(next)
     const v = videoRef.current
     if (!running || !v) return
-    if (next === null) { setFramePlay(false); v.play() }
+    if (next === null) { setFramePlay(false); flushPendingSync(true); v.play() }
     else { v.pause(); setFramePlay(true) }
   }
 
@@ -356,7 +582,8 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
 
   // コマ再生（素材のコマを 1 つずつ、一定の時間だけ見せて自動で送る）。中身は useFramePlay。
   useFramePlay({
-    videoRef, id, framePlay, setFramePlay, speed, loopRef: vcLoopRef, readoutRef, framesRef, overlayRef: frameOverlayRef, actionsRef: frameActionsRef
+    videoRef, id, framePlay, setFramePlay, speed, loopRef: vcLoopRef, readoutRef, framesRef, overlayRef: frameOverlayRef,
+    getSharedPrefetcher: ensurePrefetcher, actionsRef: frameActionsRef
   })
 
   // 再生中のシークバーは**コマの届く間隔ではなく再生の時計に追従させる**。
@@ -413,6 +640,8 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
     }
     setScrubbing(true)
     setFramePlay(false)   // 掴んで動かした先から自動で送り始めると、置いた位置を確かめられない
+    lastStepDirRef.current = 0
+    flushPendingSync(false)
     update(e.clientX)
     ;(e.target as HTMLElement).setPointerCapture(e.pointerId)
     const onMove = (ev: PointerEvent) => update(ev.clientX)
@@ -458,17 +687,23 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
           // 持ったままだと止めたときにはもう別のコマに居る。以前はここが残っていたため、
           // 少し流してからコマ送りを押すと、最後に送った場所へ戻ってから 1 コマ動いていた
           // （コマ表示も、止めた瞬間に古い番号が出ていた）。
-          onPlay={() => { setPlaying(true); setFramePlay(false); position.forgetPosition() }}
-          onPause={() => setPlaying(false)}
+          onPlay={() => {
+            lastStepDirRef.current = 0
+            flushPendingSync(false)
+            setPlaying(true)
+            setFramePlay(false)
+            position.forgetPosition()
+          }}
+          onPause={() => { setPlaying(false); lastStepDirRef.current = 0; warmAtCurrent(0) }}
           // シークバー操作など、コマ送り以外で位置が動いたときに添字を引き直す。
           onSeeked={handleSeeked}
-          onLoadedData={syncFrameIdx}
+          onLoadedData={() => { syncFrameIdx(); warmAtCurrent(0) }}
           // 再生し終えたら**終端に残す**。以前はここで頭出しに戻していたため、
           // 最後まで見た瞬間にバーが左端へ飛び、コマ表示も 1 コマ目に戻っていた
           // （コマ再生で終わったときは最後のコマに留まるので、同じ「終わった」でも
           // 見え方が食い違っていた）。もう一度押したときの頭出しは togglePlayback が行う。
-          onEnded={() => { setPlaying(false); updateVcTime(videoRef.current?.currentTime ?? seekEndRef.current) }}
-          onTimeUpdate={() => updateVcTime(videoRef.current?.currentTime ?? 0)}
+          onEnded={() => { setPlaying(false); updateVcTime(videoRef.current?.currentTime ?? seekEndRef.current); warmAtCurrent(0) }}
+          onTimeUpdate={() => { if (!pendingVideoSyncRef.current) updateVcTime(videoRef.current?.currentTime ?? 0) }}
           onDurationChange={() => setVcDuration(videoRef.current?.duration ?? 0)}
           onVolumeChange={() => {
             const vol = videoRef.current?.volume ?? 1
@@ -477,10 +712,10 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
             setVcVolume(vol); setVcMuted(muted)
           }}
         />
-        {/* コマ再生で先に作った絵を重ねる（useFramePlay）。クリックは下の映像へ通す。 */}
+        {/* コマ再生・手動コマ送りキャッシュで先に作った絵を重ねる。クリックは下の映像へ通す。 */}
         <canvas
           ref={frameOverlayRef}
-          style={{ position: 'absolute', visibility: 'hidden', pointerEvents: 'none', objectFit: 'contain' }}
+          style={{ position: 'absolute', pointerEvents: 'none', objectFit: 'contain' }}
         />
         {/* コマ表示は**止まっている間だけ**出す。
             コマ番号も「撮り逃し / 要注意」も 1 コマを見定めるための情報で、再生中は毎フレーム

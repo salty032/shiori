@@ -28,10 +28,15 @@ interface Options {
   onFrameIndex: ((idx: number, gap: number) => void) | undefined
   /** 手でコマを送ったとき（コマ再生を止めるため。自動送りと手送りが混ざると、どちらの結果か分からなくなる） */
   onManualStep: () => void
+  /**
+   * ビューアの先読みキャッシュで絵の切り替えを肩代わりするフック。
+   * true を返したときは、呼び出し側が <canvas> 表示または <video> シークを受け持つ。
+   */
+  onSeekFrame?: (row: number, targetSec: number, delta: number) => boolean
 }
 
 export function useFramePosition({
-  videoRef, id, preloadFrameTable, stepSec, clipSource, clipFps, onFramesReady, onFrameIndex, onManualStep
+  videoRef, id, preloadFrameTable, stepSec, clipSource, clipFps, onFramesReady, onFrameIndex, onManualStep, onSeekFrame
 }: Options) {
   // このクリップのコマ情報。取得できるまでは null のまま。
   const framesRef = useRef<ClipFrames | null>(null)
@@ -83,6 +88,8 @@ export function useFramePosition({
   onFramesReadyRef.current = onFramesReady
   const onFrameIndexRef = useRef(onFrameIndex)
   onFrameIndexRef.current = onFrameIndex
+  const onSeekFrameRef = useRef(onSeekFrame)
+  onSeekFrameRef.current = onSeekFrame
   // 最後のコマの時刻（コマ表が取れているときだけ）。シークバーの右端に使う。
   const [frameEnd, setFrameEnd] = useState<number | null>(null)
 
@@ -148,11 +155,18 @@ export function useFramePosition({
     return findFrameIdx(pts, v.currentTime)
   }
 
+  function markSelfSeek(): void {
+    selfSeekRef.current = true
+  }
+
   // シークバー操作・読み込み直後など、コマ送り以外の理由で位置が動いたときに
   // 添字を実際の再生位置から引き直す。
   function syncFrameIdx(): void {
-    if (selfSeekRef.current) { selfSeekRef.current = false; return }
     const v = videoRef.current
+    if (selfSeekRef.current) {
+      if (!v || !v.seeking) selfSeekRef.current = false
+      return
+    }
     const pts = framesRef.current?.pts
     if (!v || !pts || pts.length === 0) return
     const idx = findFrameIdx(pts, v.currentTime)
@@ -228,8 +242,10 @@ export function useFramePosition({
       // 端まで来たのだと分かる（以前は無反応で、どちらか区別できなかった）。
       updateFrameReadout(next, nextGap)
       if (next === cur) return
+      const target = frameSeekSec(frames, next, stepSec, seekLimit(v))
+      if (onSeekFrameRef.current?.(next, target, delta)) return
       selfSeekRef.current = true
-      v.currentTime = frameSeekSec(frames, next, stepSec, seekLimit(v))
+      v.currentTime = target
       return
     }
     v.currentTime = estimatedStepTarget(v.currentTime, stepSec, delta, v.duration)
@@ -276,8 +292,10 @@ export function useFramePosition({
     updateFrameReadout(next, 0)
     if (!moved) return
     v.pause()
+    const target = frameSeekSec(frames, next, stepSec, seekLimit(v))
+    if (onSeekFrameRef.current?.(next, target, 0)) return
     selfSeekRef.current = true
-    v.currentTime = frameSeekSec(frames, next, stepSec, seekLimit(v))
+    v.currentTime = target
   }
 
   // 止めた位置を、番号のコマが使っている絵へ寄せる（シークバーから指を離したとき）。
@@ -324,6 +342,7 @@ export function useFramePosition({
     gapIndexRef,
     frameEnd,
     currentFrameIdx,
+    markSelfSeek,
     syncFrameIdx,
     refreshFrameReadout,
     moveFrames,

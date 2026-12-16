@@ -140,10 +140,12 @@ export default function Viewer({ images, index, setIndex, total, onToggleDetailP
         return
       }
       // コマ送り。動画編集ソフト（Premiere 等）と同じ , / . に合わせる。
-      // 日本語配列では「、」「。」の位置がそのまま前コマ・次コマになる。
-      if (images[index].media_type === 'video' && (e.key === ',' || e.key === '.')) {
+      // 日本語配列・日本語 IME オンでも物理キー（Comma / Period）でそのまま前コマ・次コマになる。
+      const isStepBack = e.key === ',' || (!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.code === 'Comma')
+      const isStepFwd = e.key === '.' || (!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.code === 'Period')
+      if (images[index].media_type === 'video' && (isStepBack || isStepFwd)) {
         e.preventDefault()
-        videoPlayerRef.current?.stepFrame(e.key === '.' ? 1 : -1)
+        videoPlayerRef.current?.stepFrame(isStepFwd ? 1 : -1)
         return
       }
       // ズームは画像・クリップの区別なく効かせる。**録画の画質を確かめるには等倍以上で

@@ -1,50 +1,111 @@
-// コマ再生の先読み。画面に出さない <video> をもう 1 つ開き、これから出す行の絵を先に作っておく。
+// コマ送り・コマ再生の先読み。画面に出さない <video> を使い、前後の行の絵を先に作っておく。
 //
-// **1 コマごとに表の動画を飛ばしてから映すと、飛ぶのにかかる時間（キーフレームからの距離で 10〜60ms）が
-// そのまま絵の出ている時間のばらつきになる**（2026-11-20 実測：1 コマ 0.1 秒で 53〜128ms）。動きを分析する
-// アプリ（Kinovea など）も、飛びながら映さず、先に絵を作ってから一定の間隔で出している。ここは
-// これから出す数コマぶんだけを持つ（録画の長さに関係なく、メモリは数コマぶん）。
+// **1 コマごとに表の動画を飛ばしてから映すと、飛ぶのにかかる時間（キーフレームからの距離で 10〜60ms、
+// 長い GOP の取り込み動画では 100〜300ms）がそのまま遅れや引っかかりになる。**
+// 特に逆コマ送り（,）は毎回デコーダがリセットされて直前のキーフレームから引き直すため重い。
+// ここは現在位置の前後（進行方向を厚めに）を解像度に応じたメモリ上限内で保持し、
+// キャッシュ済みの行は 0ms で重ねて映す。
 //
 // 絵を作るシーク先は、表の動画を動かすのと同じ計算を呼ぶ側が渡す（targetOf）。表があれば frameSeekSec
 // （frameStep.ts。.claude/rules/frames.md「シーク先はそのコマ自身の長さの中央」）、コマの時刻が分からなければ fps で数えた
 // コマの真ん中（estimatedStepTarget と同じ）。同じファイルの同じ時刻なので、重ねた絵と、その下で表の動画が
 // 映す絵は同じになる。
 
-// 先に作っておく行の数。1 コマ 0.1 秒でも、飛ぶ時間の長い所（〜60ms）が続いて追いつかれないだけの余裕。
+// コマ再生で先に作っておく行の数。1 コマ 0.1 秒でも、飛ぶ時間の長い所（〜60ms）が続いて追いつかれないだけの余裕。
 export const PREFETCH_AHEAD = 8
+// 手動コマ送りキャッシュの画素メモリ上限（約 200MB: 1080p で約 24 コマ、720p で 32 コマ、4K で 8 コマ）。
+export const MAX_CACHE_BYTES = 200 * 1024 * 1024
+const MIN_CACHE_FRAMES = 8
+const MAX_CACHE_FRAMES = 32
 // 1 枚作るのを待つ上限。超えたらその行は諦める（呼ぶ側は表の動画で映す）。
 const CAPTURE_TIMEOUT_MS = 1500
 
+export interface FramePrefetcherOptions {
+  /** 並列で先読みする裏 <video> の数（既定 1。ビューアでは 2 で前後先読みを倍速化）。 */
+  concurrency?: number
+}
+
+interface DecoderWorker {
+  video: HTMLVideoElement
+  ready: Promise<boolean>
+  busy: boolean
+}
+
 export class FramePrefetcher {
-  private readonly video: HTMLVideoElement
-  private readonly ready: Promise<boolean>
+  private readonly workers: DecoderWorker[] = []
   private readonly bitmaps = new Map<number, ImageBitmap>()
+  private readonly inFlight = new Set<number>()
   private readonly waiting = new Map<number, Array<(bitmap: ImageBitmap | null) => void>>()
+  private keep: Set<number> | null = null
   private queue: number[] = []
-  private busy = false
   private disposed = false
 
-  constructor(src: string, private readonly targetOf: (row: number) => number) {
-    const v = document.createElement('video')
-    v.muted = true
-    v.preload = 'auto'
-    v.src = src
-    this.video = v
-    this.ready = new Promise((resolve) => {
-      v.addEventListener('loadeddata', () => resolve(true), { once: true })
-      v.addEventListener('error', () => resolve(false), { once: true })
-    })
+  constructor(
+    src: string,
+    private readonly targetOf: (row: number) => number,
+    options?: FramePrefetcherOptions
+  ) {
+    const count = Math.max(1, Math.min(4, Math.floor(options?.concurrency ?? 1)))
+    for (let i = 0; i < count; i++) {
+      const v = document.createElement('video')
+      v.muted = true
+      v.preload = 'auto'
+      v.src = src
+      const ready = new Promise<boolean>((resolve) => {
+        v.addEventListener('loadeddata', () => resolve(true), { once: true })
+        v.addEventListener('error', () => resolve(false), { once: true })
+      })
+      this.workers.push({ video: v, ready, busy: false })
+    }
+  }
+
+  /** キャッシュ済みの絵を同期で返す（手動コマ送りの 0ms 表示用）。無ければ null。 */
+  peek(row: number): ImageBitmap | null {
+    if (this.disposed) return null
+    return this.bitmaps.get(row) ?? null
+  }
+
+  /**
+   * すでに画面に映っている <video> の絵をそのままキャッシュへ取り込む（シーク不要）。
+   * 一時停止したコマやシーク直後のコマを覚えておくと、1 コマ進んで戻る操作が即座に当たる。
+   */
+  seed(row: number, video: HTMLVideoElement): void {
+    if (this.disposed || this.bitmaps.has(row) || this.inFlight.has(row)) return
+    if (video.seeking || video.readyState < 2) return
+    this.inFlight.add(row)
+    void createImageBitmap(video)
+      .then((bitmap) => {
+        this.inFlight.delete(row)
+        if (this.disposed || this.bitmaps.has(row) || (this.keep !== null && !this.keep.has(row) && !this.waiting.has(row))) {
+          bitmap.close()
+          return
+        }
+        this.bitmaps.set(row, bitmap)
+        this.queue = this.queue.filter((r) => r !== row)
+        this.settle(row, bitmap)
+      })
+      .catch(() => {
+        this.inFlight.delete(row)
+      })
   }
 
   // rows の絵を（まだ無ければ）作る。順番どおりに作る。範囲の外の絵は捨てる。
   want(rows: number[]): void {
     if (this.disposed) return
     const keep = new Set(rows)
+    this.keep = keep
     for (const [row, bitmap] of this.bitmaps) {
       if (!keep.has(row)) { bitmap.close(); this.bitmaps.delete(row) }
     }
-    this.queue = rows.filter((row) => !this.bitmaps.has(row))
-    void this.pump()
+    const nextQueue: number[] = []
+    const seen = new Set<number>()
+    for (const row of rows) {
+      if (seen.has(row) || this.bitmaps.has(row) || this.inFlight.has(row)) continue
+      seen.add(row)
+      nextQueue.push(row)
+    }
+    this.queue = nextQueue
+    this.pumpAll()
   }
 
   // row の絵。作り終わるまで待つ。作れなければ null。
@@ -52,44 +113,77 @@ export class FramePrefetcher {
     const ready = this.bitmaps.get(row)
     if (ready) return Promise.resolve(ready)
     if (this.disposed) return Promise.resolve(null)
+    if (this.keep) this.keep.add(row)
     return new Promise((resolve) => {
       const list = this.waiting.get(row) ?? []
       list.push(resolve)
       this.waiting.set(row, list)
-      if (!this.queue.includes(row)) { this.queue.unshift(row); void this.pump() }
+      if (!this.inFlight.has(row) && !this.queue.includes(row)) {
+        this.queue.unshift(row)
+        this.pumpAll()
+      }
     })
   }
 
   dispose(): void {
     this.disposed = true
+    this.keep = null
+    this.queue = []
+    this.inFlight.clear()
     for (const bitmap of this.bitmaps.values()) bitmap.close()
     this.bitmaps.clear()
     for (const list of this.waiting.values()) for (const resolve of list) resolve(null)
     this.waiting.clear()
-    this.video.removeAttribute('src')
-    this.video.load()
-  }
-
-  private async pump(): Promise<void> {
-    if (this.busy) return
-    this.busy = true
-    try {
-      if (!(await this.ready)) { this.failAll(); return }
-      while (!this.disposed && this.queue.length > 0) {
-        const row = this.queue.shift()!
-        if (this.bitmaps.has(row)) { this.settle(row, this.bitmaps.get(row)!); continue }
-        const bitmap = await this.capture(row)
-        if (this.disposed) { bitmap?.close(); return }
-        if (bitmap) this.bitmaps.set(row, bitmap)
-        this.settle(row, bitmap)
-      }
-    } finally {
-      this.busy = false
+    for (const worker of this.workers) {
+      worker.video.removeAttribute('src')
+      worker.video.load()
     }
   }
 
-  private async capture(row: number): Promise<ImageBitmap | null> {
-    const v = this.video
+  private pumpAll(): void {
+    if (this.disposed || this.queue.length === 0) return
+    for (const worker of this.workers) {
+      if (!worker.busy && this.queue.length > 0) void this.pumpWorker(worker)
+    }
+  }
+
+  private async pumpWorker(worker: DecoderWorker): Promise<void> {
+    if (worker.busy) return
+    worker.busy = true
+    try {
+      if (!(await worker.ready)) {
+        if (this.workers.every((w) => !w.busy || w === worker)) {
+          // 最後のワーカーも読み込めなかったときだけ待ちを落とす。
+          const allFailed = await Promise.all(this.workers.map((w) => w.ready))
+          if (allFailed.every((ok) => !ok)) this.failAll()
+        }
+        return
+      }
+      while (!this.disposed && this.queue.length > 0) {
+        const row = this.queue.shift()!
+        if (this.bitmaps.has(row)) { this.settle(row, this.bitmaps.get(row)!); continue }
+        if (this.inFlight.has(row)) continue
+        this.inFlight.add(row)
+        const bitmap = await this.capture(worker.video, row)
+        this.inFlight.delete(row)
+        if (this.disposed) { bitmap?.close(); return }
+        if (bitmap) {
+          if (this.keep !== null && !this.keep.has(row) && !this.waiting.has(row)) {
+            bitmap.close()
+            continue
+          }
+          const prev = this.bitmaps.get(row)
+          if (prev) prev.close()
+          this.bitmaps.set(row, bitmap)
+        }
+        this.settle(row, bitmap)
+      }
+    } finally {
+      worker.busy = false
+    }
+  }
+
+  private async capture(v: HTMLVideoElement, row: number): Promise<ImageBitmap | null> {
     const target = this.targetOf(row)
     const limit = isFinite(v.duration) ? v.duration : Number.MAX_SAFE_INTEGER
     const seeked = new Promise<boolean>((resolve) => {
@@ -131,4 +225,84 @@ export function rowsAhead(row: number, total: number, ahead: number, loop: boole
     else break
   }
   return out
+}
+
+/**
+ * 映像の実解像度から、メモリ上限（MAX_CACHE_BYTES）に収まるキャッシュ枚数を決める。
+ * 解像度未取得（0）のときは 1080p 相当を仮定して安全側に収める。
+ */
+export function frameCacheBudget(width: number, height: number): number {
+  const w = width > 0 ? width : 1920
+  const h = height > 0 ? height : 1080
+  const bytesPerFrame = w * h * 4
+  return Math.max(MIN_CACHE_FRAMES, Math.min(MAX_CACHE_FRAMES, Math.floor(MAX_CACHE_BYTES / bytesPerFrame)))
+}
+
+/**
+ * 現在行 row の前後でキャッシュしておく行の優先順リスト（row 自身は末尾に含めて捨てないようにする）。
+ *
+ * - dir > 0（正方向送り）: row+1, row-1 を最優先し、残りは前 70% / 後 30% で積む。
+ * - dir < 0（逆方向送り）: row-1, row+1 を最優先し、残りは後 70% / 前 30% で積む。
+ * - dir === 0（停止直後）: row-1, row+1, row-2, row+2 ... と均等に広げる。
+ */
+export function rowsAround(row: number, total: number, dir: number, budget: number): number[] {
+  if (total <= 0 || budget <= 0) return []
+  const clamped = Math.max(0, Math.min(row, total - 1))
+  const neighborBudget = Math.max(0, budget - 1)
+  const out: number[] = []
+  const seen = new Set<number>([clamped])
+  const pushIfValid = (idx: number): boolean => {
+    if (idx < 0 || idx >= total || seen.has(idx) || out.length >= neighborBudget) return false
+    seen.add(idx)
+    out.push(idx)
+    return true
+  }
+
+  if (dir === 0) {
+    for (let d = 1; out.length < neighborBudget; d++) {
+      const a = pushIfValid(clamped - d)
+      const b = pushIfValid(clamped + d)
+      if (!a && !b) break
+    }
+  } else {
+    const primary = dir > 0 ? 1 : -1
+    const secondary = -primary
+    // 次の 1 手（同方向・反転とも）を最優先
+    pushIfValid(clamped + primary)
+    pushIfValid(clamped + secondary)
+    const primaryTarget = Math.max(1, Math.round(neighborBudget * 0.7))
+    for (let d = 2; d <= primaryTarget && out.length < neighborBudget; d++) {
+      if (!pushIfValid(clamped + primary * d)) break
+    }
+    for (let d = 2; out.length < neighborBudget; d++) {
+      if (!pushIfValid(clamped + secondary * d)) break
+    }
+    // 片側が端に当たって枠が余ったら、反対側へ伸ばして予算を使い切る
+    for (let d = primaryTarget + 1; out.length < neighborBudget; d++) {
+      if (!pushIfValid(clamped + primary * d)) break
+    }
+  }
+
+  out.push(clamped)
+  return out
+}
+
+/** 先読み重ね合わせ用 <canvas> の位置・大きさ・拡大変換を <video> に一致させる。 */
+export function syncFrameOverlayGeometry(canvas: HTMLCanvasElement, video: HTMLVideoElement): void {
+  const st = canvas.style
+  st.left = `${video.offsetLeft}px`
+  st.top = `${video.offsetTop}px`
+  st.width = `${video.offsetWidth}px`
+  st.height = `${video.offsetHeight}px`
+  st.transform = video.style.transform
+  st.transformOrigin = video.style.transformOrigin
+}
+
+/** キャッシュ済みの絵を <video> の真上へ重ねて即座に映す。 */
+export function drawFrameOverlay(canvas: HTMLCanvasElement, video: HTMLVideoElement, bitmap: ImageBitmap): void {
+  if (canvas.width !== bitmap.width) canvas.width = bitmap.width
+  if (canvas.height !== bitmap.height) canvas.height = bitmap.height
+  canvas.getContext('2d')?.drawImage(bitmap, 0, 0)
+  syncFrameOverlayGeometry(canvas, video)
+  canvas.style.visibility = 'visible'
 }

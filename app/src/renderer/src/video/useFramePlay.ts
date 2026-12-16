@@ -18,7 +18,7 @@ import { useEffect } from 'react'
 import type { ClipFrames } from '../../../shared/api.video'
 import type { ReadoutKind } from './frameReadout'
 import type { PlaybackSpeed } from './videoControls'
-import { FramePrefetcher, PREFETCH_AHEAD, rowsAhead } from './framePrefetch'
+import { FramePrefetcher, PREFETCH_AHEAD, drawFrameOverlay, rowsAhead } from './framePrefetch'
 import { FRAME_EPS } from './frameTable'
 import { frameSeekSec } from './frameStep'
 
@@ -37,6 +37,8 @@ interface Options {
   framesRef: React.RefObject<ClipFrames | null>
   /** 先に作った絵を重ねる先（映像の真上に置いた canvas） */
   overlayRef: React.RefObject<HTMLCanvasElement | null>
+  /** 手動コマ送りと共有する先読みキャッシュ。あれば借りて使い、停止時も破棄しない。 */
+  getSharedPrefetcher?: () => FramePrefetcher | null
   /** コマを動かす口と刻み幅。描画ごとに作り直されるので、呼ぶ時点の最新を読む */
   actionsRef: React.RefObject<{
     moveFrames: (delta: number) => void
@@ -51,23 +53,22 @@ interface Options {
 // （120Hz・144Hz の画面では 8.3ms・6.9ms。決め打ちすると、どの書き換えに乗せるかの境目が粗くなる）。
 const DEFAULT_REFRESH_MS = 1000 / 60
 
-// 先に作った絵を、映像と同じ場所・同じ大きさ・同じ拡大で重ねる。
-function showOverlay(canvas: HTMLCanvasElement, video: HTMLVideoElement, bitmap: ImageBitmap): void {
-  if (canvas.width !== bitmap.width) canvas.width = bitmap.width
-  if (canvas.height !== bitmap.height) canvas.height = bitmap.height
-  canvas.getContext('2d')?.drawImage(bitmap, 0, 0)
-  const st = canvas.style
-  st.left = `${video.offsetLeft}px`
-  st.top = `${video.offsetTop}px`
-  st.width = `${video.offsetWidth}px`
-  st.height = `${video.offsetHeight}px`
-  st.transform = video.style.transform
-  st.transformOrigin = video.style.transformOrigin
-  st.visibility = 'visible'
+// コマ再生中も直前数コマをキャッシュに残しておくと、止めてすぐ逆コマ送り（,）したとき 0ms で当たる。
+const FRAME_PLAY_KEEP_BACK = 4
+
+function framePlayWindow(nextRow: number, total: number, loop: boolean): number[] {
+  const out = [nextRow, ...rowsAhead(nextRow, total, PREFETCH_AHEAD, loop)]
+  const seen = new Set(out)
+  for (let b = 1; b <= FRAME_PLAY_KEEP_BACK; b++) {
+    const prev = nextRow - b
+    if (prev < 0) break
+    if (!seen.has(prev)) { seen.add(prev); out.push(prev) }
+  }
+  return out
 }
 
 export function useFramePlay({
-  videoRef, id, framePlay, setFramePlay, speed, loopRef, readoutRef, framesRef, overlayRef, actionsRef
+  videoRef, id, framePlay, setFramePlay, speed, loopRef, readoutRef, framesRef, overlayRef, getSharedPrefetcher, actionsRef
 }: Options): void {
   useEffect(() => {
     if (!framePlay || speed === null) return
@@ -78,8 +79,9 @@ export function useFramePlay({
     let alive = true
     let timer: ReturnType<typeof setTimeout> | null = null
     let raf: number | null = null
-    // コマ表があるときの先読み（最初に表のある状態で進めるときに作る）。
+    // コマ表があるときの先読み（最初に表のある状態で進めるときに作る、または共有キャッシュを借りる）。
     let prefetcher: FramePrefetcher | null = null
+    let ownsPrefetcher = false
     // 重ねている絵の行（null = 重ねていない。下の表の動画がそのまま見えている）。
     let shownRow: number | null = null
     // この 1 コマを進めるきっかけになった画面の書き換えの時刻（atFrame から。それ以外で進めたときは null）。
@@ -104,7 +106,11 @@ export function useFramePlay({
       const targetOf = byTable
         ? (row: number): number => frameSeekSec({ pts, dur }, row, stepSec, isFinite(v.duration) ? v.duration : Number.MAX_SAFE_INTEGER)
         : (row: number): number => Math.min((row + 0.5) * stepSec, v.duration)
-      if (!prefetcher) prefetcher = new FramePrefetcher(v.currentSrc || v.src, targetOf)
+      if (!prefetcher) {
+        const shared = byTable ? getSharedPrefetcher?.() ?? null : null
+        if (shared) { prefetcher = shared; ownsPrefetcher = false }
+        else { prefetcher = new FramePrefetcher(v.currentSrc || v.src, targetOf); ownsPrefetcher = true }
+      }
       const total = byTable ? pts.length : Math.max(1, Math.ceil(v.duration / stepSec - FRAME_EPS))
       const loop = loopRef.current
       const cur = byTable ? actionsRef.current.currentFrameIdx() : Math.floor((v.currentTime + FRAME_EPS) / stepSec)
@@ -114,7 +120,7 @@ export function useFramePlay({
       const nextRow = wrap ? 0 : byTable ? actionsRef.current.peekNextRow() : cur + 1
       // 抜けの中へ進むときは絵が変わらない（手前の行の絵のまま）。
       const needsPicture = nextRow !== (shownRow ?? cur)
-      if (needsPicture) prefetcher.want([nextRow, ...rowsAhead(nextRow, total, PREFETCH_AHEAD, loop)])
+      if (needsPicture) prefetcher.want(framePlayWindow(nextRow, total, loop))
       const bitmap = needsPicture ? await prefetcher.get(nextRow) : null
       if (!alive) return
       if (wrap && byTable) actionsRef.current.goToFrame(0)
@@ -122,9 +128,9 @@ export function useFramePlay({
       else actionsRef.current.moveFrames(1)
       if (needsPicture) {
         // 作れなかった行は重ねず、表の動画で映す（遅いが、別のコマの絵は出さない）。
-        if (bitmap) { showOverlay(canvas, v, bitmap); shownRow = nextRow } else hideOverlay()
+        if (bitmap) { drawFrameOverlay(canvas, v, bitmap); shownRow = nextRow } else hideOverlay()
       }
-      prefetcher.want([nextRow, ...rowsAhead(nextRow, total, PREFETCH_AHEAD, loop)])
+      prefetcher.want(framePlayWindow(nextRow, total, loop))
       // 次に出す時刻は「この絵を出した書き換えの時刻 + 表示時間」。書き換えの刻みの上で数えるので、
       // 出す時刻が書き換えと書き換えの中間に来て、早い方と遅い方を行き来することがない。
       // 絵を待って書き換えの外で出したときは、出した今から数える（遅れを早送りで取り返さない）。
@@ -218,7 +224,7 @@ export function useFramePlay({
       alive = false
       if (timer) clearTimeout(timer)
       if (raf !== null) cancelAnimationFrame(raf)
-      prefetcher?.dispose()
+      if (ownsPrefetcher) prefetcher?.dispose()
       // 重ねた絵は、下の表の動画が同じ行を映し終えてから外す（外した瞬間に前の絵が見えないように）。
       if (shownRow !== null) {
         if (v.seeking) v.addEventListener('seeked', hideOverlay, { once: true })

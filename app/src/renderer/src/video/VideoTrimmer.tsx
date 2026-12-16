@@ -435,9 +435,11 @@ export default function VideoTrimmer({ image, onClose, onTrimmed }: Props) {
     // Space はフォーカスの残ったボタンをブラウザが押し直すが、下の preventDefault が
     // それも同時に止めるので、二重に効くことはない（ビューアが元からこの形）。
     if (isEditingTarget(e.target)) return
-    if (e.key === ',' || e.key === '.') {
+    const isStepBack = e.key === ',' || (!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.code === 'Comma')
+    const isStepFwd = e.key === '.' || (!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.code === 'Period')
+    if (isStepBack || isStepFwd) {
       e.preventDefault()
-      stepPlayhead(e.key === '.' ? 1 : -1)
+      stepPlayhead(isStepFwd ? 1 : -1)
       return
     }
     switch (e.key) {
