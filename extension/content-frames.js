@@ -5,10 +5,12 @@
 // 自動検出時はフレーム間隔（秒, float）を直接保持し、整数fps丸めによる
 // 23.976/29.97 などのドリフトを避ける
 let measuredFrameDur = null
-// コマ送りの探索が「隣り合うコマの間隔」として確定させた実測値。再生中の実測（上）が
-// 溜まっていない場面（読み込み直後・一時停止のまま操作）でも、1手目の探索で必ず埋まる。
-// これは推定ではなく実測なので、近道の置き場所（getSeedFrameSec）に使ってよい。
+// コマ送りの探索が「隣り合うコマの間隔」として確定させた実測値（直近数手のリングバッファ）。
+// 再生中の実測（上）が溜まっていない場面（読み込み直後・一時停止のまま操作）でも、1手目の探索で埋まる。
+// 単一の永久最小値にすると VFR で一瞬短いコマを踏んだだけで以降ずっとシーク回数が増えるため、直近だけ見る。
 let stepMeasuredDur = null
+let stepFrameDiffs = []
+let directStepCooldown = 0
 
 // 実測フレーム間隔を採用するのに要るサンプル数。中央値を取るので外れ値1つは無害な一方、
 // 溜まるまでは推定値（1/STEP_FALLBACK_FPS = 24fps）で動くため、60fps 素材だと刻みが 2.5 倍になる。
@@ -48,6 +50,8 @@ function stopFrameTracker() {
 function resetFrameTracking() {
   measuredFrameDur = null
   stepMeasuredDur = null
+  stepFrameDiffs = []
+  directStepCooldown = 0
   lastFrameTime = null
   lastFrameTimeEstimated = false
   confirmedFrameTime = null

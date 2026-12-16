@@ -7,10 +7,10 @@ import { contentJs, extractFunction } from './extension-source'
 // 「1ステップ＝ちょうど1コマ」を検証できる。
 
 type Step = {
-  dir: number, base: number, dur: number, seedDur: number | null, exact: boolean,
-  resolving: boolean, seeded: boolean, offset: number, attempt: number, target: number | null
+  dir: number, base: number, dur: number, seedDur: number | null, directDur?: number | null, exact: boolean,
+  resolving: boolean, seeded: boolean, direct?: boolean, offset: number, attempt: number, target: number | null
 }
-type Verdict = { done: boolean, frameDur: number | null, next?: Step }
+type Verdict = { done: boolean, frameDur: number | null, overshot?: boolean, next?: Step }
 
 const constLines = contentJs.match(/^const STEP_[A-Z0-9_]+ = [^\n]+$/gm)
 if (!constLines || constLines.length < 6) throw new Error('STEP_* constants not found in extension source')
@@ -22,7 +22,7 @@ ${extractFunction(contentJs, 'initialFrameStep')}
 ${extractFunction(contentJs, 'planFrameStep')}
 return { initialFrameStep, planFrameStep, STEP_MAX_ATTEMPTS }
 `)() as {
-  initialFrameStep: (dir: number, base: number, dur: number, exact: boolean, seedDur: number | null) => Step
+  initialFrameStep: (dir: number, base: number, dur: number, exact: boolean, seedDur: number | null, directDur?: number | null) => Step
   planFrameStep: (step: Step, landed: number | null) => Verdict
   STEP_MAX_ATTEMPTS: number
 }
@@ -55,12 +55,14 @@ function runStep(
   dir: 1 | -1,
   durHint: number,
   baseOffset = 0,
-  seedDur: number | null = durHint
+  seedDur: number | null = durHint,
+  directDur: number | null = null
 ) {
   const base = starts[fromIdx] + baseOffset
-  let step = api.initialFrameStep(dir, base, durHint, baseOffset === 0, seedDur)
+  let step = api.initialFrameStep(dir, base, durHint, baseOffset === 0, seedDur, directDur)
   let seeks = 0
   let frameDur: number | null = null
+  let overshot = false
   let landed = base
   const shown: number[] = []
   for (;;) {
@@ -69,11 +71,12 @@ function runStep(
     landed = landOn(starts, step.base + step.offset)
     shown.push(starts.indexOf(landed))
     const verdict = api.planFrameStep(step, landed)
+    if (verdict.overshot) overshot = true
     if (verdict.frameDur !== null) frameDur = verdict.frameDur
     if (verdict.done) break
     step = verdict.next!
   }
-  return { landedIdx: starts.indexOf(landed), seeks, frameDur, shown }
+  return { landedIdx: starts.indexOf(landed), seeks, frameDur, shown, overshot }
 }
 
 const hint = (fps: number) => 1 / fps
@@ -190,5 +193,33 @@ describe('拡張のコマ送り（extension/content.js の判定部）', () => {
     const result = runStep(cfr(5), 10, 1, hint(24))
     expect(result.landedIdx).toBe(10)
     expect(result.seeks).toBeLessThanOrEqual(api.STEP_MAX_ATTEMPTS)
+  })
+
+  it('安定実測(directDur)がある前進は1回のシークでちょうど1コマ進む', () => {
+    for (const fps of [23.976, 24, 30, 59.94, 60, 120]) {
+      const starts = cfr(fps)
+      const res = runStep(starts, 10, 1, hint(fps), 0, hint(fps), hint(fps))
+      expect(res.landedIdx).toBe(11)
+      expect(res.seeks).toBe(1)
+      expect(res.overshot).toBe(false)
+      expect(res.frameDur).toBeCloseTo(1 / fps, 6)
+    }
+  })
+
+  it('1発シークで誤って複数コマ飛んだら検算で見抜き、下から安全に詰め直す', () => {
+    // 24fps と思って 60fps 素材へ1発シーク → 2コマ先へ着地するのを検算で弾く
+    const res = runStep(cfr(60), 10, 1, hint(24), 0, hint(24), hint(24))
+    expect(res.overshot).toBe(true)
+    expect(res.landedIdx).toBe(11)
+    expect(res.frameDur).toBeCloseTo(1 / 60, 6)
+  })
+
+  it('1発シーク中に VFR で長いコマに当たっても戻らず1コマ進む', () => {
+    const starts = [0]
+    for (let i = 1; i < 30; i++) starts.push(starts[i - 1] + (i === 11 ? 2 / 24 : 1 / 24))
+    const res = runStep(starts, 10, 1, hint(24), 0, hint(24), hint(24))
+    expect(res.landedIdx).toBe(11)
+    expect(res.overshot).toBe(false)
+    expect([...new Set(res.shown)].sort()).toEqual([10, 11])
   })
 })

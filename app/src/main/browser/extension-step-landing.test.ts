@@ -122,6 +122,8 @@ let confirmedFrameTime = null
 let stepStartedFrom = null
 let measuredFrameDur = null
 let stepMeasuredDur = null
+let stepFrameDiffs = []
+let directStepCooldown = 0
 let stepSeq = 0
 let abortStepAttempt = null
 let stepping = false
@@ -150,7 +152,7 @@ return {
   stepping() { return stepping }
 }
 `)(deps) as {
-    stepFrame: (video: unknown, dir: number) => void
+    stepFrame: (video: unknown, dir: number, isRepeat?: boolean) => void
     seedLastFrame: (t: number) => void
     lastFrameTime: () => number | null
     pendingSteps: () => number
@@ -522,5 +524,22 @@ describe('コマ送り1手の進行（extension/content.js）', () => {
     expect(h.stepping()).toBe(false)
     expect(h.pendingSteps()).toBe(0)
     expect(h.lastFrameTime()).toBe(before)
+  })
+
+  it('長押し(キーリピート)は待ち行列を最大1手までに抑え、指を離したらすぐ止まる', () => {
+    const h = createHarness()
+    h.seedDisplayed(0)
+
+    h.stepFrame(h.video, 1, false) // 初回押下
+    for (let i = 0; i < 12; i++) h.stepFrame(h.video, 1, true) // 押しっぱなしリピート
+
+    expect(h.pendingSteps()).toBe(1)
+    expect(h.readouts().some((r) => r.dropped > 0)).toBe(false)
+
+    // 進行中 1 手 + 待ち 1 手 = 合計 2 コマでピタッと止まる
+    h.runStepToEnd()
+    h.runStepToEnd()
+    expect(h.displayedFrame()).toBe(2)
+    expect(h.stepping()).toBe(false)
   })
 })

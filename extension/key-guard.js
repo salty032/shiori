@@ -34,8 +34,9 @@ function shioriIsStepKey(e) {
   // 修飾キー付き（Ctrl+. など）はサイト・ブラウザのものなので触らない。
   if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return false
   // , / . は文字入力なので、入力欄に入っている間は通す（検索欄に「、」が入るのを防ぐ）。
-  const target = e.target
-  if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return false
+  // Shadow DOM 内の入力欄にも効くよう composedPath() の先頭を見る。
+  const target = (typeof e.composedPath === 'function' ? e.composedPath()[0] : null) || e.target
+  if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) return false
   return true
 }
 
@@ -49,7 +50,7 @@ window.addEventListener('keydown', (e) => {
   const step = window.__shioriFrameStepKey
   if (typeof step !== 'function') return
   const dir = (e.key === '.' || e.code === 'Period') ? 1 : -1
-  if (!step(dir)) return
+  if (!step(dir, !!e.repeat)) return
   shioriHeldKeys.add(shioriHeldKeyId(e))
   e.preventDefault()
   e.stopImmediatePropagation()

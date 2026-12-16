@@ -307,7 +307,7 @@ describe('コマ送りのキー入口（key-guard.js → content.js）', () => {
   const contentEntry = manifest.content_scripts.find((s) => s.js.includes('content.js'))
 
   it('受け渡しの名前が両側で一致する', () => {
-    expect(contentJs).toContain('window.__shioriFrameStepKey = (dir)')
+    expect(contentJs).toContain('window.__shioriFrameStepKey = (dir')
     expect(keyGuardJs).toContain('window.__shioriFrameStepKey')
   })
 

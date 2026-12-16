@@ -56,6 +56,33 @@ function getSeedFrameSec() {
   return known.length ? Math.min(...known) : null
 }
 
+// 前進を1発シークで狙ってよい「安定した実測コマ長」（秒）。安定していなければ null。
+//
+// 再生中の frameDiffs（5枚以上）または探索で確定した stepFrameDiffs（2手以上）の
+// ばらつきが 2ms 以内に収まっていれば CFR 動画とみなせるため、空振り待ちの1回目を省いて
+// 次のコマへ1発で飛べる。着地後に実測 progress を検算し、少しでも外れたら安全側へ戻す。
+function getDirectFrameSec() {
+  if (typeof directStepCooldown === 'number' && directStepCooldown > 0) return null
+  if (Array.isArray(stepFrameDiffs) && stepFrameDiffs.length >= 2) {
+    const recent = stepFrameDiffs.slice(-4)
+    const min = Math.min(...recent)
+    const max = Math.max(...recent)
+    if (max - min <= 0.002 && min >= STEP_PROBE_SEC && max <= STEP_MAX_FRAME_SEC) {
+      const sorted = [...recent].sort((a, b) => a - b)
+      return sorted[Math.floor(sorted.length / 2)]
+    }
+  }
+  if (frameDiffs.length >= 5) {
+    const recent = frameDiffs.slice(-8)
+    const min = Math.min(...recent)
+    const max = Math.max(...recent)
+    if (max - min <= 0.002 && measuredFrameDur && measuredFrameDur >= STEP_PROBE_SEC && measuredFrameDur <= STEP_MAX_FRAME_SEC) {
+      return measuredFrameDur
+    }
+  }
+  return null
+}
+
 // コマ送りの探索に使う定数。対応 fps の範囲（10〜120fps）は startFrameTracker が
 // 実測値を採用する条件と揃えてある。
 const STEP_PROBE_SEC = 1 / 120       // 上限120fpsのコマ長。これ以下しか進めないシークは必ず同じコマに留まる
@@ -63,6 +90,8 @@ const STEP_FALLBACK_FPS = 24         // コマ長をまだ測れていないと�
 const STEP_MAX_FRAME_SEC = 1 / 10    // 下限10fpsのコマ長。ここまで伸ばして動かなければ諦める
 const STEP_SAME_FRAME_SEC = 0.001    // mediaTime の変化がこれ未満なら同じコマ
 const STEP_SEED_RATIO = 0.9          // 初手を見積もりコマ長の何割手前に置くか（実測の揺らぎ分の余裕）
+const STEP_DIRECT_RATIO = 1.05       // 安定実測がある前進の1発シーク先（次コマ先頭の少し先）
+const STEP_DIRECT_TOLERANCE = 0.15   // 1発シーク着地の許容誤差（±15% 以内なら確実に1コマと認定）
 const STEP_MAX_ATTEMPTS = 16         // 基準確定1 + 初手1 + STEP_PROBE_SEC 刻みで上限まで伸ばす回数
 const STEP_LANDING_TIMEOUT_MS = 450  // seeked すら来ない場合の最後の砦（長い GOP のデコード完了を待てる余裕）
 const STEP_SETTLE_FRAMES = 2         // seeked 後、新しい絵の提示を待つ最低描画フレーム数
@@ -99,16 +128,28 @@ function stepLog(line) {
 // 後退はコマ先頭から僅かに戻せば必ず直前のコマなので、初手から最小刻みでよい（1回で着地）。
 // 基準が実コマの先頭か分からないとき（外部シーク直後など）は、まず現在位置へシークして
 // 表示中コマの先頭を確定させてから本番の1手に入る（resolving）。
-function initialFrameStep(dir, base, dur, exact, seedDur) {
-  if (!exact) return { dir, base, dur, seedDur, exact, resolving: true, seeded: false, offset: 0, attempt: 0, target: null }
+function initialFrameStep(dir, base, dur, exact, seedDur, directDur = null) {
+  if (!exact) return { dir, base, dur, seedDur, directDur, exact, resolving: true, seeded: false, direct: false, offset: 0, attempt: 0, target: null }
+  if (dir > 0 && directDur > 0 && directDur >= STEP_PROBE_SEC && directDur <= STEP_MAX_FRAME_SEC) {
+    return {
+      dir, base, dur, seedDur, directDur, exact,
+      resolving: false,
+      seeded: false,
+      direct: true,
+      offset: directDur * STEP_DIRECT_RATIO,
+      attempt: 0,
+      target: null
+    }
+  }
   const shortcut = dir > 0 && seedDur > 0
   const seed = shortcut ? Math.min(Math.max(seedDur * STEP_SEED_RATIO, STEP_PROBE_SEC), STEP_MAX_FRAME_SEC) : STEP_PROBE_SEC
   return {
-    dir, base, dur, seedDur, exact,
+    dir, base, dur, seedDur, directDur, exact,
     resolving: false,
     // 初手が「同じコマ内」と保証できない置き方か。最小刻みまで縮んだ近道は保証できる側なので
     // 立てない（立てると、動いた着地を隣のコマだと分かっていながら捨ててしまう）。
     seeded: seed > STEP_PROBE_SEC,
+    direct: false,
     offset: seed * dir,
     attempt: 0,
     target: null
@@ -117,7 +158,7 @@ function initialFrameStep(dir, base, dur, exact, seedDur) {
 
 // 着地した実 mediaTime から次の一手を決める（純粋関数）。landed=null は
 // 「新しい絵が提示されなかった」＝同じコマのまま。
-// frameDur は「隣り合うコマの間隔だと確定した実測値」（下から詰めた着地のときだけ返る）。
+// frameDur は「隣り合うコマの間隔だと確定した実測値」（下から詰めた着地または検算済み1発着地のとき）。
 function planFrameStep(step, landed) {
   if (step.resolving) {
     if (landed === null) {
@@ -131,13 +172,13 @@ function planFrameStep(step, landed) {
         done: false,
         frameDur: null,
         next: {
-          ...step, resolving: false, seeded: false, exact: false,
+          ...step, resolving: false, seeded: false, direct: false, exact: false,
           offset: STEP_PROBE_SEC * step.dir, attempt: step.attempt + 1
         }
       }
     }
     // 表示中コマの先頭が分かったので、そこを基準に取り直して本番の1手へ。
-    const resolved = initialFrameStep(step.dir, landed, step.dur, true, step.seedDur)
+    const resolved = initialFrameStep(step.dir, landed, step.dur, true, step.seedDur, step.directDur)
     return { done: false, frameDur: null, next: { ...resolved, resolving: false, attempt: step.attempt + 1, target: step.target } }
   }
   const progress = landed === null ? 0 : (landed - step.base) * step.dir
@@ -145,7 +186,20 @@ function planFrameStep(step, landed) {
     // まだ同じコマ。1刻みだけ伸ばす（伸ばし幅が最短コマ長以下なので隣を飛び越さない）。
     const width = Math.abs(step.offset) + STEP_PROBE_SEC
     if (width > STEP_MAX_FRAME_SEC || step.attempt + 1 >= STEP_MAX_ATTEMPTS) return { done: true, frameDur: null }
-    return { done: false, frameDur: null, next: { ...step, seeded: false, offset: width * step.dir, attempt: step.attempt + 1 } }
+    return { done: false, frameDur: null, next: { ...step, seeded: false, direct: false, offset: width * step.dir, attempt: step.attempt + 1 } }
+  }
+  if (step.direct) {
+    // 1発シークの着地を実測コマ長で検算する。許容幅内なら確実に1コマちょうどなので即完了。
+    const minOk = step.directDur * (1 - STEP_DIRECT_TOLERANCE)
+    const maxOk = step.directDur * (1 + STEP_DIRECT_TOLERANCE)
+    if (progress >= minOk && progress <= maxOk) {
+      return { done: true, frameDur: step.exact ? progress : null }
+    }
+    // 予想外のコマ長（2コマ飛び等）だったので安全側へフォールバックし下から詰め直す。
+    return {
+      done: false, frameDur: null, overshot: true,
+      next: { ...step, direct: false, seeded: false, offset: STEP_PROBE_SEC * step.dir, attempt: step.attempt + 1 }
+    }
   }
   if (step.seeded) {
     // 見積もりから置いた初手でいきなり動いた＝見積もりが実際のコマ長以上だった。
@@ -182,8 +236,13 @@ let pendingSteps = 0          // 待っている手（前進 +1 / 後退 -1 の�
 let droppedSteps = 0          // 上限を超えて捨てた手（画面に出したら 0 に戻す）
 
 // キー入力の入口。進行中なら待ち行列へ積むだけ。
-function requestFrameStep(video, dir) {
+// isRepeat=true（押しっぱなしのキーリピート）のときは同方向の待ちを最大1手までに抑え、
+// 指を離した瞬間に慣性で行き過ぎずピタッと止まるようにする（単発連打は正確に全手積む）。
+function requestFrameStep(video, dir, isRepeat = false) {
   if (stepping) {
+    if (isRepeat && pendingSteps * dir >= 1) {
+      return
+    }
     // 行って戻れば同じコマなので差し引きでよい（←→ を混ぜても押した通りの位置に着く）。
     const next = pendingSteps + dir
     if (Math.abs(next) > MAX_PENDING_STEPS) droppedSteps++
@@ -226,8 +285,9 @@ function stepFrame(video, dir) {
   const nearCurrent = lastFrameTime !== null && Math.abs(lastFrameTime - video.currentTime) <= dur * 1.5
   const base = nearCurrent ? lastFrameTime : video.currentTime
   const exact = nearCurrent && !lastFrameTimeEstimated
-  stepLog((dir > 0 ? '前へ' : '後へ') + '  基準=' + base + (exact ? '(実測)' : '(未確定)'))
-  runStepAttempt(video, seq, initialFrameStep(dir, base, dur, exact, getSeedFrameSec()))
+  const directDur = typeof getDirectFrameSec === 'function' ? getDirectFrameSec() : null
+  stepLog((dir > 0 ? '前へ' : '後へ') + '  基準=' + base + (exact ? '(実測)' : '(未確定)') + (directDur && dir > 0 ? ' [1発]' : ''))
+  runStepAttempt(video, seq, initialFrameStep(dir, base, dur, exact, getSeedFrameSec(), directDur))
 }
 
 function runStepAttempt(video, seq, step) {
@@ -268,10 +328,22 @@ function runStepAttempt(video, seq, step) {
     if (seq !== stepSeq) return  // 新しいステップに追い越された。この着地は捨てる
     if (landed !== null) { lastFrameTime = landed; lastFrameTimeEstimated = false; confirmedFrameTime = landed }
     const verdict = planFrameStep(step, landed)
+    if (verdict.overshot) {
+      // 1発シークが外れた（VFR 等）→ しばらく安全な2段階探索へ戻す
+      if (typeof directStepCooldown === 'number') directStepCooldown = 6
+      if (typeof stepFrameDiffs !== 'undefined' && Array.isArray(stepFrameDiffs)) stepFrameDiffs = []
+    }
     if (verdict.frameDur !== null
       && verdict.frameDur >= STEP_PROBE_SEC && verdict.frameDur <= STEP_MAX_FRAME_SEC) {
-      // 探索で確定した隣接コマ間隔は実測値。近道の置き場所に使う。
-      stepMeasuredDur = stepMeasuredDur === null ? verdict.frameDur : Math.min(stepMeasuredDur, verdict.frameDur)
+      // 探索で確定した隣接コマ間隔は直近6手のリングバッファで保持する（永久最小値張り付き防止）。
+      if (typeof stepFrameDiffs !== 'undefined' && Array.isArray(stepFrameDiffs)) {
+        stepFrameDiffs.push(verdict.frameDur)
+        if (stepFrameDiffs.length > 6) stepFrameDiffs.shift()
+        stepMeasuredDur = Math.min(...stepFrameDiffs)
+      } else {
+        stepMeasuredDur = stepMeasuredDur === null ? verdict.frameDur : Math.min(stepMeasuredDur, verdict.frameDur)
+      }
+      if (typeof directStepCooldown === 'number' && directStepCooldown > 0) directStepCooldown--
       // 刻みの見積もりにも、再生中の中央値が入るまでの暫定として採る。
       if (measuredFrameDur === null) measuredFrameDur = verdict.frameDur
     }
@@ -497,12 +569,12 @@ function startStepGuard(video) {
 // 書いてある。ここはコマ送りの中身だけを提供し、動画が無ければ false を返してサイトに任せる。
 // 同じ拡張のコンテンツスクリプトは同じ isolated world を共有するので、この代入がそのまま
 // key-guard.js から見える。
-window.__shioriFrameStepKey = (dir) => {
+window.__shioriFrameStepKey = (dir, isRepeat = false) => {
   const video = getVideo()
   if (!video) return false
   pauseVideo(video)
   startFrameTracker(video)  // 初回接続前でも lastFrameTime を追従できるよう保証（冪等）
-  requestFrameStep(video, dir)
+  requestFrameStep(video, dir, isRepeat)
   startStepGuard(video)
   return true
 }

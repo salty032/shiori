@@ -78,7 +78,10 @@ function getVideo() {
       && r.bottom > 0 && r.right > 0
       && r.top < window.innerHeight && r.left < window.innerWidth
   })
-  return (vis.length > 0 ? vis : all)
+  const pool = vis.length > 0 ? vis : all
+  // 読み込み前の空 <video>（ホバープレビュー等）より実際に映像を持っている要素を優先する。
+  const ready = pool.filter(v => v.readyState >= 1 && v.videoWidth > 0 && v.videoHeight > 0)
+  return (ready.length > 0 ? ready : pool)
     .sort((a, b) => b.videoWidth * b.videoHeight - a.videoWidth * a.videoHeight)[0] ?? null
 }
 
