@@ -15,10 +15,11 @@ pub const RECORDING_AUDIO_BITRATE: &str = "192k";
 const FFPROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const FFMPEG_TIMEOUT: Duration = Duration::from_secs(300);
 const ENCODER_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
-const GPU_NVENC_CQ: &str = "22";
-const GPU_NVENC_MAXRATE: &str = "25M";
-const GPU_QSV_QUALITY: &str = "22";
-const GPU_AMF_QP: &str = "22";
+const GPU_NVENC_QP: &str = "18";
+const GPU_QSV_QUALITY: &str = "20";
+const GPU_AMF_QP: &str = "18";
+const GPU_MF_QUALITY: &str = "85";
+const GPU_BT709_VF: &str = "scale=out_color_matrix=bt709:out_range=tv,format=nv12";
 
 /// Hardware-accelerated H.264 encoders probed in priority order, with automatic fallback to
 /// CPU `libvpx` (VP8/WebM) on systems without a supported GPU encoder.
@@ -93,39 +94,47 @@ pub fn build_recording_ffmpeg_args(
 
     match encoder {
         RecordingEncoder::H264Nvenc => {
-            // NVENC accepts native BGRA directly on GPU (eliminating CPU swscale) and writes
-            // matching VUI color metadata for exact RGB reconstruction.
+            // Use Constant QP (`constqp`) instead of VBR+maxrate: with `-enc_time_base 1/1000`
+            // on a headerless VFR Matroska pipe, NVENC treats the stream as 1000fps and starves
+            // bitrate-based rate control down to ~350kbps. Constant QP is completely immune to
+            // timebase scaling, and explicit BT.709 conversion keeps HD anime colors accurate.
             args.extend([
-                "-pix_fmt".to_string(),
-                "bgra".to_string(),
+                "-vf".to_string(),
+                GPU_BT709_VF.to_string(),
                 "-c:v".to_string(),
                 "h264_nvenc".to_string(),
+                "-profile:v".to_string(),
+                "high".to_string(),
                 "-preset".to_string(),
                 "p4".to_string(),
                 "-tune".to_string(),
-                "ll".to_string(),
+                "hq".to_string(),
                 "-rc".to_string(),
-                "vbr".to_string(),
-                "-cq".to_string(),
-                GPU_NVENC_CQ.to_string(),
-                "-b:v".to_string(),
-                "0".to_string(),
-                "-maxrate".to_string(),
-                GPU_NVENC_MAXRATE.to_string(),
-                "-bufsize".to_string(),
-                GPU_NVENC_MAXRATE.to_string(),
+                "constqp".to_string(),
+                "-qp".to_string(),
+                GPU_NVENC_QP.to_string(),
                 "-g".to_string(),
                 keyframe_interval.to_string(),
                 "-bf".to_string(),
                 "0".to_string(),
+                "-colorspace".to_string(),
+                "bt709".to_string(),
+                "-color_primaries".to_string(),
+                "bt709".to_string(),
+                "-color_trc".to_string(),
+                "bt709".to_string(),
+                "-color_range".to_string(),
+                "tv".to_string(),
             ]);
         }
         RecordingEncoder::H264Qsv => {
             args.extend([
-                "-pix_fmt".to_string(),
-                "nv12".to_string(),
+                "-vf".to_string(),
+                GPU_BT709_VF.to_string(),
                 "-c:v".to_string(),
                 "h264_qsv".to_string(),
+                "-profile:v".to_string(),
+                "high".to_string(),
                 "-preset".to_string(),
                 "veryfast".to_string(),
                 "-global_quality".to_string(),
@@ -134,14 +143,24 @@ pub fn build_recording_ffmpeg_args(
                 keyframe_interval.to_string(),
                 "-bf".to_string(),
                 "0".to_string(),
+                "-colorspace".to_string(),
+                "bt709".to_string(),
+                "-color_primaries".to_string(),
+                "bt709".to_string(),
+                "-color_trc".to_string(),
+                "bt709".to_string(),
+                "-color_range".to_string(),
+                "tv".to_string(),
             ]);
         }
         RecordingEncoder::H264Amf => {
             args.extend([
-                "-pix_fmt".to_string(),
-                "nv12".to_string(),
+                "-vf".to_string(),
+                GPU_BT709_VF.to_string(),
                 "-c:v".to_string(),
                 "h264_amf".to_string(),
+                "-profile:v".to_string(),
+                "high".to_string(),
                 "-quality".to_string(),
                 "balanced".to_string(),
                 "-rc".to_string(),
@@ -154,20 +173,38 @@ pub fn build_recording_ffmpeg_args(
                 keyframe_interval.to_string(),
                 "-bf".to_string(),
                 "0".to_string(),
+                "-colorspace".to_string(),
+                "bt709".to_string(),
+                "-color_primaries".to_string(),
+                "bt709".to_string(),
+                "-color_trc".to_string(),
+                "bt709".to_string(),
+                "-color_range".to_string(),
+                "tv".to_string(),
             ]);
         }
         RecordingEncoder::H264Mf => {
             args.extend([
-                "-pix_fmt".to_string(),
-                "nv12".to_string(),
+                "-vf".to_string(),
+                GPU_BT709_VF.to_string(),
                 "-c:v".to_string(),
                 "h264_mf".to_string(),
-                "-b:v".to_string(),
-                bitrate_arg,
+                "-rate_control".to_string(),
+                "quality".to_string(),
+                "-quality".to_string(),
+                GPU_MF_QUALITY.to_string(),
                 "-g".to_string(),
                 keyframe_interval.to_string(),
                 "-bf".to_string(),
                 "0".to_string(),
+                "-colorspace".to_string(),
+                "bt709".to_string(),
+                "-color_primaries".to_string(),
+                "bt709".to_string(),
+                "-color_trc".to_string(),
+                "bt709".to_string(),
+                "-color_range".to_string(),
+                "tv".to_string(),
             ]);
         }
         RecordingEncoder::Libvpx => {
@@ -209,30 +246,32 @@ fn probe_hardware_encoder(ffmpeg: &Path, encoder: RecordingEncoder) -> bool {
     ];
     match encoder {
         RecordingEncoder::H264Nvenc => args.extend([
-            "-pix_fmt".to_string(),
-            "bgra".to_string(),
+            "-vf".to_string(),
+            GPU_BT709_VF.to_string(),
             "-c:v".to_string(),
             "h264_nvenc".to_string(),
+            "-profile:v".to_string(),
+            "high".to_string(),
             "-preset".to_string(),
             "p4".to_string(),
             "-tune".to_string(),
-            "ll".to_string(),
+            "hq".to_string(),
             "-rc".to_string(),
-            "vbr".to_string(),
-            "-cq".to_string(),
-            GPU_NVENC_CQ.to_string(),
-            "-b:v".to_string(),
-            "0".to_string(),
+            "constqp".to_string(),
+            "-qp".to_string(),
+            GPU_NVENC_QP.to_string(),
             "-g".to_string(),
             "10".to_string(),
             "-bf".to_string(),
             "0".to_string(),
         ]),
         RecordingEncoder::H264Qsv => args.extend([
-            "-pix_fmt".to_string(),
-            "nv12".to_string(),
+            "-vf".to_string(),
+            GPU_BT709_VF.to_string(),
             "-c:v".to_string(),
             "h264_qsv".to_string(),
+            "-profile:v".to_string(),
+            "high".to_string(),
             "-preset".to_string(),
             "veryfast".to_string(),
             "-global_quality".to_string(),
@@ -243,10 +282,12 @@ fn probe_hardware_encoder(ffmpeg: &Path, encoder: RecordingEncoder) -> bool {
             "0".to_string(),
         ]),
         RecordingEncoder::H264Amf => args.extend([
-            "-pix_fmt".to_string(),
-            "nv12".to_string(),
+            "-vf".to_string(),
+            GPU_BT709_VF.to_string(),
             "-c:v".to_string(),
             "h264_amf".to_string(),
+            "-profile:v".to_string(),
+            "high".to_string(),
             "-quality".to_string(),
             "balanced".to_string(),
             "-rc".to_string(),
@@ -261,12 +302,14 @@ fn probe_hardware_encoder(ffmpeg: &Path, encoder: RecordingEncoder) -> bool {
             "0".to_string(),
         ]),
         RecordingEncoder::H264Mf => args.extend([
-            "-pix_fmt".to_string(),
-            "nv12".to_string(),
+            "-vf".to_string(),
+            GPU_BT709_VF.to_string(),
             "-c:v".to_string(),
             "h264_mf".to_string(),
-            "-b:v".to_string(),
-            "4000000".to_string(),
+            "-rate_control".to_string(),
+            "quality".to_string(),
+            "-quality".to_string(),
+            GPU_MF_QUALITY.to_string(),
             "-g".to_string(),
             "10".to_string(),
             "-bf".to_string(),
