@@ -325,3 +325,555 @@ pub fn mux_video_and_pcm_audio(
     }
     Ok(())
 }
+
+// ── Metadata probing, trimming, H.264 transcode & timeline strip ──
+
+const TRIM_BITRATE_HEADROOM: f64 = 1.15;
+const TRIM_FALLBACK_BITRATE: u32 = 8_000_000;
+const TRIM_MIN_BITRATE: u32 = 4_000_000;
+const TRIM_MAX_BITRATE: u32 = 32_000_000;
+const TRIM_KEYFRAME_INTERVAL_FRAMES: &str = "10";
+const TRIM_WHOLE_CLIP_TOLERANCE_SEC: f64 = 0.01;
+
+const H264_ENCODER: &str = "libopenh264";
+const H264_BITS_PER_PIXEL: f64 = 0.16;
+const H264_MIN_BITRATE: u32 = 4_000_000;
+const H264_MAX_BITRATE: u32 = 40_000_000;
+const H264_FALLBACK_BITRATE: u32 = 16_000_000;
+
+#[derive(Debug, Clone, Default)]
+pub struct VideoMeta {
+    pub duration: Option<f64>,
+    pub fps: Option<f64>,
+    pub codec: Option<String>,
+}
+
+fn parse_hms_seconds(s: &str) -> Option<f64> {
+    let mut parts = s.split(':');
+    let h: f64 = parts.next()?.parse().ok()?;
+    let m: f64 = parts.next()?.parse().ok()?;
+    let sec: f64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let total = h * 3600.0 + m * 60.0 + sec;
+    if total.is_finite() && total > 0.0 {
+        Some(total)
+    } else {
+        None
+    }
+}
+
+/// Parses ffmpeg stderr probe output matching `app/src/main/video/ffmpeg.ts` (`getVideoMeta`).
+/// Never falls back to `tbr`.
+pub fn parse_video_meta_stderr(stderr: &str) -> VideoMeta {
+    let mut duration = None;
+    let mut fps = None;
+    let mut codec = None;
+
+    for line in stderr.lines() {
+        if duration.is_none() {
+            if let Some(pos) = line.find("Duration:") {
+                let rest = line[pos + 9..].trim_start();
+                let token = rest.split([',', ' ']).next().unwrap_or("");
+                duration = parse_hms_seconds(token);
+            }
+        }
+        if codec.is_none() && line.contains("Stream #") && line.contains(": Video:") {
+            if let Some(vpos) = line.find(": Video:") {
+                let after = line[vpos + 8..].trim_start();
+                let c: String = after
+                    .chars()
+                    .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+                    .collect();
+                if !c.is_empty() {
+                    codec = Some(c.to_ascii_lowercase());
+                }
+                for seg in after.split(',') {
+                    let s = seg.trim();
+                    if let Some(num_str) = s.strip_suffix("fps").map(str::trim) {
+                        if let Ok(v) = num_str.parse::<f64>() {
+                            if v.is_finite() && v > 0.0 {
+                                fps = Some(v);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    VideoMeta {
+        duration,
+        fps,
+        codec,
+    }
+}
+
+/// Probes duration, fps, and video codec without decoding frames (matching `ffmpeg.ts:298-330`).
+pub fn get_video_meta(ffmpeg: &Path, input_path: &Path) -> Result<VideoMeta, String> {
+    if !ffmpeg.exists() || !input_path.is_file() {
+        return Err("ffmpeg or input video not found".to_string());
+    }
+    let mut child = ffmpeg_command(ffmpeg)
+        .args([
+            "-hide_banner",
+            "-format_whitelist",
+            "matroska,mov",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            &input_path.to_string_lossy(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to spawn ffmpeg probe: {e}"))?;
+
+    let mut stderr_pipe = child.stderr.take();
+    let stderr_handle = thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(ref mut p) = stderr_pipe {
+            let _ = p.read_to_string(&mut s);
+        }
+        s
+    });
+
+    let _ = wait_child_with_timeout(&mut child, FFPROBE_TIMEOUT)?;
+    let stderr = stderr_handle.join().unwrap_or_default();
+    Ok(parse_video_meta_stderr(&stderr))
+}
+
+pub fn get_video_duration(ffmpeg: &Path, input_path: &Path) -> Option<f64> {
+    get_video_meta(ffmpeg, input_path).ok().and_then(|m| m.duration)
+}
+
+/// Computes VP9 trim bitrate from source effective bitrate + 15% headroom (`ffmpeg.ts:366-371`).
+pub fn trim_bitrate(file_bytes: Option<u64>, duration_sec: Option<f64>) -> u32 {
+    let (Some(bytes), Some(dur)) = (file_bytes, duration_sec) else {
+        return TRIM_FALLBACK_BITRATE;
+    };
+    if bytes == 0 || !(dur > 0.0 && dur.is_finite()) {
+        return TRIM_FALLBACK_BITRATE;
+    }
+    let effective = ((bytes as f64) * 8.0) / dur;
+    let raw = (effective * TRIM_BITRATE_HEADROOM).round();
+    raw.clamp(TRIM_MIN_BITRATE as f64, TRIM_MAX_BITRATE as f64) as u32
+}
+
+fn parse_progress_time_sec(line: &str) -> Option<f64> {
+    let pos = line.find("time=")?;
+    if pos > 0 {
+        let prev = line.as_bytes()[pos - 1];
+        if prev.is_ascii_alphanumeric() || prev == b'_' {
+            return None;
+        }
+    }
+    let rest = &line[pos + 5..];
+    let token = rest.split_whitespace().next().unwrap_or("");
+    let mut parts = token.split(':');
+    let h: f64 = parts.next()?.parse().ok()?;
+    let m: f64 = parts.next()?.parse().ok()?;
+    let s: f64 = parts.next()?.parse().ok()?;
+    let total = h * 3600.0 + m * 60.0 + s;
+    if total.is_finite() && total >= 0.0 {
+        Some(total)
+    } else {
+        None
+    }
+}
+
+/// Trims a video to `[in_sec, out_sec]` as VP9/WebM (or stream-copies video when stripping audio
+/// from the whole clip), matching `app/src/main/video/ffmpeg.ts` (`trimWebm`).
+pub fn trim_webm<F>(
+    ffmpeg: &Path,
+    input_path: &Path,
+    out_path: &Path,
+    in_sec: f64,
+    out_sec: f64,
+    remove_audio: bool,
+    mut on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(f64) + Send + 'static,
+{
+    let src_bytes = std::fs::metadata(input_path).ok().map(|m| m.len());
+    let src_duration = get_video_duration(ffmpeg, input_path);
+
+    let whole_clip = in_sec <= 0.0
+        && src_duration
+            .map(|d| out_sec >= d - TRIM_WHOLE_CLIP_TOLERANCE_SEC)
+            .unwrap_or(false);
+    if remove_audio && whole_clip {
+        let mut child = ffmpeg_command(ffmpeg)
+            .args([
+                "-hide_banner",
+                "-y",
+                "-format_whitelist",
+                "matroska,mov",
+                "-protocol_whitelist",
+                "file",
+                "-i",
+                &input_path.to_string_lossy(),
+                "-map",
+                "0:v",
+                "-c:v",
+                "copy",
+                "-an",
+                &out_path.to_string_lossy(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed to spawn ffmpeg stream-copy trim: {e}"))?;
+
+        let mut stderr_pipe = child.stderr.take();
+        let stderr_handle = thread::spawn(move || {
+            let mut s = String::new();
+            if let Some(ref mut p) = stderr_pipe {
+                let _ = p.read_to_string(&mut s);
+            }
+            s
+        });
+        let status = wait_child_with_timeout(&mut child, FFMPEG_TIMEOUT)?;
+        let err_text = stderr_handle.join().unwrap_or_default();
+        if !status.success() {
+            let tail: String = err_text.chars().rev().take(1000).collect::<String>().chars().rev().collect();
+            return Err(format!("ffmpeg exited ({status}): {tail}"));
+        }
+        on_progress(1.0);
+        return Ok(());
+    }
+
+    let video_bitrate = trim_bitrate(src_bytes, src_duration);
+    let pre_seek = (in_sec - 2.0).max(0.0);
+    let mut args: Vec<String> = vec!["-hide_banner".to_string(), "-y".to_string()];
+    if pre_seek > 0.0 {
+        args.push("-ss".to_string());
+        args.push(pre_seek.to_string());
+    }
+    args.extend([
+        "-format_whitelist".to_string(),
+        "matroska,mov".to_string(),
+        "-protocol_whitelist".to_string(),
+        "file".to_string(),
+        "-i".to_string(),
+        input_path.to_string_lossy().to_string(),
+        "-ss".to_string(),
+        (in_sec - pre_seek).to_string(),
+        "-to".to_string(),
+        (out_sec - pre_seek).to_string(),
+        "-c:v".to_string(),
+        "libvpx-vp9".to_string(),
+        "-b:v".to_string(),
+        video_bitrate.to_string(),
+        "-g".to_string(),
+        TRIM_KEYFRAME_INTERVAL_FRAMES.to_string(),
+        "-row-mt".to_string(),
+        "1".to_string(),
+        "-deadline".to_string(),
+        "good".to_string(),
+        "-cpu-used".to_string(),
+        "2".to_string(),
+    ]);
+    if remove_audio {
+        args.push("-an".to_string());
+    } else {
+        args.extend([
+            "-c:a".to_string(),
+            "libopus".to_string(),
+            "-b:a".to_string(),
+            RECORDING_AUDIO_BITRATE.to_string(),
+        ]);
+    }
+    args.extend([
+        "-avoid_negative_ts".to_string(),
+        "make_zero".to_string(),
+        out_path.to_string_lossy().to_string(),
+    ]);
+
+    let mut child = ffmpeg_command(ffmpeg)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to spawn ffmpeg trim: {e}"))?;
+
+    let stderr_pipe = child.stderr.take();
+    let total = (out_sec - in_sec).max(0.0);
+    let stderr_handle = thread::spawn(move || -> String {
+        let mut tail = String::new();
+        let Some(mut pipe) = stderr_pipe else {
+            return tail;
+        };
+        let mut buf = [0u8; 4096];
+        let mut line_buf = String::new();
+        while let Ok(n) = pipe.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            let chunk = String::from_utf8_lossy(&buf[..n]);
+            for ch in chunk.chars() {
+                if ch == '\r' || ch == '\n' {
+                    if !line_buf.is_empty() {
+                        if total > 0.0 {
+                            if let Some(sec) = parse_progress_time_sec(&line_buf) {
+                                on_progress((sec / total).clamp(0.0, 1.0));
+                            }
+                        }
+                        if tail.len() > 4000 {
+                            let trim_at = tail.len() - 2000;
+                            let split = tail.ceil_char_boundary(trim_at);
+                            tail.drain(..split);
+                        }
+                        tail.push_str(&line_buf);
+                        tail.push('\n');
+                        line_buf.clear();
+                    }
+                } else {
+                    line_buf.push(ch);
+                }
+            }
+        }
+        tail
+    });
+
+    let status = wait_child_with_timeout(&mut child, FFMPEG_TIMEOUT)?;
+    let err_text = stderr_handle.join().unwrap_or_default();
+    if !status.success() {
+        let tail: String = err_text
+            .chars()
+            .rev()
+            .take(1000)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        return Err(format!("ffmpeg exited ({status}): {tail}"));
+    }
+    Ok(())
+}
+
+/// Computes H.264 export bitrate matching `app/src/main/video/ffmpeg.ts` (`h264Bitrate`).
+pub fn h264_bitrate(width: Option<i32>, height: Option<i32>, fps: Option<f64>) -> u32 {
+    let (Some(w), Some(h)) = (width, height) else {
+        return H264_FALLBACK_BITRATE;
+    };
+    if w <= 0 || h <= 0 {
+        return H264_FALLBACK_BITRATE;
+    }
+    let rate = match fps {
+        Some(f) if f.is_finite() && f > 0.0 => f.min(120.0),
+        _ => 60.0,
+    };
+    let raw = ((w as f64) * (h as f64) * rate * H264_BITS_PER_PIXEL).round();
+    raw.clamp(H264_MIN_BITRATE as f64, H264_MAX_BITRATE as f64) as u32
+}
+
+/// Builds `libopenh264` MP4 transcode arguments preserving VFR frame count & exact demux timebase
+/// (`-fps_mode passthrough -enc_time_base demux`) matching `app/src/main/video/ffmpeg.ts` (`h264Args`).
+pub fn h264_args(
+    input_path: &Path,
+    out_path: &Path,
+    width: Option<i32>,
+    height: Option<i32>,
+    fps: Option<f64>,
+) -> Vec<String> {
+    vec![
+        "-hide_banner".to_string(),
+        "-y".to_string(),
+        "-format_whitelist".to_string(),
+        "matroska,mov".to_string(),
+        "-protocol_whitelist".to_string(),
+        "file".to_string(),
+        "-i".to_string(),
+        input_path.to_string_lossy().to_string(),
+        "-fps_mode".to_string(),
+        "passthrough".to_string(),
+        "-enc_time_base".to_string(),
+        "demux".to_string(),
+        "-vf".to_string(),
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2".to_string(),
+        "-c:v".to_string(),
+        H264_ENCODER.to_string(),
+        "-b:v".to_string(),
+        h264_bitrate(width, height, fps).to_string(),
+        "-pix_fmt".to_string(),
+        "yuv420p".to_string(),
+        "-c:a".to_string(),
+        "aac".to_string(),
+        "-b:a".to_string(),
+        RECORDING_AUDIO_BITRATE.to_string(),
+        "-movflags".to_string(),
+        "+faststart".to_string(),
+        out_path.to_string_lossy().to_string(),
+    ]
+}
+
+/// Transcodes a video clip to H.264/MP4 (`libopenh264`), polling `canceled` every 250ms.
+pub fn transcode_to_h264(
+    ffmpeg: &Path,
+    input_path: &Path,
+    out_path: &Path,
+    width: Option<i32>,
+    height: Option<i32>,
+    fps: Option<f64>,
+    canceled: Option<&AtomicBool>,
+) -> Result<(), String> {
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let args = h264_args(input_path, out_path, width, height, fps);
+    let mut child = ffmpeg_command(ffmpeg)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to spawn ffmpeg h264 transcode: {e}"))?;
+
+    let mut stderr_pipe = child.stderr.take();
+    let stderr_handle = thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(ref mut p) = stderr_pipe {
+            let _ = p.read_to_string(&mut s);
+        }
+        s
+    });
+
+    let deadline = Instant::now() + FFMPEG_TIMEOUT;
+    let status = loop {
+        if let Some(flag) = canceled {
+            if flag.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stderr_handle.join();
+                return Err("ffmpeg canceled".to_string());
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stderr_handle.join();
+                    return Err("ffmpeg timeout".to_string());
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(err) => return Err(format!("Failed waiting for ffmpeg: {err}")),
+        }
+    };
+
+    let err_text = stderr_handle.join().unwrap_or_default();
+    if !status.success() {
+        return Err(format!("ffmpeg h264 failed ({status}): {err_text}"));
+    }
+    Ok(())
+}
+
+/// Generates a horizontal JPEG thumbnail strip (`count` tiles × 40px tall) for the VideoTrimmer
+/// timeline bar, matching `app/src/main/video/ffmpeg.ts` (`getTimelineStrip`).
+pub fn get_timeline_strip(
+    ffmpeg: &Path,
+    input_path: &Path,
+    duration: f64,
+    count: u32,
+) -> Result<Vec<u8>, String> {
+    if !ffmpeg.exists() || !input_path.is_file() {
+        return Err("ffmpeg or input video not found".to_string());
+    }
+    let tmp_path = std::env::temp_dir().join(format!("shiori_tl_{}.jpg", uuid::Uuid::new_v4()));
+    let fps_rate = ((count as f64) / duration.max(0.1)).max(0.01);
+    let vf = format!(
+        "tpad=stop_mode=clone:stop_duration={duration},fps={fps_rate},scale=-1:40,tile={count}x1"
+    );
+
+    let res = (|| -> Result<Vec<u8>, String> {
+        let mut child = ffmpeg_command(ffmpeg)
+            .args([
+                "-hide_banner",
+                "-y",
+                "-format_whitelist",
+                "matroska,mov",
+                "-protocol_whitelist",
+                "file",
+                "-i",
+                &input_path.to_string_lossy(),
+                "-vf",
+                &vf,
+                "-frames:v",
+                "1",
+                "-q:v",
+                "8",
+                &tmp_path.to_string_lossy(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed to spawn ffmpeg timeline strip: {e}"))?;
+
+        let mut stderr_pipe = child.stderr.take();
+        let stderr_handle = thread::spawn(move || {
+            let mut s = String::new();
+            if let Some(ref mut p) = stderr_pipe {
+                let _ = p.read_to_string(&mut s);
+            }
+            s
+        });
+
+        let status = wait_child_with_timeout(&mut child, FFMPEG_TIMEOUT)?;
+        let err_text = stderr_handle.join().unwrap_or_default();
+        if !status.success() {
+            return Err(format!("ffmpeg timeline strip failed ({status}): {err_text}"));
+        }
+        std::fs::read(&tmp_path).map_err(|e| format!("Failed reading timeline strip: {e}"))
+    })();
+
+    let _ = std::fs::remove_file(&tmp_path);
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_video_meta_without_falling_back_to_tbr() {
+        let sample = "  Duration: 00:00:12.50, start: 0.000000, bitrate: 8000 kb/s\n\
+                      Stream #0:0(eng): Video: h264 (High), yuv420p, 1920x1080, 23.98 fps, 23.98 tbr\n";
+        let m = parse_video_meta_stderr(sample);
+        assert_eq!(m.duration, Some(12.5));
+        assert_eq!(m.fps, Some(23.98));
+        assert_eq!(m.codec.as_deref(), Some("h264"));
+
+        let no_fps = "  Duration: 00:01:05.00, start: 0.0\n\
+                      Stream #0:0: Video: vp9, yuv420p, 1280x720, 1k tbr\n";
+        let m2 = parse_video_meta_stderr(no_fps);
+        assert_eq!(m2.duration, Some(65.0));
+        assert_eq!(m2.fps, None);
+        assert_eq!(m2.codec.as_deref(), Some("vp9"));
+    }
+
+    #[test]
+    fn bitrate_and_h264_args_preserve_vfr_timebase_and_even_padding() {
+        assert_eq!(trim_bitrate(None, None), 8_000_000);
+        assert_eq!(trim_bitrate(Some(1_000_000), Some(10.0)), 4_000_000); // clamped min
+        assert_eq!(trim_bitrate(Some(50_000_000), Some(5.0)), 32_000_000); // clamped max
+
+        assert_eq!(h264_bitrate(None, None, None), 16_000_000);
+        assert_eq!(h264_bitrate(Some(1920), Some(1080), Some(60.0)), 19_906_560);
+
+        let args = h264_args(Path::new("in.webm"), Path::new("out.mp4"), Some(1920), Some(1080), Some(60.0));
+        assert!(args.windows(2).any(|w| w == ["-fps_mode", "passthrough"]));
+        assert!(args.windows(2).any(|w| w == ["-enc_time_base", "demux"]));
+        assert!(args.windows(2).any(|w| w == ["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"]));
+        assert!(args.windows(2).any(|w| w == ["-c:v", "libopenh264"]));
+    }
+}

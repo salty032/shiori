@@ -1,0 +1,321 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use tauri::{AppHandle, Emitter};
+
+use crate::capture::pipeline::CaptureDoneEvent;
+use crate::capture::thumb::{extract_video_thumb, thumb_path_for};
+use crate::db::ShioriDb;
+use crate::system::busy::{BusyTaskKind, BusyTasks};
+use crate::system::paths::capture_file_name;
+use crate::system::settings::SettingsStore;
+use crate::system::window::emit_or_queue_notice;
+use crate::types::{
+    FiniteF64, ImageTagSource, JsInt, Lang, MediaType, TrimProgress, TrimVideoResult,
+};
+use crate::video::ffmpeg::{get_timeline_strip, get_video_duration, get_video_frame_pts, trim_webm};
+use crate::video::frames::{count_frame_table, slice_frame_table};
+use crate::video::recorder::verify_clip_frames;
+
+/// Matches `app/src/shared/constants.ts` (`MIN_TRIM_SECONDS = 0.2`).
+const MIN_TRIM_SECONDS: f64 = 0.2;
+
+#[derive(Clone, Default)]
+pub struct TrimCoordinator {
+    trimming_ids: Arc<Mutex<HashSet<i64>>>,
+}
+
+fn trim_failed(code: &str) -> TrimVideoResult {
+    TrimVideoResult {
+        ok: false,
+        new_id: None,
+        error: Some(code.to_string()),
+    }
+}
+
+/// Generates a base64-encoded horizontal JPEG thumbnail strip for `VideoTrimmer`
+/// (matching `app/src/main/ipc/ipc-video.ts` `videoGetTimelineStrip`).
+pub fn build_timeline_strip_base64(
+    db: &ShioriDb,
+    settings: &SettingsStore,
+    ffmpeg_path: &PathBuf,
+    image_id: i64,
+    count: i32,
+) -> Option<String> {
+    if image_id <= 0 || count <= 0 || count > 30 {
+        return None;
+    }
+    let image = db.get_image(image_id).ok().flatten()?;
+    if image.media_type != Some(MediaType::Video) {
+        return None;
+    }
+    let bases = db.paths.allowed_media_bases(&settings.get());
+    let real_path = db.resolve_media_path(image_id, "media", &bases)?;
+    let duration = image
+        .duration
+        .map(|d| d.0)
+        .filter(|&d| d > 0.0 && d.is_finite())
+        .or_else(|| get_video_duration(ffmpeg_path, &real_path))?;
+    if !(duration > 0.0 && duration.is_finite()) {
+        return None;
+    }
+    let jpeg = get_timeline_strip(ffmpeg_path, &real_path, duration, count as u32).ok()?;
+    Some(base64::engine::general_purpose::STANDARD.encode(jpeg))
+}
+
+impl TrimCoordinator {
+    /// Trims a video clip `[in_sec, out_sec]`, optionally stripping audio, preserves manual tags,
+    /// slices and re-verifies the `video_frames` table, and emits `shiori://trim-progress` +
+    /// `shiori://capture`. Direct port of `app/src/main/ipc/ipc-video.ts` (`videoTrim`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn trim_video(
+        &self,
+        app: AppHandle,
+        db: ShioriDb,
+        settings_store: SettingsStore,
+        ffmpeg_path: PathBuf,
+        busy: BusyTasks,
+        image_id: i64,
+        in_sec: f64,
+        out_sec: f64,
+        remove_audio: bool,
+    ) -> TrimVideoResult {
+        if image_id <= 0 {
+            return trim_failed("invalid_id");
+        }
+        if !in_sec.is_finite() || in_sec < 0.0 {
+            return trim_failed("invalid_in");
+        }
+        if !out_sec.is_finite() || out_sec <= in_sec || out_sec - in_sec < MIN_TRIM_SECONDS {
+            return trim_failed("invalid_out");
+        }
+
+        {
+            let Ok(mut set) = self.trimming_ids.lock() else {
+                return trim_failed("already_trimming");
+            };
+            if !set.insert(image_id) {
+                return trim_failed("already_trimming");
+            }
+        }
+
+        struct TrimIdGuard {
+            set: Arc<Mutex<HashSet<i64>>>,
+            id: i64,
+        }
+        impl Drop for TrimIdGuard {
+            fn drop(&mut self) {
+                if let Ok(mut s) = self.set.lock() {
+                    s.remove(&self.id);
+                }
+            }
+        }
+        let _id_guard = TrimIdGuard {
+            set: self.trimming_ids.clone(),
+            id: image_id,
+        };
+        let _busy_guard = busy.begin(BusyTaskKind::Trim);
+
+        let settings = settings_store.get();
+        let lang = settings.language;
+
+        let Some(image) = db.get_image(image_id).ok().flatten() else {
+            return trim_failed("not_found");
+        };
+        if image.media_type != Some(MediaType::Video) {
+            return trim_failed("not_found");
+        }
+
+        let bases = db.paths.allowed_media_bases(&settings);
+        let Some(real_path) = db.resolve_media_path(image_id, "media", &bases) else {
+            return trim_failed("path_error");
+        };
+
+        let ff_probe = ffmpeg_path.clone();
+        let rp_probe = real_path.clone();
+        let duration = match image.duration.map(|d| d.0) {
+            Some(d) if d.is_finite() && d > 0.0 => Some(d),
+            _ => tauri::async_runtime::spawn_blocking(move || {
+                get_video_duration(&ff_probe, &rp_probe)
+            })
+            .await
+            .ok()
+            .flatten(),
+        };
+        if let Some(d) = duration {
+            if out_sec > d + 0.1 {
+                return trim_failed("invalid_out");
+            }
+        }
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let sub_dir = match db.paths.ensure_capture_sub_dir(&settings, ts) {
+            Ok(d) => d,
+            Err(err) => return trim_failed(&err.chars().take(200).collect::<String>()),
+        };
+        let webm_out = sub_dir.join(capture_file_name(ts, ".webm"));
+        let thumb_out = thumb_path_for(&db.paths, &webm_out, ".png");
+
+        let app_prog = app.clone();
+        let ff_trim = ffmpeg_path.clone();
+        let rp_trim = real_path.clone();
+        let out_trim = webm_out.clone();
+        let encode_res = tauri::async_runtime::spawn_blocking(move || {
+            let mut last_percent: i32 = -1;
+            trim_webm(
+                &ff_trim,
+                &rp_trim,
+                &out_trim,
+                in_sec,
+                out_sec,
+                remove_audio,
+                move |ratio| {
+                    let pct = (ratio * 100.0).floor() as i32;
+                    if pct == last_percent {
+                        return;
+                    }
+                    last_percent = pct;
+                    let _ = app_prog.emit(
+                        "shiori://trim-progress",
+                        TrimProgress {
+                            ratio: FiniteF64::from(ratio),
+                            phase: "encode".to_string(),
+                        },
+                    );
+                },
+            )
+        })
+        .await;
+
+        match encode_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                let _ = std::fs::remove_file(&webm_out);
+                let _ = std::fs::remove_file(&thumb_out);
+                return trim_failed(&err.chars().take(200).collect::<String>());
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&webm_out);
+                let _ = std::fs::remove_file(&thumb_out);
+                return trim_failed(&format!("trim task failed: {err}").chars().take(200).collect::<String>());
+            }
+        }
+
+        let _ = app.emit(
+            "shiori://trim-progress",
+            TrimProgress {
+                ratio: FiniteF64::from(1.0),
+                phase: "finish".to_string(),
+            },
+        );
+
+        let ff_thumb = ffmpeg_path.clone();
+        let out_for_thumb = webm_out.clone();
+        let thumb_dest = thumb_out.clone();
+        let thumb_ok = tauri::async_runtime::spawn_blocking(move || {
+            extract_video_thumb(&ff_thumb, &out_for_thumb, &thumb_dest).is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        let thumb_saved = if thumb_ok {
+            Some(thumb_out.to_string_lossy().to_string())
+        } else {
+            None
+        };
+
+        let manual_tags: Vec<_> = db
+            .get_image_tags(image_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| t.source == ImageTagSource::Manual)
+            .collect();
+
+        let new_id = match db.insert_media_full(
+            &webm_out.to_string_lossy(),
+            ts,
+            None,
+            image.title.as_deref(),
+            image.current_time.map(|ct| ct.0 + in_sec),
+            image.url.as_deref(),
+            image.width,
+            image.height,
+            None,
+            "video",
+            Some(out_sec - in_sec),
+            image.fps.map(|f| f.0),
+            thumb_saved.as_deref(),
+            image.source,
+        ) {
+            Ok(id) => id,
+            Err(err) => {
+                let _ = std::fs::remove_file(&webm_out);
+                if thumb_ok {
+                    let _ = std::fs::remove_file(&thumb_out);
+                }
+                return trim_failed(&err.chars().take(200).collect::<String>());
+            }
+        };
+
+        if !manual_tags.is_empty() && db.add_tags_for_image(new_id, &manual_tags).is_err() {
+            let msg = match lang {
+                Lang::Ja => "タグを保存できませんでした。撮ったものは保存されています。",
+                Lang::En => "Could not save the tags. The capture itself was saved.",
+            };
+            emit_or_queue_notice(&app, "warning", msg, false);
+        }
+
+        let _ = app.emit(
+            "shiori://capture",
+            CaptureDoneEvent {
+                id: Some(new_id),
+                image_path: webm_out.to_string_lossy().to_string(),
+            },
+        );
+
+        // Best-effort carry over of sliced video_frames + async post-verification
+        if let Some(table) = db.get_video_frames(image_id) {
+            if !table.is_empty() {
+                let ff_pts = ffmpeg_path.clone();
+                let rp_pts = real_path.clone();
+                let out_pts = webm_out.clone();
+                let sliced = tauri::async_runtime::spawn_blocking(move || {
+                    let orig_pts = get_video_frame_pts(&ff_pts, &rp_pts);
+                    let trimmed_pts = get_video_frame_pts(&ff_pts, &out_pts);
+                    slice_frame_table(&table, &orig_pts, &trimmed_pts, in_sec)
+                })
+                .await
+                .unwrap_or_default();
+
+                if !sliced.is_empty() {
+                    let counts = count_frame_table(&sliced);
+                    if db
+                        .save_video_frames_and_counts(new_id, &sliced, counts, None)
+                        .is_ok()
+                    {
+                        let app_v = app.clone();
+                        let db_v = db.clone();
+                        let ff_v = ffmpeg_path.clone();
+                        let path_v = webm_out.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            verify_clip_frames(
+                                &app_v, &db_v, &ff_v, new_id, &path_v, &sliced, None, &[],
+                            );
+                        });
+                    }
+                }
+            }
+        }
+
+        TrimVideoResult {
+            ok: true,
+            new_id: Some(JsInt(new_id)),
+            error: None,
+        }
+    }
+}

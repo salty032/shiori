@@ -153,6 +153,22 @@ impl SettingsStore {
         let should_notify = self.persist_snapshot(&clone, write_blocked);
         Ok((true, should_notify))
     }
+
+    /// Updates `capture_root` and `previous_capture_roots` atomically (matching `ipc-shell.ts`).
+    pub fn set_capture_root(
+        &self,
+        new_root: String,
+        previous_roots: Vec<String>,
+    ) -> Result<bool, String> {
+        let (clone, write_blocked) = {
+            let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
+            guard.settings.capture_root = Some(new_root);
+            guard.settings.previous_capture_roots = previous_roots;
+            (guard.settings.clone(), guard.write_blocked)
+        };
+        let should_notify = self.persist_snapshot(&clone, write_blocked);
+        Ok(should_notify)
+    }
 }
 
 /// Returns true only for transient Windows/POSIX lock errors (`EPERM`, `EACCES`, `EBUSY`,

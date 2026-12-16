@@ -431,6 +431,201 @@ impl ShioriDb {
         Ok(conn.last_insert_rowid())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_media_full(
+        &self,
+        filepath: &str,
+        captured_at: i64,
+        original_captured_at: Option<i64>,
+        title: Option<&str>,
+        current_time: Option<f64>,
+        url: Option<&str>,
+        width: Option<i32>,
+        height: Option<i32>,
+        memo: Option<&str>,
+        media_type: &str,
+        duration: Option<f64>,
+        fps: Option<f64>,
+        thumb_path: Option<&str>,
+        source: ImageSource,
+    ) -> Result<i64, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let host = url.and_then(url_host);
+        let search_text = build_search_text(title, memo);
+        let source_str = match source {
+            ImageSource::Capture => "capture",
+            ImageSource::Import => "import",
+        };
+        conn.execute(
+            "INSERT INTO images (filepath, captured_at, original_captured_at, title, current_time, url, width, height, memo, media_type, duration, fps, thumb_path, host, source, search_text)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                filepath,
+                captured_at,
+                original_captured_at,
+                title,
+                current_time,
+                url,
+                width,
+                height,
+                memo,
+                media_type,
+                duration,
+                fps,
+                thumb_path,
+                host,
+                source_str,
+                search_text
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn get_video_frames(&self, image_id: i64) -> Option<Vec<StoredFrame>> {
+        let raw: String = self
+            .conn
+            .lock()
+            .ok()?
+            .query_row(
+                "SELECT data FROM video_frames WHERE image_id = ?",
+                [image_id],
+                |r| r.get(0),
+            )
+            .ok()?;
+        decode_frames(&raw)
+    }
+
+    /// Restores a clip's frame table and recomputes all 5 count columns + `ambiguous_frames`
+    /// from the table itself in a single transaction (matching `db-video-frames.ts:285-298`).
+    pub fn restore_video_frames(
+        &self,
+        image_id: i64,
+        frames: &[StoredFrame],
+        ambiguous_present: Option<i32>,
+    ) -> Result<(), String> {
+        if frames.is_empty() {
+            return Ok(());
+        }
+        let counts = count_frame_table(frames);
+        let recomputed_amb = ambiguous_present.map(|_| {
+            frames
+                .iter()
+                .filter(|f| !f.captured && f.verified != FrameVerify::Same)
+                .count() as i32
+        });
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let encoded = encode_frames(frames);
+        tx.execute(
+            "INSERT OR REPLACE INTO video_frames (image_id, data) VALUES (?, ?)",
+            params![image_id, encoded],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE images
+             SET uncaptured_frames = ?,
+                 source_frames = ?,
+                 unreported_frames = ?,
+                 misaligned_frames = ?,
+                 anime_missing_frames = ?,
+                 ambiguous_frames = ?
+             WHERE id = ?",
+            params![
+                counts.uncaptured,
+                counts.source_frames,
+                counts.unreported,
+                counts.misaligned,
+                counts.anime_missing,
+                recomputed_amb,
+                image_id
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Lists all images (`ORDER BY captured_at ASC`) with their manual tags for library share export
+    /// (matching `app/src/main/db/db.ts` `listImagesForExport`).
+    pub fn list_images_for_export(&self) -> Result<Vec<(ImageRow, Vec<String>)>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let sql = format!("SELECT {PUBLIC_IMAGE_COLUMNS} FROM images i ORDER BY i.captured_at ASC");
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], row_to_image)
+            .map_err(|e| e.to_string())?;
+        let mut images = Vec::new();
+        for r in rows {
+            images.push(r.map_err(|e| e.to_string())?);
+        }
+        if images.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tag_stmt = conn
+            .prepare(
+                "SELECT it.image_id, t.name FROM image_tags it
+                 JOIN tags t ON t.id = it.tag_id
+                 WHERE it.source = 'manual'",
+            )
+            .map_err(|e| e.to_string())?;
+        let tag_rows = tag_stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        let mut tags_map: HashMap<i64, Vec<String>> = HashMap::new();
+        for tr in tag_rows.flatten() {
+            tags_map.entry(tr.0).or_default().push(tr.1);
+        }
+        Ok(images
+            .into_iter()
+            .map(|img| {
+                let tags = tags_map.remove(&img.id.0).unwrap_or_default();
+                (img, tags)
+            })
+            .collect())
+    }
+
+    pub fn list_image_paths(&self) -> Result<Vec<(i64, String)>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT id, filepath FROM images")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_image_paths(&self, updates: &[(i64, String)]) -> Result<(), String> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare("UPDATE images SET filepath = ? WHERE id = ?")
+                .map_err(|e| e.to_string())?;
+            for (id, filepath) in updates {
+                stmt.execute(params![filepath, id])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn add_tags_for_image(&self, image_id: i64, tags_list: &[ImageTag]) -> Result<(), String> {
+        for tag in tags_list {
+            self.add_tag(image_id, &tag.name, tag.source)?;
+        }
+        Ok(())
+    }
+
     pub fn save_video_frames_and_counts(
         &self,
         image_id: i64,

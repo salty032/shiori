@@ -28,6 +28,16 @@ fn normalize_timesheet_value(raw: &str) -> String {
 /// Validates and re-encodes timesheet JSON identically to `app/src/shared/timesheet.ts`
 /// (`encodeTimesheet(decodeTimesheet(raw))`).
 pub fn sanitize_timesheet_json(raw: &str) -> String {
+    sanitize_timesheet_json_inner(raw, None)
+}
+
+/// Same as `sanitize_timesheet_json` but drops marks with `frame >= max_frames`
+/// (used by library share import matching `ipc-share.ts:289`).
+pub fn sanitize_timesheet_json_max_frame(raw: &str, max_frames: usize) -> String {
+    sanitize_timesheet_json_inner(raw, Some(max_frames as i64))
+}
+
+fn sanitize_timesheet_json_inner(raw: &str, max_frames: Option<i64>) -> String {
     let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) else {
         return "[]".to_string();
     };
@@ -42,6 +52,11 @@ pub fn sanitize_timesheet_json(raw: &str) -> String {
         let Some(frame) = row.first().and_then(exact_nonneg_int) else {
             continue;
         };
+        if let Some(limit) = max_frames {
+            if frame >= limit {
+                continue;
+            }
+        }
         let track = match row.get(3) {
             None => 0,
             Some(v) => match exact_nonneg_int(v) {

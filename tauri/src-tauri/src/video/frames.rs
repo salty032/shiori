@@ -1076,4 +1076,121 @@ mod tests {
         let div = find_frame_divergence(&drawn, &pts_drop, None);
         assert_eq!(div, 10);
     }
+
+    #[test]
+    fn slice_frame_table_matches_frame_slice_test_ts() {
+        let orig_pts: Vec<f64> = (0..200).map(|i| (i as f64) * 0.03).collect();
+        let src_period = 1.0 / 23.976;
+        let make_table = |count: usize, every_nth: usize| -> Vec<StoredFrame> {
+            (0..count)
+                .map(|i| StoredFrame {
+                    media_time: (i as f64) * src_period,
+                    frame_index: (((i as f64) * src_period) / 0.03).round() as usize,
+                    captured: every_nth == 0 || i % every_nth != 0,
+                    verified: FrameVerify::Unknown,
+                    misaligned: false,
+                    presented_frames: None,
+                    anime_gap_missing: None,
+                })
+                .collect()
+        };
+
+        let table = make_table(100, 0);
+        let trimmed: Vec<f64> = (0..67).map(|i| (i as f64) * 0.03).collect();
+        let out = slice_frame_table(&table, &orig_pts, &trimmed, 1.0);
+        assert!(!out.is_empty());
+        assert!(out[0].media_time >= 1.0 - src_period);
+        assert!(out.last().unwrap().media_time <= 3.0 + src_period);
+        assert!(out[0].frame_index < 5);
+
+        for f in &out {
+            assert!(f.frame_index < trimmed.len());
+            let orig = table.iter().find(|o| (o.media_time - f.media_time).abs() < 1e-12).unwrap();
+            let expected = orig_pts[orig.frame_index] - 1.0;
+            assert!((trimmed[f.frame_index] - expected).abs() <= 0.015 + 1e-9);
+        }
+        for i in 1..out.len() {
+            assert!(out[i].frame_index >= out[i - 1].frame_index);
+        }
+
+        // Preserves captured=false marks
+        let with_gaps = make_table(100, 5);
+        let out_gaps = slice_frame_table(&with_gaps, &orig_pts, &trimmed, 1.0);
+        assert!(out_gaps.iter().any(|f| !f.captured));
+        assert!(out_gaps.iter().any(|f| f.captured));
+
+        // Trim from 0 keeps all frames
+        let full = slice_frame_table(&table, &orig_pts, &orig_pts, 0.0);
+        assert_eq!(full.len(), table.len());
+        assert_eq!(full[0].frame_index, table[0].frame_index);
+
+        // Re-encoded at 60fps
+        let trimmed_60: Vec<f64> = (0..120).map(|i| (i as f64) / 60.0).collect();
+        let out_60 = slice_frame_table(&table, &orig_pts, &trimmed_60, 1.0);
+        assert!(!out_60.is_empty());
+        for i in 1..out_60.len() {
+            assert!(out_60[i].frame_index >= out_60[i - 1].frame_index);
+        }
+
+        // Empty inputs
+        assert!(slice_frame_table(&[], &orig_pts, &orig_pts, 0.0).is_empty());
+        assert!(slice_frame_table(&table, &[], &orig_pts, 0.0).is_empty());
+        assert!(slice_frame_table(&table, &orig_pts, &[], 0.0).is_empty());
+
+        // Out-of-range frame indices dropped safely
+        let broken = vec![
+            StoredFrame { media_time: 0.0, frame_index: 9999, captured: true, verified: FrameVerify::Unknown, misaligned: false, presented_frames: None, anime_gap_missing: None },
+            StoredFrame { media_time: 0.08, frame_index: 2, captured: true, verified: FrameVerify::Unknown, misaligned: false, presented_frames: None, anime_gap_missing: None },
+        ];
+        let cleaned = slice_frame_table(&broken, &orig_pts, &orig_pts, 0.0);
+        assert_eq!(cleaned.len(), 1);
+        assert!((cleaned[0].media_time - 0.08).abs() < 1e-12);
+    }
+}
+
+/// Re-maps a clip's `StoredFrame` table onto a trimmed video's PTS array, preserving `media_time`,
+/// `captured`, `verified`, `misaligned`, `presented_frames`, and `anime_gap_missing`.
+/// Direct port of `app/src/main/video/frame-slice.ts`.
+pub fn slice_frame_table(
+    table: &[StoredFrame],
+    original_pts: &[f64],
+    trimmed_pts: &[f64],
+    in_sec: f64,
+) -> Vec<StoredFrame> {
+    if table.is_empty() || original_pts.is_empty() || trimmed_pts.is_empty() {
+        return Vec::new();
+    }
+    const EPS: f64 = 0.001;
+    let last_pts = *trimmed_pts.last().unwrap();
+    let mut out = Vec::new();
+    for f in table {
+        if f.frame_index >= original_pts.len() {
+            continue;
+        }
+        let shifted = original_pts[f.frame_index] - in_sec;
+        if shifted < -EPS || shifted > last_pts + EPS {
+            continue;
+        }
+        let mut next = f.clone();
+        next.frame_index = nearest_pts_index(trimmed_pts, shifted);
+        out.push(next);
+    }
+    out
+}
+
+fn nearest_pts_index(pts: &[f64], t: f64) -> usize {
+    let mut lo = 0usize;
+    let mut hi = pts.len() - 1;
+    while lo < hi {
+        let mid = (lo + hi) >> 1;
+        if pts[mid] < t {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo > 0 && (pts[lo - 1] - t).abs() <= (pts[lo] - t).abs() {
+        return lo - 1;
+    }
+    lo
 }

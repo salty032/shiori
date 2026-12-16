@@ -38,6 +38,20 @@ export const commands = {
 	showInFolder: (imageId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("show_in_folder", { imageId }, options),
 	openUrl: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_url", { url }, options),
 	startImageDrag: (ids: number[], options?: InvokeOptions) => __TAURI_INVOKE<DragResult>("start_image_drag", { ids }, options),
+	getTimelineStrip: (imageId: number, count: number, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("get_timeline_strip", { imageId, count }, options),
+	trimVideo: (imageId: number, inSec: number | null, outSec: number | null, removeAudio: boolean, options?: InvokeOptions) => __TAURI_INVOKE<TrimVideoResult_Serialize>("trim_video", { imageId, inSec, outSec, removeAudio }, options),
+	exportImages: (imageIds: number[], skipMissing: boolean, options?: InvokeOptions) => __TAURI_INVOKE<ExportImagesResult_Serialize>("export_images", { imageIds, skipMissing }, options),
+	imagesExportCancel: (options?: InvokeOptions) => __TAURI_INVOKE<void>("images_export_cancel", undefined, options),
+	shareExport: (options?: InvokeOptions) => __TAURI_INVOKE<ShareExportResult_Serialize>("share_export", undefined, options),
+	shareExportCancel: (options?: InvokeOptions) => __TAURI_INVOKE<void>("share_export_cancel", undefined, options),
+	shareImport: (mode: LibraryImportMode, options?: InvokeOptions) => __TAURI_INVOKE<ShareImportResult_Serialize>("share_import", { mode }, options),
+	shareImportCancel: (options?: InvokeOptions) => __TAURI_INVOKE<void>("share_import_cancel", undefined, options),
+	importFiles: (paths: string[], options?: InvokeOptions) => __TAURI_INVOKE<ImportFilesResult>("import_files", { paths }, options),
+	clipboardPaste: (options?: InvokeOptions) => __TAURI_INVOKE<ClipboardPasteResult_Serialize>("clipboard_paste", undefined, options),
+	clipboardCopyImage: (imageId: number, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("clipboard_copy_image", { imageId }, options),
+	chooseCaptureRoot: (options?: InvokeOptions) => __TAURI_INVOKE<ChooseCaptureRootResult_Serialize>("choose_capture_root", undefined, options),
+	moveCaptureRoot: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<ChooseCaptureRootResult_Serialize>("move_capture_root", { path }, options),
+	cancelCaptureMove: (options?: InvokeOptions) => __TAURI_INVOKE<void>("cancel_capture_move", undefined, options),
 };
 
 /** Built-in Tauri events */
@@ -113,6 +127,30 @@ export type BootInfo_Serialize = {
 
 export type CaptureResize = "source" | "fhd" | "hd" | "screen";
 
+export type ChooseCaptureRootResult = ChooseCaptureRootResult_Serialize | ChooseCaptureRootResult_Deserialize;
+
+export type ChooseCaptureRootResult_Deserialize = {
+	ok: boolean,
+	path?: string | null,
+	moved?: number | null,
+	missing?: number | null,
+	reason?: string | null,
+	count?: number | null,
+	bytes?: number | null,
+	conflictPath?: string | null,
+};
+
+export type ChooseCaptureRootResult_Serialize = {
+	ok: boolean,
+	path?: string,
+	moved?: number,
+	missing?: number,
+	reason?: string,
+	count?: number,
+	bytes?: number,
+	conflictPath?: string,
+};
+
 export type ClipFrames = ClipFrames_Serialize | ClipFrames_Deserialize;
 
 export type ClipFrames_Deserialize = {
@@ -147,6 +185,20 @@ export type ClipGap_Serialize = {
 	animeMissing?: number,
 };
 
+export type ClipboardPasteResult = ClipboardPasteResult_Serialize | ClipboardPasteResult_Deserialize;
+
+export type ClipboardPasteResult_Deserialize = {
+	ok: boolean,
+	id?: number | null,
+	reason?: string | null,
+};
+
+export type ClipboardPasteResult_Serialize = {
+	ok: boolean,
+	id?: number,
+	reason?: string,
+};
+
 export type DeleteImageOutcome = DeleteImageOutcome_Serialize | DeleteImageOutcome_Deserialize;
 
 export type DeleteImageOutcome_Deserialize = {
@@ -164,6 +216,28 @@ export type DeleteImageOutcome_Serialize = {
 export type DragResult = {
 	requested: number,
 	copied: number,
+};
+
+export type ExportImagesResult = ExportImagesResult_Serialize | ExportImagesResult_Deserialize;
+
+export type ExportImagesResult_Deserialize = {
+	canceled: boolean,
+	count?: number | null,
+	missing?: number | null,
+	exportable?: number | null,
+	writeFailed?: boolean | null,
+	truncated?: boolean | null,
+	notConverted?: number | null,
+};
+
+export type ExportImagesResult_Serialize = {
+	canceled: boolean,
+	count?: number,
+	missing?: number,
+	exportable?: number,
+	writeFailed?: boolean,
+	truncated?: boolean,
+	notConverted?: number,
 };
 
 export type ImageListRequest = ImageListRequest_Serialize | ImageListRequest_Deserialize;
@@ -286,7 +360,15 @@ export type ImageTagsEntry = {
 	tags: ImageTag[],
 };
 
+export type ImportFilesResult = {
+	count: number,
+	errors: string[],
+	truncated: boolean,
+};
+
 export type Lang = "ja" | "en";
+
+export type LibraryImportMode = "restore" | "receive";
 
 export type MediaType = "image" | "video";
 
@@ -373,6 +455,34 @@ export type Settings_Serialize = {
 	lastRunVersion: string | null,
 };
 
+export type ShareExportResult = ShareExportResult_Serialize | ShareExportResult_Deserialize;
+
+export type ShareExportResult_Deserialize = {
+	canceled: boolean,
+	count?: number | null,
+	path?: string | null,
+};
+
+export type ShareExportResult_Serialize = {
+	canceled: boolean,
+	count?: number,
+	path?: string,
+};
+
+export type ShareImportResult = ShareImportResult_Serialize | ShareImportResult_Deserialize;
+
+export type ShareImportResult_Deserialize = {
+	canceled: boolean,
+	count?: number | null,
+	errors?: string[] | null,
+};
+
+export type ShareImportResult_Serialize = {
+	canceled: boolean,
+	count?: number,
+	errors?: string[],
+};
+
 export type SortOrder = "date_desc" | "date_asc" | "random";
 
 export type StorageInfo = {
@@ -394,6 +504,20 @@ export type TagWithCount = {
 };
 
 export type Theme = "system" | "dark" | "light";
+
+export type TrimVideoResult = TrimVideoResult_Serialize | TrimVideoResult_Deserialize;
+
+export type TrimVideoResult_Deserialize = {
+	ok: boolean,
+	newId?: number | null,
+	error?: string | null,
+};
+
+export type TrimVideoResult_Serialize = {
+	ok: boolean,
+	newId?: number,
+	error?: string,
+};
 
 export type VideoExportFormat = "original" | "h264";
 

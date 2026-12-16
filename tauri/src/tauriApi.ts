@@ -1,15 +1,23 @@
 import { listen } from '@tauri-apps/api/event'
-import { commands, type BootInfo_Serialize, type SettingsPatch } from './bindings'
-import type { FramesVerified, ShioriApi } from '../../app/src/shared/api'
-import type { FrameQuality, VideoApi } from '../../app/src/shared/api.video'
+import {
+  commands,
+  tauriEvents,
+  type BootInfo_Serialize,
+  type ChooseCaptureRootResult_Serialize,
+  type SettingsPatch,
+} from './bindings'
+import type { ExportImagesResult, FramesVerified, ShioriApi } from '../../app/src/shared/api'
+import type { FrameQuality, TrimProgress, TrimVideoResult, VideoApi } from '../../app/src/shared/api.video'
 import type {
   AppNotice,
   CaptureData,
+  ChooseCaptureRootResult,
   DeleteImageResult,
   ExtensionTimecode,
   ImageListRequest,
   ImageQuery,
   ImageTag,
+  LibraryImportMode,
   Settings,
 } from '../../app/src/shared/types'
 import { setMediaUrlResolver } from '../../app/src/renderer/src/utils'
@@ -54,6 +62,63 @@ function toSettingsPatch(patch: Partial<Settings>): SettingsPatch {
   return out
 }
 
+function toChooseCaptureRootResult(r: ChooseCaptureRootResult_Serialize): ChooseCaptureRootResult {
+  if (r.ok) {
+    return {
+      ok: true,
+      path: r.path ?? '',
+      moved: r.moved ?? 0,
+      missing: r.missing ?? 0,
+    }
+  }
+  if (r.reason === 'needs-confirm') {
+    return {
+      ok: false,
+      reason: 'needs-confirm',
+      path: r.path ?? '',
+      count: r.count ?? 0,
+      bytes: r.bytes ?? 0,
+    }
+  }
+  if (r.reason === 'move-conflict') {
+    return {
+      ok: false,
+      reason: 'move-conflict',
+      conflictPath: r.conflictPath ?? '',
+    }
+  }
+  const reason =
+    r.reason === 'invalid' ||
+    r.reason === 'unwritable' ||
+    r.reason === 'move-canceled' ||
+    r.reason === 'move-failed'
+      ? r.reason
+      : 'canceled'
+  return { ok: false, reason }
+}
+
+const filePathMap = new WeakMap<File, string>()
+
+function dispatchSyntheticFileDrag(type: 'dragenter' | 'dragleave' | 'drop', paths: string[]): void {
+  const target = document.querySelector('#root > div') ?? document.getElementById('root')
+  if (!target) return
+  const files: File[] = paths.map((p) => {
+    const name = p.split(/[\\/]/).pop() || 'file'
+    const f = new File([], name)
+    filePathMap.set(f, p)
+    return f
+  })
+  const ev = new Event(type, { bubbles: true, cancelable: true })
+  Object.defineProperty(ev, 'dataTransfer', {
+    value: {
+      types: ['Files'],
+      files,
+      dropEffect: 'copy',
+    },
+  })
+  target.dispatchEvent(ev)
+}
+
 export async function installTauriApi(): Promise<BootInfo_Serialize> {
   // Subscribe to backend push notices BEFORE calling bootInfo() (which sets RENDERER_READY=true)
   // so zero notices can be dropped in the gap between drain_pending_notices() and listen().
@@ -75,7 +140,22 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
   const onExtensionTimecode = tauriEventChannel<ExtensionTimecode>('shiori://extension-timecode')
   const onOpenSettingsRaw = tauriEventChannel<unknown>('shiori://open-settings')
   const onFramesVerified = tauriEventChannel<FramesVerified>('shiori://frames-verified')
+  const onTrimProgress = tauriEventChannel<TrimProgress>('shiori://trim-progress')
+  const onExportProgress = tauriEventChannel<{ current: number; total: number }>('shiori://export-progress')
+  const onShareImportProgress = tauriEventChannel<{ current: number; total: number }>('shiori://share-import-progress')
+  const onCaptureMoveProgress = tauriEventChannel<{ current: number; total: number }>('shiori://capture-move-progress')
   let pendingOpenSettings = boot.openSettingsOnBoot
+
+  // Bridge Tauri v2 native OS file drag-drop events into App.tsx's React useFileDrop handlers
+  void tauriEvents.dragEnter.listen((ev) => {
+    dispatchSyntheticFileDrag('dragenter', ev.payload.paths ?? [])
+  })
+  void tauriEvents.dragLeave.listen(() => {
+    dispatchSyntheticFileDrag('dragleave', [])
+  })
+  void tauriEvents.dragDrop.listen((ev) => {
+    dispatchSyntheticFileDrag('drop', ev.payload.paths ?? [])
+  })
 
   function pendingMilestoneNotice(action: string, milestone: string): void {
     notice.emit({
@@ -146,7 +226,7 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
         ...(res.gaps && res.gaps.length > 0 ? { gaps: res.gaps } : {}),
       }
     },
-    getTimelineStrip: async () => null,
+    getTimelineStrip: (imageId: number, count: number) => commands.getTimelineStrip(imageId, count),
 
     // ── 設定・拡張・サムネ修復・ストレージ ──
     getSettings: () => commands.getSettings(),
@@ -189,19 +269,89 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
         })
     },
 
-    // ── M3〜M6 で順次実装する録画・編集・書き出し・AI コマンド ──
-    exportImages: async () => {
-      pendingMilestoneNotice('書き出し', 'M4')
-      return { canceled: true }
+    // ── M4: 動画編集・書き出し・ライブラリ共有・取り込み・クリップボード・保存先変更 ──
+    exportImages: async (
+      imageIds: number[],
+      options?: { skipMissing?: boolean },
+    ): Promise<ExportImagesResult> => {
+      const res = await commands.exportImages(imageIds, options?.skipMissing === true)
+      if (res.canceled) {
+        return res.count !== undefined ? { canceled: true, count: res.count } : { canceled: true }
+      }
+      if (res.writeFailed) {
+        return { canceled: false, writeFailed: true }
+      }
+      if (res.missing !== undefined) {
+        return {
+          canceled: false,
+          missing: res.missing,
+          exportable: res.exportable ?? 0,
+        }
+      }
+      return {
+        canceled: false,
+        count: res.count ?? 0,
+        truncated: res.truncated ?? false,
+        notConverted: res.notConverted ?? 0,
+      }
     },
-    imagesExportCancel: async () => {},
-    chooseCaptureRoot: async () => {
-      pendingMilestoneNotice('保存先変更', 'M4')
-      return { ok: false, reason: 'canceled' }
+    imagesExportCancel: async () => {
+      await commands.imagesExportCancel()
     },
-    moveCaptureRoot: async () => ({ ok: false, reason: 'canceled' }),
-    cancelCaptureMove: async () => {},
-    onCaptureMoveProgress: () => () => {},
+    chooseCaptureRoot: async () => toChooseCaptureRootResult(await commands.chooseCaptureRoot()),
+    moveCaptureRoot: async (path: string) =>
+      toChooseCaptureRootResult(await commands.moveCaptureRoot(path)),
+    cancelCaptureMove: async () => {
+      await commands.cancelCaptureMove()
+    },
+    onCaptureMoveProgress,
+    shareExport: async () => {
+      const res = await commands.shareExport()
+      return {
+        canceled: res.canceled,
+        ...(res.count !== undefined ? { count: res.count } : {}),
+        ...(res.path !== undefined ? { path: res.path } : {}),
+      }
+    },
+    shareExportCancel: async () => {
+      await commands.shareExportCancel()
+    },
+    shareImport: async (mode: LibraryImportMode) => {
+      const res = await commands.shareImport(mode)
+      return {
+        canceled: res.canceled,
+        ...(res.count !== undefined ? { count: res.count } : {}),
+        ...(res.errors !== undefined ? { errors: res.errors } : {}),
+      }
+    },
+    shareImportCancel: async () => {
+      await commands.shareImportCancel()
+    },
+    importFiles: (paths: string[]) => commands.importFiles(paths),
+    clipboardPaste: async () => {
+      const res = await commands.clipboardPaste()
+      if (res.ok && res.id !== undefined) {
+        return { ok: true, id: res.id }
+      }
+      return { ok: false, reason: res.reason === 'empty' ? 'empty' : 'error' }
+    },
+    clipboardCopyImage: (id: number) => commands.clipboardCopyImage(id),
+    getPathForFile: (file: File) => filePathMap.get(file) ?? '',
+    trimVideo: async (
+      imageId: number,
+      inSec: number,
+      outSec: number,
+      removeAudio: boolean,
+    ): Promise<TrimVideoResult> => {
+      const res = await commands.trimVideo(imageId, inSec, outSec, removeAudio)
+      if (res.ok && res.newId !== undefined) {
+        return { ok: true, newId: res.newId }
+      }
+      return { ok: false, error: res.error ?? 'trim failed' }
+    },
+    onTrimProgress,
+
+    // ── M5〜M6 で順次実装する AI タガー・自動アップデート ──
     updaterQuitAndInstall: async () => {},
     getDownloadedUpdate: async () => null,
     taggerEnsure: async () => pendingMilestoneNotice('AI タガー', 'M5'),
@@ -210,34 +360,6 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
     taggerIsDownloaded: async () => false,
     taggerRetagAll: async () => pendingMilestoneNotice('AI 再タグ付け', 'M5'),
     taggerRetagCancel: async () => {},
-    shareExport: async () => {
-      pendingMilestoneNotice('ライブラリ書き出し', 'M4')
-      return { canceled: true }
-    },
-    shareExportCancel: async () => {},
-    shareImport: async () => {
-      pendingMilestoneNotice('ライブラリ読み込み', 'M4')
-      return { canceled: true }
-    },
-    shareImportCancel: async () => {},
-    importFiles: async () => {
-      pendingMilestoneNotice('ファイル取り込み', 'M4')
-      return { count: 0, errors: [], truncated: false }
-    },
-    clipboardPaste: async () => {
-      pendingMilestoneNotice('貼り付け', 'M4')
-      return { ok: false, reason: 'empty' }
-    },
-    clipboardCopyImage: async () => {
-      pendingMilestoneNotice('クリップボードコピー', 'M4')
-      return false
-    },
-    getPathForFile: () => '',
-    trimVideo: async () => {
-      pendingMilestoneNotice('トリミング', 'M4')
-      return { ok: false, error: 'M4 で実装予定' }
-    },
-    onTrimProgress: () => () => {},
 
     // ── Push チャンネル ──
     onAppNotice: notice.on,
@@ -253,8 +375,8 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
     },
     onExtensionTimecode,
     onWhatsNew: noop.on,
-    onExportProgress: noop.on,
-    onShareImportProgress: noop.on,
+    onExportProgress,
+    onShareImportProgress,
     onTaggerDone: noop.on,
     onTaggerDownloadProgress: noop.on,
     onTaggerError: noop.on,

@@ -35,12 +35,14 @@ use crate::system::hotkeys::HotkeyRegistry;
 use crate::system::paths::{resolve_ffmpeg_path, AppPaths};
 use crate::system::settings::SettingsStore;
 use crate::system::shutdown::run_shutdown_teardown;
+use crate::system::tasks::ExclusiveTask;
 use crate::system::tray::create_tray;
 use crate::system::window::{
     attach_close_handler, emit_or_queue_notice, is_quitting, wait_for_renderer_ready_or_timeout,
 };
 use crate::types::Lang;
 use crate::video::recorder::{recheck_marked_clips, VideoRecorder};
+use crate::video::trim::TrimCoordinator;
 
 pub fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new().commands(collect_commands![
@@ -76,6 +78,20 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::show_in_folder,
         commands::open_url,
         commands::start_image_drag,
+        commands::get_timeline_strip,
+        commands::trim_video,
+        commands::export_images,
+        commands::images_export_cancel,
+        commands::share_export,
+        commands::share_export_cancel,
+        commands::share_import,
+        commands::share_import_cancel,
+        commands::import_files,
+        commands::clipboard_paste,
+        commands::clipboard_copy_image,
+        commands::choose_capture_root,
+        commands::move_capture_root,
+        commands::cancel_capture_move,
     ])
 }
 
@@ -309,8 +325,14 @@ pub fn run() {
         bridge: bridge.clone(),
         capture,
         recorder: recorder.clone(),
+        trim: TrimCoordinator::default(),
         hotkeys: hotkeys.clone(),
         busy,
+        import_task: ExclusiveTask::default(),
+        export_task: ExclusiveTask::default(),
+        share_export_task: ExclusiveTask::default(),
+        share_import_task: ExclusiveTask::default(),
+        capture_move_task: ExclusiveTask::default(),
     };
 
     tauri::Builder::default()

@@ -3,28 +3,36 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
 
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::browser::bridge::ExtensionBridge;
 use crate::browser::extension_updater::installed_extension_path;
 use crate::browser::hotkey::normalize_capture_hotkey;
+use crate::capture::export::run_export_images;
+use crate::capture::import::{run_clipboard_copy_image, run_clipboard_paste, run_import_files};
 use crate::capture::pipeline::CaptureCoordinator;
+use crate::capture::share::{run_share_export, run_share_import};
 use crate::capture::thumb::repair_all_thumbnails;
 use crate::db::ShioriDb;
 use crate::system::busy::{BusyTaskKind, BusyTasks};
 use crate::system::hotkeys::HotkeyRegistry;
+use crate::system::move_captures::{run_choose_capture_root, run_move_capture_root};
 use crate::system::settings::SettingsStore;
 use crate::system::storage::collect_storage_info;
+use crate::system::tasks::ExclusiveTask;
 use crate::system::tray::rebuild_tray_menu;
 use crate::system::window::{
     drain_pending_notices, emit_or_queue_notice, take_pending_open_settings,
 };
 use crate::types::{
-    BootInfo, ClipFrames, DeleteImageOutcome, DragResult, ImageListRequest, ImageQuery, ImageRow,
-    ImageTag, ImageTagSource, ImageTagsEntry, JsInt, Lang, RepairThumbsResult, Settings,
-    SettingsPatch, StorageInfo, TagWithCount,
+    BootInfo, ChooseCaptureRootResult, ClipFrames, ClipboardPasteResult, DeleteImageOutcome,
+    DragResult, ExportImagesResult, ImageListRequest, ImageQuery, ImageRow, ImageTag,
+    ImageTagSource, ImageTagsEntry, ImportFilesResult, JsInt, Lang, LibraryImportMode,
+    RepairThumbsResult, Settings, SettingsPatch, ShareExportResult, ShareImportResult,
+    StorageInfo, TagWithCount, TrimVideoResult,
 };
 use crate::video::recorder::VideoRecorder;
+use crate::video::trim::{build_timeline_strip_base64, TrimCoordinator};
 use crate::win32::drag::{open_external_url, run_win32_file_drag, stage_drag_files};
 
 const MAX_BULK_IDS: usize = 1000;
@@ -37,8 +45,26 @@ pub struct AppState {
     pub bridge: ExtensionBridge,
     pub capture: CaptureCoordinator,
     pub recorder: VideoRecorder,
+    pub trim: TrimCoordinator,
     pub hotkeys: HotkeyRegistry,
     pub busy: BusyTasks,
+    pub import_task: ExclusiveTask,
+    pub export_task: ExclusiveTask,
+    pub share_export_task: ExclusiveTask,
+    pub share_import_task: ExclusiveTask,
+    pub capture_move_task: ExclusiveTask,
+}
+
+#[cfg(windows)]
+fn main_window_hwnd(app: &AppHandle) -> Option<isize> {
+    app.get_webview_window("main")
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| h.0 as isize)
+}
+
+#[cfg(not(windows))]
+fn main_window_hwnd(_app: &AppHandle) -> Option<isize> {
+    None
 }
 
 #[tauri::command]
@@ -506,4 +532,213 @@ pub async fn start_image_drag(
         requested: staged.requested,
         copied: staged.copied,
     })
+}
+
+// ── M4: Video Trim & Timeline Strip ──
+
+#[tauri::command]
+pub async fn get_timeline_strip(
+    state: State<'_, AppState>,
+    image_id: JsInt,
+    count: i32,
+) -> Result<Option<String>, String> {
+    let db = state.db.clone();
+    let settings = state.settings.clone();
+    let ffmpeg = state.ffmpeg_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        build_timeline_strip_base64(&db, &settings, &ffmpeg, image_id.0, count)
+    })
+    .await
+    .map_err(|e| format!("Timeline strip task failed: {e}"))
+}
+
+#[tauri::command]
+pub async fn trim_video(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    image_id: JsInt,
+    in_sec: f64,
+    out_sec: f64,
+    remove_audio: bool,
+) -> Result<TrimVideoResult, String> {
+    let trim = state.trim.clone();
+    let db = state.db.clone();
+    let settings = state.settings.clone();
+    let ffmpeg = state.ffmpeg_path.clone();
+    let busy = state.busy.clone();
+    Ok(trim
+        .trim_video(
+            app,
+            db,
+            settings,
+            ffmpeg,
+            busy,
+            image_id.0,
+            in_sec,
+            out_sec,
+            remove_audio,
+        )
+        .await)
+}
+
+// ── M4: Selected Export ──
+
+#[tauri::command]
+pub async fn export_images(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    image_ids: Vec<JsInt>,
+    skip_missing: bool,
+) -> Result<ExportImagesResult, String> {
+    let db = state.db.clone();
+    let settings = state.settings.clone();
+    let ffmpeg = state.ffmpeg_path.clone();
+    let busy = state.busy.clone();
+    let task = state.export_task.clone();
+    let hwnd = main_window_hwnd(&app);
+    let ids: Vec<i64> = image_ids.into_iter().map(|v| v.0).collect();
+    tauri::async_runtime::spawn_blocking(move || {
+        run_export_images(&app, &db, &settings, &ffmpeg, &busy, &task, hwnd, ids, skip_missing)
+    })
+    .await
+    .map_err(|e| format!("Export task failed: {e}"))
+}
+
+#[tauri::command]
+pub fn images_export_cancel(state: State<'_, AppState>) {
+    state.export_task.cancel();
+}
+
+// ── M4: Library Share Export / Import ──
+
+#[tauri::command]
+pub async fn share_export(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ShareExportResult, String> {
+    let db = state.db.clone();
+    let settings = state.settings.clone();
+    let busy = state.busy.clone();
+    let task = state.share_export_task.clone();
+    let hwnd = main_window_hwnd(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        run_share_export(&app, &db, &settings, &busy, &task, hwnd)
+    })
+    .await
+    .map_err(|e| format!("Share export task failed: {e}"))?
+}
+
+#[tauri::command]
+pub fn share_export_cancel(state: State<'_, AppState>) {
+    state.share_export_task.cancel();
+}
+
+#[tauri::command]
+pub async fn share_import(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mode: LibraryImportMode,
+) -> Result<ShareImportResult, String> {
+    let db = state.db.clone();
+    let settings = state.settings.clone();
+    let ffmpeg = state.ffmpeg_path.clone();
+    let busy = state.busy.clone();
+    let task = state.share_import_task.clone();
+    let hwnd = main_window_hwnd(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        run_share_import(&app, &db, &settings, &ffmpeg, &busy, &task, hwnd, mode)
+    })
+    .await
+    .map_err(|e| format!("Share import task failed: {e}"))
+}
+
+#[tauri::command]
+pub fn share_import_cancel(state: State<'_, AppState>) {
+    state.share_import_task.cancel();
+}
+
+// ── M4: Local File Import & Clipboard ──
+
+#[tauri::command]
+pub async fn import_files(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<ImportFilesResult, String> {
+    let db = state.db.clone();
+    let settings = state.settings.clone();
+    let ffmpeg = state.ffmpeg_path.clone();
+    let busy = state.busy.clone();
+    let task = state.import_task.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        run_import_files(&app, &db, &settings, &ffmpeg, &busy, &task, paths)
+    })
+    .await
+    .map_err(|e| format!("Import task failed: {e}"))
+}
+
+#[tauri::command]
+pub async fn clipboard_paste(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ClipboardPasteResult, String> {
+    let db = state.db.clone();
+    let settings = state.settings.clone();
+    tauri::async_runtime::spawn_blocking(move || run_clipboard_paste(&app, &db, &settings))
+        .await
+        .map_err(|e| format!("Clipboard paste failed: {e}"))
+}
+
+#[tauri::command]
+pub async fn clipboard_copy_image(
+    state: State<'_, AppState>,
+    image_id: JsInt,
+) -> Result<bool, String> {
+    let db = state.db.clone();
+    let settings = state.settings.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        run_clipboard_copy_image(&db, &settings, image_id.0)
+    })
+    .await
+    .map_err(|e| format!("Clipboard copy failed: {e}"))
+}
+
+// ── M4: Capture Root Selection & Move ──
+
+#[tauri::command]
+pub async fn choose_capture_root(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ChooseCaptureRootResult, String> {
+    let db = state.db.clone();
+    let settings = state.settings.clone();
+    let task = state.capture_move_task.clone();
+    let hwnd = main_window_hwnd(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        run_choose_capture_root(&db, &settings, &task, hwnd)
+    })
+    .await
+    .map_err(|e| format!("Choose capture root failed: {e}"))
+}
+
+#[tauri::command]
+pub async fn move_capture_root(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<ChooseCaptureRootResult, String> {
+    let db = state.db.clone();
+    let settings = state.settings.clone();
+    let busy = state.busy.clone();
+    let task = state.capture_move_task.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        run_move_capture_root(&app, &db, &settings, &busy, &task, path)
+    })
+    .await
+    .map_err(|e| format!("Move capture root failed: {e}"))
+}
+
+#[tauri::command]
+pub fn cancel_capture_move(state: State<'_, AppState>) {
+    state.capture_move_task.cancel();
 }

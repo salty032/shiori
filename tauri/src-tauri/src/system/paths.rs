@@ -56,15 +56,51 @@ pub fn normalized_path_key(p: &Path) -> String {
     }
 }
 
-/// Matches `app/src/main/system/media-exts.ts` (`MEDIA_CONTENT_TYPES`).
-pub fn is_supported_media_ext(path: &Path) -> bool {
+/// Matches `app/src/main/system/media-exts.ts` (`MAX_MEDIA_FILE_BYTES = 500 MiB`).
+pub const MAX_MEDIA_FILE_BYTES: u64 = 500 * 1024 * 1024;
+
+pub fn is_image_ext(path: &Path) -> bool {
     matches!(
         path.extension()
             .and_then(|s| s.to_str())
             .map(|s| s.to_ascii_lowercase())
             .as_deref(),
-        Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "webm" | "mp4")
+        Some("png" | "jpg" | "jpeg" | "webp" | "gif")
     )
+}
+
+pub fn is_video_ext(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("webm" | "mp4")
+    )
+}
+
+pub fn is_decodable_image_ext(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg")
+    )
+}
+
+/// Matches `app/src/main/system/media-exts.ts` (`MEDIA_CONTENT_TYPES`).
+pub fn is_supported_media_ext(path: &Path) -> bool {
+    is_image_ext(path) || is_video_ext(path)
+}
+
+pub fn capture_file_name(captured_at_ms: i64, ext_with_dot: &str) -> String {
+    let ext = if ext_with_dot.starts_with('.') {
+        ext_with_dot.to_string()
+    } else {
+        format!(".{ext_with_dot}")
+    };
+    format!("cap_{captured_at_ms}_{}{ext}", uuid::Uuid::new_v4())
 }
 
 /// Resolved runtime paths for Shiori.
@@ -186,6 +222,65 @@ impl AppPaths {
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| self.captures_dir.clone())
+    }
+
+    pub fn capture_sub_dir_for(&self, settings: &Settings, captured_at_ms: i64) -> PathBuf {
+        use chrono::{Local, TimeZone};
+        let dt = Local
+            .timestamp_millis_opt(captured_at_ms)
+            .single()
+            .unwrap_or_else(Local::now);
+        let ym = dt.format("%Y-%m").to_string();
+        self.active_capture_dir(settings).join(ym)
+    }
+
+    pub fn ensure_capture_sub_dir(
+        &self,
+        settings: &Settings,
+        captured_at_ms: i64,
+    ) -> Result<PathBuf, String> {
+        let dir = self.capture_sub_dir_for(settings, captured_at_ms);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Failed to create capture subdir {}: {e}", dir.display()))?;
+        Ok(dir)
+    }
+
+    /// Validates whether `dir` is safe as a custom capture root (`app/src/main/system/paths.ts:89-101`).
+    pub fn capture_root_problem(&self, dir: &str) -> Option<&'static str> {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            return Some("not-absolute");
+        }
+        let p = Path::new(trimmed);
+        if !p.is_absolute() {
+            return Some("not-absolute");
+        }
+        // Reject filesystem roots like `C:\` or `\\server\share\`
+        let target_key = normalized_path_key(p);
+        let is_root = p.parent().is_none() || target_key.ends_with(':');
+        if is_root {
+            return Some("filesystem-root");
+        }
+        // Reject userData or any ancestor containing userData
+        let user_data_key = normalized_path_key(&self.data_dir);
+        if target_key == user_data_key
+            || user_data_key.starts_with(&format!("{target_key}\\"))
+        {
+            return Some("contains-app-data");
+        }
+        // In release builds, reject capture root inside install directory (NSIS overwrites install tree)
+        #[cfg(not(debug_assertions))]
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(install_dir) = exe.parent() {
+                let install_key = normalized_path_key(install_dir);
+                if target_key == install_key
+                    || target_key.starts_with(&format!("{install_key}\\"))
+                {
+                    return Some("inside-install-dir");
+                }
+            }
+        }
+        None
     }
 
     /// All directories from which media and thumbnails are allowed to be served/opened.

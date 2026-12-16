@@ -32,7 +32,7 @@ pub fn prune_orphan_tags(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
-fn normalize_new_tag_name(raw: &str) -> Option<String> {
+pub fn normalize_new_tag_name(raw: &str) -> Option<String> {
     let trimmed: String = raw.trim().to_lowercase().chars().take(64).collect();
     let normalized = trimmed
         .split_whitespace()
