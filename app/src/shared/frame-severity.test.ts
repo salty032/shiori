@@ -45,11 +45,11 @@ describe('isReuseSevere（撮り逃しが多すぎるか）', () => {
   })
 })
 
-// 精度を保証するのは 60fps 以下（59.94 を含む）。fps が分からない録画は今までどおり判定する。
+// 精度を保証するのは 30fps 以下（29.97 を含む）。fps が分からない録画は今までどおり判定する。
 describe('isPrecisionGuaranteed（精度を保証する素材か）', () => {
-  it('23.976・29.97・30・59.94・60 は保証し、60.5 超は保証しない', () => {
-    expect([23.976, 29.97, 30, 59.94, 60].map(isPrecisionGuaranteed)).toEqual([true, true, true, true, true])
-    expect([61, 120].map(isPrecisionGuaranteed)).toEqual([false, false])
+  it('23.976・29.97・30 は保証し、59.94・38 は保証しない', () => {
+    expect([23.976, 29.97, 30].map(isPrecisionGuaranteed)).toEqual([true, true, true])
+    expect([59.94, 38.28].map(isPrecisionGuaranteed)).toEqual([false, false])
   })
   it('fps が分からなければ判定する側に倒す', () => {
     expect([null, undefined, 0, Number.NaN].map(isPrecisionGuaranteed)).toEqual([true, true, true, true])

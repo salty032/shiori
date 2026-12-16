@@ -32,11 +32,13 @@ export function isReuseSevere(reused: number, rows: number): boolean {
 }
 
 /**
- * コマの精度を保証する素材 fps の上限（Tauri v2 + WGC 直結の 120fps 上限・1ms PTS 記録前提）。
- * 59.94 / 60fps を含むよう幅を持たせる。これを超える高フレームレート素材（120fps 等）は
- * 毎秒の供給がコマ数に届かないため、判定（要注意・撮り逃し・抜け）を出さず「精度保証外」とだけ出す。
+ * コマの精度を保証する素材 fps の上限（2026-11-20 本人の判断）。29.97 / 30fps を含むよう幅を持たせる。
+ * Tauri v2 + WGC により 60fps 素材の収録精度自体は大きく向上したが、ブラウザ側の rVFC 通知落ちや
+ * 過去録画との表示整合性（既存 60fps 録画を急に「要注意」へ変えない）および作画コマ数えの対象
+ * （タイムシートは 24fps 前後）を踏まえ、保証ラインは 30.5fps に据え置く。
+ * これを超える素材は判定（要注意・撮り逃し・抜け）を出さず、「精度保証外」とだけ出す。
  */
-export const PRECISION_FPS_MAX = 60.5
+export const PRECISION_FPS_MAX = 30.5
 
 /** この素材 fps でコマの精度を保証するか。fps が分からない録画は今までどおり判定する（true）。 */
 export function isPrecisionGuaranteed(fps: number | null | undefined): boolean {

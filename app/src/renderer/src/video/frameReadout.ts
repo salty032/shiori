@@ -282,7 +282,7 @@ export function frameReadout(input: FrameReadoutInput, tr: Translate['t']): Fram
     }
   }
 
-  // 精度を保証しない素材（60fps 超）では、要注意・撮り逃し・抜けのどれも出さず「精度保証外」とだけ出す。
+  // 精度を保証しない素材（30fps 超）では、要注意・撮り逃し・抜けのどれも出さず「精度保証外」とだけ出す。
   // 抜けの中に居るときも同じ（番号は抜けを数えたまま）。
   if (!guaranteed) {
     return { cur, text: `${tr('viewer.frameIndex', params)} · ${tr('viewer.frameUnguaranteed')}`, color: FRAME_COLOR.muted }
