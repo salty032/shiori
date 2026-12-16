@@ -26,7 +26,9 @@ use crate::video::frames::{
     verify_frame_table, video_bitrate_for, SourceFrame, StoredFrame,
 };
 use crate::video::rematch::{rematch_from_pictures, RematchRefinement};
-use crate::win32::display::{display_at_point, enumerate_displays};
+use crate::win32::display::{
+    display_at_point, enumerate_displays, find_browser_pid_at_video, DipRect,
+};
 use crate::win32::wasapi::start_wasapi_loopback;
 use crate::win32::wgc::{run_wgc_recording, WgcCrop, WgcGateState, WgcRecordingConfig};
 
@@ -405,8 +407,33 @@ impl VideoRecorder {
         let temp_video = temp_dir.join(format!("shiori-rec-{run_id}.webm"));
         let temp_pcm = temp_dir.join(format!("shiori-rec-{run_id}.pcm"));
 
+        let browser_pid = compute_video_crop(
+            browser_win,
+            video_rect,
+            browser_fs,
+            display.dip.width.round().max(1.0) as u32,
+            display.dip.height.round().max(1.0) as u32,
+            display.clone(),
+        )
+        .and_then(|dip_crop| {
+            let video_dip = DipRect {
+                x: display.dip.x + f64::from(dip_crop.x),
+                y: display.dip.y + f64::from(dip_crop.y),
+                width: f64::from(dip_crop.w),
+                height: f64::from(dip_crop.h),
+            };
+            let browser_dip = DipRect {
+                x: browser_win.left,
+                y: browser_win.top,
+                width: browser_win.width,
+                height: browser_win.height,
+            };
+            find_browser_pid_at_video(&displays, video_dip, browser_dip)
+        });
+
         let wasapi_handle = start_wasapi_loopback(
             temp_pcm.clone(),
+            browser_pid,
             recording_started.clone(),
             stop_flag.clone(),
             audio_init_failed.clone(),

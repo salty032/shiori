@@ -338,6 +338,65 @@ pub fn is_video_covered(
     None
 }
 
+/// Resolves the owner PID of the top-level browser window matching `browser` at any unobstructed
+/// sample point of `video`. Used for Windows 10/11 WASAPI process-tree loopback so recordings
+/// capture browser audio without mixing in Discord, system notifications, or other apps.
+#[cfg(windows)]
+pub fn find_browser_pid_at_video(
+    displays: &[DisplayInfo],
+    video: DipRect,
+    browser: DipRect,
+) -> Option<u32> {
+    use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetWindowRect, GetWindowThreadProcessId, WindowFromPoint, GA_ROOT,
+    };
+
+    let self_pid = std::process::id();
+    for (dip_x, dip_y) in sample_occlusion_points(video) {
+        let (px, py) = dip_to_physical_point(displays, dip_x, dip_y);
+        let hit = unsafe { WindowFromPoint(POINT { x: px, y: py }) };
+        if hit.0.is_null() {
+            continue;
+        }
+        let ancestor = unsafe { GetAncestor(hit, GA_ROOT) };
+        let root = if ancestor.0.is_null() { hit } else { ancestor };
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(root, &mut rect) }.is_err() {
+            continue;
+        }
+        let root_dip = physical_to_dip_rect(
+            displays,
+            PhysicalRect {
+                x: rect.left,
+                y: rect.top,
+                width: rect.right - rect.left,
+                height: rect.bottom - rect.top,
+            },
+        );
+        if !same_rect(root_dip, browser, MATCH_TOLERANCE_DIP) {
+            continue;
+        }
+        let mut pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(root, Some(&mut pid));
+        }
+        if pid != 0 && pid != self_pid {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+pub fn find_browser_pid_at_video(
+    _displays: &[DisplayInfo],
+    _video: DipRect,
+    _browser: DipRect,
+) -> Option<u32> {
+    None
+}
+
 /// Captures a single monitor's physical pixels using Win32 GDI `BitBlt(SRCCOPY | CAPTUREBLT)`.
 /// Matches `app/src/main/capture/gdi-capture.ts` (~15-20ms per capture).
 #[cfg(windows)]
