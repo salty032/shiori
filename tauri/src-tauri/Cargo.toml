@@ -9,6 +9,15 @@ description = "Shiori v2 — anime capture & clip library (Tauri + Rust)"
 name = "shiori_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+default = []
+parity-probe = []
+
+[[bin]]
+name = "parity_probe"
+path = "src/bin/parity_probe.rs"
+required-features = ["parity-probe"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
