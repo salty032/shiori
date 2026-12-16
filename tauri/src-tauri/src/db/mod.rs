@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, Row};
 
-use crate::db::normalize::{build_search_text, search_terms, url_host};
+use crate::db::normalize::{build_search_text, build_search_text_with_ocr, search_terms, url_host};
 use crate::db::schema::{init_database, is_sqlite_corrupt_error, DbInitError};
 use crate::db::timesheet::sanitize_timesheet_json;
 use crate::system::paths::AppPaths;
@@ -1013,7 +1013,12 @@ impl ShioriDb {
             .query_row("SELECT memo FROM images WHERE id = ?", [id], |r| r.get(0))
             .ok()
             .flatten();
-        let search_text = build_search_text(title_opt, memo.as_deref());
+        let ocr: Option<String> = conn
+            .query_row("SELECT text FROM image_ocr WHERE image_id = ?", [id], |r| {
+                r.get(0)
+            })
+            .ok();
+        let search_text = build_search_text_with_ocr(title_opt, memo.as_deref(), ocr.as_deref());
         conn.execute(
             "UPDATE images SET title = ?, search_text = ? WHERE id = ?",
             params![title_opt, search_text, id],
@@ -1034,13 +1039,88 @@ impl ShioriDb {
             .query_row("SELECT title FROM images WHERE id = ?", [id], |r| r.get(0))
             .ok()
             .flatten();
-        let search_text = build_search_text(title.as_deref(), memo_opt);
+        let ocr: Option<String> = conn
+            .query_row("SELECT text FROM image_ocr WHERE image_id = ?", [id], |r| {
+                r.get(0)
+            })
+            .ok();
+        let search_text = build_search_text_with_ocr(title.as_deref(), memo_opt, ocr.as_deref());
         conn.execute(
             "UPDATE images SET memo = ?, search_text = ? WHERE id = ?",
             params![memo_opt, search_text, id],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    pub fn get_image_ocr(&self, id: i64) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        match conn.query_row(
+            "SELECT text FROM image_ocr WHERE image_id = ?",
+            [id],
+            |r| r.get::<_, String>(0),
+        ) {
+            Ok(text) => Ok(Some(text)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn set_image_ocr(&self, id: i64, raw_text: &str) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let row: Option<(Option<String>, Option<String>)> = match tx.query_row(
+            "SELECT title, memo FROM images WHERE id = ?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ) {
+            Ok(v) => Some(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        let Some((title, memo)) = row else {
+            return Ok(());
+        };
+        let cleaned = raw_text.trim();
+        tx.execute(
+            "INSERT OR REPLACE INTO image_ocr (image_id, text) VALUES (?, ?)",
+            params![id, cleaned],
+        )
+        .map_err(|e| e.to_string())?;
+        let search_text = build_search_text_with_ocr(
+            title.as_deref(),
+            memo.as_deref(),
+            if cleaned.is_empty() { None } else { Some(cleaned) },
+        );
+        tx.execute(
+            "UPDATE images SET search_text = ? WHERE id = ?",
+            params![search_text, id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_images_without_ocr(&self, limit: usize) -> Result<Vec<(i64, String)>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT i.id, i.filepath FROM images i
+                 LEFT JOIN image_ocr o ON o.image_id = i.id
+                 WHERE (i.media_type IS NULL OR i.media_type = 'image')
+                   AND o.image_id IS NULL
+                 ORDER BY i.captured_at DESC
+                 LIMIT ?",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
     }
 
     pub fn delete_images_bulk(&self, ids: &[i64]) -> Result<Vec<(i64, String, Option<String>)>, String> {
@@ -1674,5 +1754,66 @@ mod tests {
         let all_tags = db.list_all_tags(true).unwrap();
         assert_eq!(all_tags.len(), 1);
         assert_eq!(all_tags[0].name, "shared_tag");
+    }
+
+    #[test]
+    fn ocr_text_is_indexed_in_fts5_and_preserved_across_memo_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::resolve_from(dir.path(), true, None, false).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let db = ShioriDb::open(paths).unwrap();
+        let id = db
+            .insert_image(
+                "C:\\cap\\scene1.png",
+                1_700_000_000_000,
+                Some("第1話"),
+                Some(12.5),
+                None,
+                Some(1920),
+                Some(1080),
+                "image",
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(db.get_image_ocr(id).unwrap(), None);
+        assert_eq!(db.list_images_without_ocr(10).unwrap().len(), 1);
+
+        db.set_image_ocr(id, "作画監督 山田太郎\n次回予告").unwrap();
+        assert_eq!(
+            db.get_image_ocr(id).unwrap().as_deref(),
+            Some("作画監督 山田太郎\n次回予告")
+        );
+        assert!(db.list_images_without_ocr(10).unwrap().is_empty());
+
+        // Searchable via both FTS5 (>=3 chars) and short LIKE (2 chars)
+        let fts_hits = db
+            .list_all_images(&ImageQuery {
+                search: Some("作画監督".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(fts_hits.len(), 1);
+        assert_eq!(fts_hits[0].id.0, id);
+
+        let short_hits = db
+            .list_all_images(&ImageQuery {
+                search: Some("予告".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(short_hits.len(), 1);
+
+        // Updating memo or title preserves OCR text in search_text
+        db.update_image_memo(id, "良いカット").unwrap();
+        db.update_image_title(id, "第1話 改").unwrap();
+        let after_update = db
+            .list_all_images(&ImageQuery {
+                search: Some("山田太郎".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(after_update.len(), 1);
+        assert_eq!(after_update[0].id.0, id);
     }
 }

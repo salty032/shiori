@@ -48,6 +48,13 @@ pub struct CaptureDoneEvent {
     pub image_path: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OcrDoneEvent {
+    pub image_id: i64,
+    pub text: String,
+}
+
 #[derive(Clone)]
 pub struct CaptureCoordinator {
     is_capturing: Arc<AtomicBool>,
@@ -449,7 +456,8 @@ impl CaptureCoordinator {
         let app_clone = app.clone();
         let notify_saved = settings.capture_notify;
 
-        let save_res = tauri::async_runtime::spawn_blocking(move || -> Result<(i64, PathBuf, PathBuf), String> {
+        let save_res = tauri::async_runtime::spawn_blocking(
+            move || -> Result<(i64, PathBuf, PathBuf, Vec<u8>, u32, u32), String> {
             let cropped_bgra = crop_bgra(&captured.bgra, captured.width, crop);
             if is_likely_black_frame(&cropped_bgra, crop.w, crop.h) {
                 let should_warn = coord_clone
@@ -544,7 +552,7 @@ impl CaptureCoordinator {
                     } else {
                         filepath.clone()
                     };
-                    Ok((id, filepath, tag_target))
+                    Ok((id, filepath, tag_target, final_bgra, final_w, final_h))
                 }
                 Err(err) => {
                     let _ = std::fs::remove_file(&filepath);
@@ -558,7 +566,7 @@ impl CaptureCoordinator {
         .await;
 
         match save_res {
-            Ok(Ok((id, filepath, tag_target))) => {
+            Ok(Ok((id, filepath, tag_target, ocr_bgra, ocr_w, ocr_h))) => {
                 let _ = app.emit(
                     "shiori://capture",
                     CaptureDoneEvent {
@@ -566,6 +574,35 @@ impl CaptureCoordinator {
                         image_path: filepath.to_string_lossy().to_string(),
                     },
                 );
+                let ocr_app = app.clone();
+                let ocr_db = db.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    match crate::win32::ocr::recognize_bgra(&ocr_bgra, ocr_w, ocr_h) {
+                        Ok(text) => {
+                            if let Err(err) = ocr_db.set_image_ocr(id, &text) {
+                                crate::system::diag_log::log_warn(&format!(
+                                    "[ocr] failed to store OCR for id={id}: {err}"
+                                ));
+                            } else {
+                                if !text.is_empty() {
+                                    crate::system::diag_log::log_info(&format!(
+                                        "[ocr] id={id} recognized {} chars",
+                                        text.chars().count()
+                                    ));
+                                }
+                                let _ = ocr_app.emit(
+                                    "shiori://ocr-done",
+                                    OcrDoneEvent { image_id: id, text },
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            crate::system::diag_log::log_warn(&format!(
+                                "[ocr] background OCR skipped for id={id}: {err}"
+                            ));
+                        }
+                    }
+                });
                 if let Some(state) = app.try_state::<crate::commands::AppState>() {
                     spawn_auto_tag(
                         app.clone(),

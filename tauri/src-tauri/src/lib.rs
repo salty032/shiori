@@ -108,6 +108,9 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::set_startup,
         commands::get_downloaded_update,
         commands::updater_quit_and_install,
+        commands::get_image_ocr,
+        commands::run_image_ocr,
+        commands::run_bulk_ocr,
     ])
 }
 

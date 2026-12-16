@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime};
 use chrono::Local;
 use rusqlite::Connection;
 
-use crate::db::normalize::{build_search_text, url_host, SEARCH_NORMALIZE_VERSION};
+use crate::db::normalize::{build_search_text_with_ocr, url_host, SEARCH_NORMALIZE_VERSION};
 
 /// Matches `app/src/main/db/db-maintenance.ts` (`SCHEMA_VERSION`).
 pub const SCHEMA_VERSION: i32 = 9;
@@ -183,6 +183,11 @@ fn apply_schema_and_backfill(conn: &Connection, schema_will_change: bool) -> Res
            data     TEXT NOT NULL,
            FOREIGN KEY (image_id) REFERENCES images(id) ON DELETE CASCADE
          );
+         CREATE TABLE IF NOT EXISTS image_ocr (
+           image_id INTEGER PRIMARY KEY,
+           text     TEXT NOT NULL,
+           FOREIGN KEY (image_id) REFERENCES images(id) ON DELETE CASCADE
+         );
          CREATE TABLE IF NOT EXISTS app_meta (
            key   TEXT PRIMARY KEY,
            value TEXT NOT NULL
@@ -271,16 +276,16 @@ fn apply_schema_and_backfill(conn: &Connection, schema_will_change: bool) -> Res
     }
 
     let pending_sql = if rebuild_all_search {
-        "SELECT id, title, memo FROM images"
+        "SELECT i.id, i.title, i.memo, o.text FROM images i LEFT JOIN image_ocr o ON o.image_id = i.id"
     } else {
-        "SELECT id, title, memo FROM images WHERE search_text IS NULL"
+        "SELECT i.id, i.title, i.memo, o.text FROM images i LEFT JOIN image_ocr o ON o.image_id = i.id WHERE i.search_text IS NULL"
     };
-    let pending: Vec<(i64, Option<String>, Option<String>)> = {
+    let pending: Vec<(i64, Option<String>, Option<String>, Option<String>)> = {
         let mut stmt = conn
             .prepare(pending_sql)
             .map_err(|e| format!("Failed to prepare search backfill query: {e}"))?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .map_err(|e| format!("Failed to query search backfill rows: {e}"))?;
         let mut items = Vec::new();
         for row in rows {
@@ -292,8 +297,8 @@ fn apply_schema_and_backfill(conn: &Connection, schema_will_change: bool) -> Res
     if !pending.is_empty() {
         let write_search = |c: &Connection| -> Result<(), rusqlite::Error> {
             let mut stmt = c.prepare("UPDATE images SET search_text = ? WHERE id = ?")?;
-            for (id, title, memo) in &pending {
-                let st = build_search_text(title.as_deref(), memo.as_deref());
+            for (id, title, memo, ocr) in &pending {
+                let st = build_search_text_with_ocr(title.as_deref(), memo.as_deref(), ocr.as_deref());
                 stmt.execute(rusqlite::params![st, id])?;
             }
             Ok(())

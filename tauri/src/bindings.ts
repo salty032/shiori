@@ -62,6 +62,9 @@ export const commands = {
 	setStartup: (enabled: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_startup", { enabled }, options),
 	getDownloadedUpdate: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("get_downloaded_update", undefined, options),
 	updaterQuitAndInstall: (options?: InvokeOptions) => __TAURI_INVOKE<null>("updater_quit_and_install", undefined, options),
+	getImageOcr: (imageId: number, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("get_image_ocr", { imageId }, options),
+	runImageOcr: (imageId: number, options?: InvokeOptions) => __TAURI_INVOKE<string>("run_image_ocr", { imageId }, options),
+	runBulkOcr: (options?: InvokeOptions) => __TAURI_INVOKE<BulkOcrResult>("run_bulk_ocr", undefined, options),
 };
 
 /** Built-in Tauri events */
@@ -135,6 +138,11 @@ export type BootInfo_Serialize = {
 	pendingNotices: PendingNotice[],
 	openSettingsOnBoot: boolean,
 	updatedToVersion: string | null,
+};
+
+export type BulkOcrResult = {
+	processed: number,
+	withText: number,
 };
 
 export type CaptureResize = "source" | "fhd" | "hd" | "screen";

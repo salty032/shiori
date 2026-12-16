@@ -201,6 +201,7 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
   const onTaggerError = tauriEventChannel<string>('shiori://tagger-error')
   const onTaggerRetagProgress = tauriEventChannel<{ current: number; total: number }>('shiori://tagger-retag-progress')
   const onTaggerRetagDone = tauriEventChannel<{ tagged: number; canceled: boolean }>('shiori://tagger-retag-done')
+  const onOcrDone = tauriEventChannel<{ imageId: number; text: string }>('shiori://ocr-done')
   let pendingOpenSettings = boot.openSettingsOnBoot
 
   // Bridge Tauri v2 native OS file drag-drop events into App.tsx's React useFileDrop handlers
@@ -434,6 +435,12 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
       await commands.updaterQuitAndInstall()
     },
     getDownloadedUpdate: () => commands.getDownloadedUpdate(),
+
+    // ── Windows 標準オフライン OCR ──
+    getImageOcr: (imageId: number) => commands.getImageOcr(imageId),
+    runImageOcr: (imageId: number) => commands.runImageOcr(imageId),
+    runBulkOcr: () => commands.runBulkOcr(),
+    onOcrDone,
 
     // ── Push チャンネル ──
     onAppNotice: notice.on,

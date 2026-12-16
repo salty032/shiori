@@ -63,6 +63,20 @@ pub fn build_search_text(title: Option<&str>, memo: Option<&str>) -> String {
     )
 }
 
+pub fn build_search_text_with_ocr(
+    title: Option<&str>,
+    memo: Option<&str>,
+    ocr: Option<&str>,
+) -> String {
+    let base = build_search_text(title, memo);
+    let norm_ocr = normalize_search_text(ocr.unwrap_or(""));
+    if norm_ocr.is_empty() {
+        base
+    } else {
+        format!("{base}\n{norm_ocr}")
+    }
+}
+
 /// Splits raw query on whitespace before normalization so multi-word queries match in any order.
 pub fn search_terms(raw: &str) -> Vec<String> {
     raw.split_whitespace()

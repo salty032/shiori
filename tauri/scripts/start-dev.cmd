@@ -11,7 +11,7 @@ cd /d "%~dp0.."
 echo [Shiori Dev] Dev 版を起動します...
 echo （終了するときはこのウィンドウを閉じるか、タスクトレイから終了してください）
 echo.
-call npm run tauri:dev
+call npx tauri dev --no-watch
 if errorlevel 1 (
     echo.
     echo [Shiori Dev] エラーで終了しました。上のメッセージを確認してください。
