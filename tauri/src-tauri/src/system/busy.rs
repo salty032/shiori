@@ -149,7 +149,7 @@ pub fn show_error_dialog(title: &str, body: &str) {
 
 #[cfg(not(windows))]
 pub fn show_error_dialog(title: &str, body: &str) {
-    eprintln!("[dialog:error] {title}: {body}");
+    crate::system::diag_log::log_error(&format!("[dialog:error] {title}: {body}"));
 }
 
 /// Native Win32 modal Yes/No confirmation dialog with **No/Cancel as the default button**

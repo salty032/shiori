@@ -114,7 +114,7 @@ pub fn sweep_orphan_thumbs_if_due(db: &ShioriDb) {
         }
     }
     if removed > 0 {
-        eprintln!("[sweep] removed {removed} orphan thumbnail(s)");
+        crate::system::diag_log::log_info(&format!("[sweep] removed {removed} orphan thumbnail(s)"));
     }
     let _ = std::fs::write(&marker, now_ms.to_string());
 }

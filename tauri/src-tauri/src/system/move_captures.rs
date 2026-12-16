@@ -134,10 +134,10 @@ where
             Ok(()) => copied.push(target.clone()),
             Err(err) => {
                 let conflict = err.kind() == ErrorKind::AlreadyExists;
-                eprintln!(
+                crate::system::diag_log::log_error(&format!(
                     "[move] copy failed, rolling back ({}): {err}",
                     target.from.display()
-                );
+                ));
                 for done in &copied {
                     let _ = std::fs::remove_file(&done.to);
                 }
@@ -157,7 +157,7 @@ where
 
     // Stage 2: Commit DB path updates in 1 transaction
     if let Err(err) = commit(&copied) {
-        eprintln!("[move] DB commit failed, rolling back: {err}");
+        crate::system::diag_log::log_error(&format!("[move] DB commit failed, rolling back: {err}"));
         for done in &copied {
             let _ = std::fs::remove_file(&done.to);
         }

@@ -71,7 +71,7 @@ pub fn run_export_images(
             (Some(image), Some(path)) => ready.push((image, path)),
             _ => {
                 missing += 1;
-                eprintln!("[images:export] source unavailable id={id}");
+                crate::system::diag_log::log_warn(&format!("[images:export] source unavailable id={id}"));
             }
         }
     }
@@ -173,7 +173,7 @@ pub fn run_export_images(
                         if run.is_canceled() {
                             break;
                         }
-                        eprintln!("[images:export] h264 transcode failed id={}: {err}", image.id.0);
+                        crate::system::diag_log::log_error(&format!("[images:export] h264 transcode failed id={}: {err}", image.id.0));
                         not_converted += 1;
                     }
                 }
@@ -189,7 +189,7 @@ pub fn run_export_images(
                     count += 1;
                 }
                 Err(err) => {
-                    eprintln!("[images:export] copy failed id={}: {err}", image.id.0);
+                    crate::system::diag_log::log_error(&format!("[images:export] copy failed id={}: {err}", image.id.0));
                     let _ = std::fs::remove_file(&out_path);
                     for path in &written {
                         let _ = std::fs::remove_file(path);

@@ -92,7 +92,7 @@ impl ExtensionBridge {
                         bridge.handle_timecode(&app, tc);
                     }
                     Ok(ExtensionMessage::PlayerUiMissing { host }) => {
-                        eprintln!("[ext-diag] player UI missing on host: {host}");
+                        crate::system::diag_log::log_info(&format!("[ext-diag] player UI missing on host: {host}"));
                     }
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,

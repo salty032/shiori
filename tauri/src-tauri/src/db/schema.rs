@@ -120,7 +120,7 @@ pub fn init_database(conn: &mut Connection, db_path: &Path) -> Result<InitDbRepo
         prune_backups(db_path, BACKUP_KEEP);
     } else if has_images_table && backup_is_due(db_path, BACKUP_INTERVAL) {
         if let Err(err) = backup_database(conn, db_path) {
-            eprintln!("[db] daily backup failed: {err}");
+            crate::system::diag_log::log_error(&format!("[db] daily backup failed: {err}"));
             report.backup_failed = true;
         } else {
             prune_backups(db_path, BACKUP_KEEP);

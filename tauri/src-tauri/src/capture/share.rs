@@ -497,7 +497,7 @@ pub fn run_share_export(
             .unwrap_or("file.png");
         let filename = unique_export_filename(&images_dir, base_name);
         if let Err(err) = std::fs::copy(&src, images_dir.join(&filename)) {
-            eprintln!("[share:export] copy failed {}: {err}", src.display());
+            crate::system::diag_log::log_error(&format!("[share:export] copy failed {}: {err}", src.display()));
             emit_progress(i + 1, &mut throttle);
             continue;
         }

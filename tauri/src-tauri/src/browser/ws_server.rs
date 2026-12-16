@@ -258,17 +258,17 @@ impl WsHub {
                         break;
                     }
                     Err(err) => {
-                        eprintln!("[WS] port {port} unavailable: {err}");
+                        crate::system::diag_log::log_warn(&format!("[WS] port {port} unavailable: {err}"));
                     }
                 }
             }
             let Some((listener, port)) = bound else {
-                eprintln!("[WS] failed to bind any candidate port ({WS_PORTS:?})");
+                crate::system::diag_log::log_error(&format!("[WS] failed to bind any candidate port ({WS_PORTS:?})"));
                 on_all_ports_busy();
                 return;
             };
             hub.active_port.store(port, Ordering::Relaxed);
-            eprintln!("[WS] listening on 127.0.0.1:{port}");
+            crate::system::diag_log::log_info(&format!("[WS] listening on 127.0.0.1:{port}"));
 
             let mut shutdown_rx = hub.shutdown_tx.subscribe();
             loop {
@@ -350,7 +350,7 @@ async fn handle_connection(mut stream: TcpStream, hub: WsHub) {
             if hub_check.is_allowed_origin(origin) {
                 Ok(resp)
             } else {
-                eprintln!("[WS] rejected connection with origin: {:?}", origin);
+                crate::system::diag_log::log_warn(&format!("[WS] rejected connection with origin: {:?}", origin));
                 let mut err = ErrorResponse::new(Some("Forbidden".to_string()));
                 *err.status_mut() = StatusCode::FORBIDDEN;
                 Err(err)

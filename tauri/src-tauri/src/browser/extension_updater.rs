@@ -139,7 +139,7 @@ pub fn check_extension_update(paths: &AppPaths) -> Option<String> {
     };
     if needs_copy {
         if let Err(err) = copy_extension_update(&bundled, &installed) {
-            eprintln!("[ext-update] sync failed (non-fatal): {err}");
+            crate::system::diag_log::log_warn(&format!("[ext-update] sync failed (non-fatal): {err}"));
         }
     }
     Some(bundled_ver)

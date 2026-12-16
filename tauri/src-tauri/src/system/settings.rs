@@ -207,7 +207,7 @@ fn load_from_disk(path: &Path) -> (Settings, bool, Option<SettingsLoadProblem>) 
     let bytes = match read_bytes_with_retry(path) {
         Ok(b) => b,
         Err(err) => {
-            eprintln!("[settings] could not read settings.json, leaving untouched: {err}");
+            crate::system::diag_log::log_error(&format!("[settings] could not read settings.json, leaving untouched: {err}"));
             return (
                 default_with_extension_id(),
                 true,
@@ -224,7 +224,7 @@ fn load_from_disk(path: &Path) -> (Settings, bool, Option<SettingsLoadProblem>) 
     match parsed {
         Some(val) => (normalize_settings_value(&val), false, None),
         None => {
-            eprintln!("[settings] settings.json is corrupt, preserving backup");
+            crate::system::diag_log::log_error("[settings] settings.json is corrupt, preserving backup");
             let ts = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis())

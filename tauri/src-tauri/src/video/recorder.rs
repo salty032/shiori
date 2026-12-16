@@ -15,7 +15,7 @@ use crate::capture::thumb::{extract_video_thumb, thumb_path_for};
 use crate::commands::AppState;
 use crate::db::ShioriDb;
 use crate::system::busy::BusyTaskKind;
-use crate::system::diag_log::log_info;
+use crate::system::diag_log::{log_error, log_info, log_warn};
 use crate::system::settings::SettingsStore;
 use crate::system::tray::set_tray_recording;
 use crate::types::Lang;
@@ -360,7 +360,7 @@ impl VideoRecorder {
                             if list.len() >= MAX_SOURCE_FRAMES {
                                 if !cap_logged {
                                     cap_logged = true;
-                                    eprintln!("[frame-feed] source frame reports hit the cap ({MAX_SOURCE_FRAMES})");
+                                    log_warn(&format!("[frame-feed] source frame reports hit the cap ({MAX_SOURCE_FRAMES})"));
                                 }
                                 continue;
                             }
@@ -534,7 +534,7 @@ impl VideoRecorder {
         }
 
         if display_ambiguous.load(Ordering::SeqCst) {
-            eprintln!("[clip] recording display could not be identified among multiple screens");
+            log_warn("[clip] recording display could not be identified among multiple screens");
             bridge.send_watching_notice(
                 &app,
                 "warning",
@@ -638,7 +638,7 @@ impl VideoRecorder {
         let wgc_res = match tokio::time::timeout(watchdog_timeout, wgc_handle).await {
             Ok(res) => res,
             Err(_) => {
-                eprintln!("[clip] watchdog: recording exceeded maxSeconds + 30s, forcing reset");
+                log_error("[clip] watchdog: recording exceeded maxSeconds + 30s, forcing reset");
                 max_timer.abort();
                 audio_warn_task.abort();
                 stop_flag.store(true, Ordering::SeqCst);
@@ -693,7 +693,7 @@ impl VideoRecorder {
         let wgc = match wgc_res {
             Ok(Ok(r)) if !r.drawn_at.is_empty() && r.video_path.is_file() => r,
             Ok(Err(err)) => {
-                eprintln!("[clip] WGC recording error: {err}");
+                log_error(&format!("[clip] WGC recording error: {err}"));
                 let _ = std::fs::remove_file(&temp_video);
                 let _ = std::fs::remove_file(&temp_pcm);
                 bridge.send_watching_notice(
@@ -770,7 +770,7 @@ impl VideoRecorder {
                     ) {
                         Ok(()) => true,
                         Err(err) => {
-                            eprintln!("[clip] audio mux failed (falling back to video-only): {err}");
+                            log_warn(&format!("[clip] audio mux failed (falling back to video-only): {err}"));
                             false
                         }
                     }
@@ -947,7 +947,7 @@ impl VideoRecorder {
                 }
             }
             Ok(Err(err)) => {
-                eprintln!("[clip] save failed: {err}");
+                log_error(&format!("[clip] save failed: {err}"));
                 bridge.send_watching_notice(
                     &app,
                     "error",
@@ -959,7 +959,7 @@ impl VideoRecorder {
                 );
             }
             Err(err) => {
-                eprintln!("[clip] finalize task failed: {err}");
+                log_error(&format!("[clip] finalize task failed: {err}"));
             }
         }
     }
@@ -1214,10 +1214,10 @@ pub async fn recheck_marked_clips(
     if targets.is_empty() {
         return;
     }
-    eprintln!(
+    log_info(&format!(
         "[frame-recheck] {} marked clip(s), re-checking against the files",
         targets.len()
-    );
+    ));
     for target in targets {
         while recorder.is_in_progress() {
             tokio::time::sleep(Duration::from_millis(RECHECK_YIELD_MS)).await;
@@ -1261,10 +1261,10 @@ pub async fn recheck_marked_clips(
         .await
         .unwrap_or(false);
         if saved {
-            eprintln!(
+            log_info(&format!(
                 "[frame-recheck] image {}: restored ({usable} usable, {misaligned} misaligned)",
                 target.image_id
-            );
+            ));
             let _ = app.emit(
                 "shiori://frames-verified",
                 FramesVerifiedEvent {

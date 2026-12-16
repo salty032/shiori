@@ -98,7 +98,7 @@ impl HotkeyRegistry {
         match self.register_capture(app, hotkey, lang) {
             Ok(()) => self.capture_notify.on_success(),
             Err(err) => {
-                eprintln!("[hotkey] {err}");
+                crate::system::diag_log::log_warn(&format!("[hotkey] {err}"));
                 if self.capture_notify.on_failure() {
                     emit_or_queue_notice(app, "error", &err, true);
                 }
@@ -110,7 +110,7 @@ impl HotkeyRegistry {
         match self.register_clip(app, hotkey, lang) {
             Ok(()) => self.clip_notify.on_success(),
             Err(err) => {
-                eprintln!("[hotkey] {err}");
+                crate::system::diag_log::log_warn(&format!("[hotkey] {err}"));
                 if self.clip_notify.on_failure() {
                     emit_or_queue_notice(app, "error", &err, true);
                 }
@@ -149,7 +149,7 @@ impl HotkeyRegistry {
                 }
             }
         }) {
-            eprintln!("[hotkey] capture register failed ({normalized_hotkey}): {err}");
+            crate::system::diag_log::log_warn(&format!("[hotkey] capture register failed ({normalized_hotkey}): {err}"));
             return Err(capture_register_err(lang, normalized_hotkey));
         }
 
@@ -226,7 +226,7 @@ impl HotkeyRegistry {
                 }
             }
         }) {
-            eprintln!("[hotkey] clip register failed ({normalized_hotkey}): {err}");
+            crate::system::diag_log::log_warn(&format!("[hotkey] clip register failed ({normalized_hotkey}): {err}"));
             return Err(clip_register_err(lang, normalized_hotkey));
         }
 

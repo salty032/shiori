@@ -794,7 +794,7 @@ pub fn run_wgc_recording(
         return Err(err);
     }
     if let Err(e) = stop_res {
-        eprintln!("[wgc] capture stop note: {e}");
+        crate::system::diag_log::log_warn(&format!("[wgc] capture stop note: {e}"));
     }
 
     let dropped = dropped_queue_full.load(Ordering::Relaxed);

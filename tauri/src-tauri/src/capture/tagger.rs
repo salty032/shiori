@@ -355,10 +355,10 @@ impl TaggerService {
                 }
                 return Ok(());
             }
-            eprintln!(
+            crate::system::diag_log::log_warn(&format!(
                 "[tagger] cached file failed hash check, re-downloading: {}",
                 dest.display()
-            );
+            ));
             if let Ok(mut set) = self.inner.verified_paths.lock() {
                 set.remove(dest);
             }
@@ -557,7 +557,7 @@ pub fn spawn_auto_tag(
                     }
                     Ok(false) => {}
                     Err(err) => {
-                        eprintln!("[tagger] add_tags_for_image failed id={image_id}: {err}");
+                        crate::system::diag_log::log_error(&format!("[tagger] add_tags_for_image failed id={image_id}: {err}"));
                         if report_error {
                             let _ = app.emit("shiori://tagger-error", err);
                         }
@@ -565,7 +565,7 @@ pub fn spawn_auto_tag(
                 }
             }
             Err(err) => {
-                eprintln!("[tagger] runTagger failed id={image_id}: {err}");
+                crate::system::diag_log::log_error(&format!("[tagger] runTagger failed id={image_id}: {err}"));
                 if report_error {
                     let _ = app.emit("shiori://tagger-error", err);
                 }
@@ -657,17 +657,17 @@ pub async fn run_retag_all(
                     .map_err(|e| format!("DB task failed: {e}"))
                     .and_then(|r| r);
                     if let Err(err) = write_res {
-                        eprintln!("[tagger] retagAll db write failed id={id}: {err}");
+                        crate::system::diag_log::log_error(&format!("[tagger] retagAll db write failed id={id}: {err}"));
                     } else {
                         tagged += 1;
                     }
                 }
                 Err(err) => {
-                    eprintln!("[tagger] retagAll skip id={id}: {err}");
+                    crate::system::diag_log::log_warn(&format!("[tagger] retagAll skip id={id}: {err}"));
                 }
             }
         } else {
-            eprintln!("[tagger] retagAll skip id={id}: path not resolvable");
+            crate::system::diag_log::log_warn(&format!("[tagger] retagAll skip id={id}: path not resolvable"));
         }
 
         if throttle.should_send(idx + 1) {

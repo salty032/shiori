@@ -244,7 +244,7 @@ fn remove_owned_media_file(db: &ShioriDb, candidate: &Path, allowed_bases: &[Pat
     }
     if let Err(err) = std::fs::remove_file(&safe) {
         if err.kind() != std::io::ErrorKind::NotFound {
-            eprintln!("[delete] failed to unlink {}: {err}", safe.display());
+            crate::system::diag_log::log_warn(&format!("[delete] failed to unlink {}: {err}", safe.display()));
         }
     }
 }

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, v2/tauri]
   pull_request:
 
 jobs:
@@ -41,3 +41,48 @@ jobs:
       # ズレは verify の typecheck が拾うが、Vite 設定やエントリの破損は実際にビルドしないと
       # 分からず、放置すると pages.yml のデプロイで初めて落ちる。ここで一緒に潰す。
       - run: npm run web:build
+
+  verify-tauri:
+    # Tauri v2 + Rust バックエンドの全単体テスト・実ファイル E2E・TS/Rust 差分チェックを回す。
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            app/package-lock.json
+            tauri/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tauri/src-tauri
+
+      # app/ の依存と ffmpeg.exe のみ取得する（Electron ネイティブ rebuild は不要）。
+      - name: Install app dependencies & fetch ffmpeg for E2E/parity tests
+        working-directory: app
+        run: |
+          npm ci --ignore-scripts
+          node scripts/fetch-ffmpeg.mjs
+
+      - name: Install tauri frontend dependencies
+        working-directory: tauri
+        run: npm ci
+
+      - name: Build Tauri frontend & stage VC++ CRT DLLs
+        working-directory: tauri
+        run: npm run build
+
+      - name: Run Rust unit & real-file M4 E2E tests
+        working-directory: tauri
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build parity_probe & run Electron TS vs Tauri Rust differential parity suite
+        working-directory: tauri
+        run: |
+          cargo build --manifest-path src-tauri/Cargo.toml --features parity-probe --bin parity_probe
+          npm run test:parity

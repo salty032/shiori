@@ -287,11 +287,11 @@ impl CaptureCoordinator {
                 if !gdi_looks_black {
                     return Ok(bmp);
                 }
-                eprintln!("[capture] GDI looked black, falling back to WGC");
+                crate::system::diag_log::log_warn("[capture] GDI looked black, falling back to WGC");
                 return match capture_display_wgc(&dev_name) {
                     Ok(wgc_bmp) => Ok(wgc_bmp),
                     Err(err) => {
-                        eprintln!("[capture] WGC fallback failed ({err}), keeping GDI bitmap");
+                        crate::system::diag_log::log_warn(&format!("[capture] WGC fallback failed ({err}), keeping GDI bitmap"));
                         Ok(bmp)
                     }
                 };
@@ -431,14 +431,14 @@ impl CaptureCoordinator {
                 thumb_str.as_deref(),
             ) {
                 Ok(id) => {
-                    eprintln!(
+                    crate::system::diag_log::log_info(&format!(
                         "[capture] saved id={id} {}x{} total={}ms (png={}ms, thumb={}ms)",
                         final_w,
                         final_h,
                         started_at.elapsed().as_millis(),
                         png_ms,
                         thumb_ms
-                    );
+                    ));
                     let tag_target = if thumb_ok {
                         thumb_path
                     } else {
@@ -487,7 +487,7 @@ impl CaptureCoordinator {
                 }
             }
             Ok(Err(err)) => {
-                eprintln!("[capture] save failed: {err}");
+                crate::system::diag_log::log_error(&format!("[capture] save failed: {err}"));
                 bridge.send_watching_notice(
                     &app,
                     "error",
@@ -499,7 +499,7 @@ impl CaptureCoordinator {
                 );
             }
             Err(err) => {
-                eprintln!("[capture] worker panicked: {err}");
+                crate::system::diag_log::log_error(&format!("[capture] worker panicked: {err}"));
                 bridge.send_watching_notice(
                     &app,
                     "error",
