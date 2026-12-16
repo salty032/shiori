@@ -249,6 +249,35 @@ pub fn run_wgc_recording(
         .take()
         .ok_or_else(|| "Failed to open ffmpeg stdin".to_string())?;
 
+    // Drain ffmpeg's stderr on a background thread so the ~4 KB Windows pipe buffer can never fill
+    // and deadlock ffmpeg -> stdin -> WGC frame callback during long or warning-heavy recordings.
+    let stderr_tail = child.stderr.take().map(|stderr| {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut reader = stderr;
+            let mut buf = [0u8; 4096];
+            let mut tail = Vec::<u8>::new();
+            const MAX_TAIL: usize = 8192;
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        tail.extend_from_slice(&buf[..n]);
+                        if tail.len() > MAX_TAIL * 2 {
+                            let drop_n = tail.len() - MAX_TAIL;
+                            tail.drain(..drop_n);
+                        }
+                    }
+                }
+            }
+            if tail.len() > MAX_TAIL {
+                let drop_n = tail.len() - MAX_TAIL;
+                tail.drain(..drop_n);
+            }
+            String::from_utf8_lossy(&tail).into_owned()
+        })
+    });
+
     let shared_drawn = Arc::new(Mutex::new(Vec::<f64>::new()));
 
     struct RecordFlags {
@@ -426,8 +455,17 @@ pub fn run_wgc_recording(
         },
     );
 
-    let control = RecordHandler::start_free_threaded(settings)
-        .map_err(|e| format!("WGC recording failed to start: {e}"))?;
+    let control = match RecordHandler::start_free_threaded(settings) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stderr_tail {
+                let _ = h.join();
+            }
+            return Err(format!("WGC recording failed to start: {e}"));
+        }
+    };
 
     while !stop_watch.load(Ordering::Relaxed) && !control.is_finished() {
         // Active deadline check for static screens where no WGC frame arrives before deadline
@@ -450,7 +488,17 @@ pub fn run_wgc_recording(
     }
 
     let stop_res = control.stop();
-    wait_ffmpeg_child(child)?;
+    let wait_res = wait_ffmpeg_child(child);
+    let stderr_text = stderr_tail
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if let Err(err) = wait_res {
+        let trimmed = stderr_text.trim();
+        if !trimmed.is_empty() {
+            return Err(format!("{err}: {trimmed}"));
+        }
+        return Err(err);
+    }
     if let Err(e) = stop_res {
         eprintln!("[wgc] capture stop note: {e}");
     }

@@ -526,10 +526,6 @@ pub fn spawn_auto_tag(
 
         match res {
             Ok(tags) => {
-                // Skip silently if image was deleted before tagging finished
-                if !matches!(db.get_image(image_id), Ok(Some(_))) {
-                    return;
-                }
                 let image_tags: Vec<ImageTag> = tags
                     .into_iter()
                     .map(|t| ImageTag {
@@ -537,19 +533,36 @@ pub fn spawn_auto_tag(
                         source: ImageTagSource::Ai,
                     })
                     .collect();
-                if let Err(err) = db.add_tags_for_image(image_id, &image_tags) {
-                    eprintln!("[tagger] add_tags_for_image failed id={image_id}: {err}");
-                    if report_error {
-                        let _ = app.emit("shiori://tagger-error", err);
+                let db_write = db.clone();
+                let write_res = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+                    // Skip silently if image was deleted before tagging finished
+                    if !matches!(db_write.get_image(image_id), Ok(Some(_))) {
+                        return Ok(false);
                     }
-                    return;
+                    db_write.add_tags_for_image(image_id, &image_tags)?;
+                    Ok(true)
+                })
+                .await
+                .map_err(|e| format!("DB task failed: {e}"))
+                .and_then(|r| r);
+
+                match write_res {
+                    Ok(true) => {
+                        let _ = app.emit(
+                            "shiori://tagger-done",
+                            TaggerDoneEvent {
+                                image_id: JsInt(image_id),
+                            },
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        eprintln!("[tagger] add_tags_for_image failed id={image_id}: {err}");
+                        if report_error {
+                            let _ = app.emit("shiori://tagger-error", err);
+                        }
+                    }
                 }
-                let _ = app.emit(
-                    "shiori://tagger-done",
-                    TaggerDoneEvent {
-                        image_id: JsInt(image_id),
-                    },
-                );
             }
             Err(err) => {
                 eprintln!("[tagger] runTagger failed id={image_id}: {err}");
@@ -575,7 +588,10 @@ pub async fn run_retag_all(
         return;
     };
 
-    let targets = db.list_images_for_retag().unwrap_or_default();
+    let db_list = db.clone();
+    let targets = tokio::task::spawn_blocking(move || db_list.list_images_for_retag().unwrap_or_default())
+        .await
+        .unwrap_or_default();
     let total = targets.len();
     let _ = app.emit(
         "shiori://tagger-retag-progress",
@@ -586,22 +602,44 @@ pub async fn run_retag_all(
     );
 
     let allowed_bases = db.paths.allowed_media_bases(&settings_store.get());
+    let canonical_bases = db.paths.canonicalize_allowed_bases(&allowed_bases);
     let mut throttle = ProgressThrottle::new(total);
     let mut tagged: i32 = 0;
+
+    let is_image_file = |p: &Path| -> bool {
+        matches!(
+            p.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .as_deref(),
+            Some("png" | "jpg" | "jpeg" | "webp" | "gif")
+        )
+    };
 
     for (idx, (id, filepath, thumb_path)) in targets.into_iter().enumerate() {
         if run.is_canceled() {
             break;
         }
-        // Prefer thumbnail (matching capture/import autoTag input) and fall back to original filepath
-        let src_str = thumb_path
+        // Prefer thumbnail when present on disk; fall back to original filepath ONLY for images
+        // (never feed a .webm/.mp4 directly to image::open when a video's thumbnail is missing).
+        let resolved = thumb_path
             .as_deref()
             .filter(|s| !s.is_empty())
-            .unwrap_or(filepath.as_str());
-        if let Some(resolved) = db
-            .paths
-            .resolve_safe_media_path(Path::new(src_str), &allowed_bases)
-        {
+            .and_then(|tp| {
+                db.paths
+                    .resolve_safe_media_path_canonical(Path::new(tp), &canonical_bases)
+            })
+            .or_else(|| {
+                let fp = Path::new(filepath.as_str());
+                if is_image_file(fp) {
+                    db.paths
+                        .resolve_safe_media_path_canonical(fp, &canonical_bases)
+                } else {
+                    None
+                }
+            });
+
+        if let Some(resolved) = resolved {
             match tagger.run_tagger(&resolved).await {
                 Ok(tags) => {
                     let image_tags: Vec<ImageTag> = tags
@@ -611,7 +649,14 @@ pub async fn run_retag_all(
                             source: ImageTagSource::Ai,
                         })
                         .collect();
-                    if let Err(err) = db.add_tags_for_image(id, &image_tags) {
+                    let db_write = db.clone();
+                    let write_res = tokio::task::spawn_blocking(move || {
+                        db_write.add_tags_for_image(id, &image_tags)
+                    })
+                    .await
+                    .map_err(|e| format!("DB task failed: {e}"))
+                    .and_then(|r| r);
+                    if let Err(err) = write_res {
                         eprintln!("[tagger] retagAll db write failed id={id}: {err}");
                     } else {
                         tagged += 1;

@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::mpsc;
 
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -38,7 +37,7 @@ use crate::types::{
 };
 use crate::video::recorder::VideoRecorder;
 use crate::video::trim::{build_timeline_strip_base64, TrimCoordinator};
-use crate::win32::drag::{open_external_url, run_win32_file_drag, stage_drag_files};
+use crate::win32::drag::{open_external_url, reveal_in_explorer, run_win32_file_drag, stage_drag_files};
 
 const MAX_BULK_IDS: usize = 1000;
 
@@ -425,15 +424,13 @@ pub fn get_extension_path(state: State<'_, AppState>) -> String {
 }
 
 #[tauri::command]
-pub fn show_extension_folder(state: State<'_, AppState>) -> Result<(), String> {
+pub async fn show_extension_folder(state: State<'_, AppState>) -> Result<(), String> {
     let ext_dir = installed_extension_path(&state.db.paths);
     let manifest = ext_dir.join("manifest.json");
     let target = if manifest.is_file() { manifest } else { ext_dir };
-    Command::new("explorer.exe")
-        .arg(format!("/select,{}", target.to_string_lossy()))
-        .spawn()
-        .map_err(|e| format!("エクスプローラー起動失敗: {e}"))?;
-    Ok(())
+    tauri::async_runtime::spawn_blocking(move || reveal_in_explorer(&target))
+        .await
+        .map_err(|e| format!("エクスプローラー起動失敗: {e}"))?
 }
 
 #[tauri::command]
@@ -478,19 +475,20 @@ pub async fn get_clip_frames(
 }
 
 #[tauri::command]
-pub fn show_in_folder(state: State<'_, AppState>, image_id: JsInt) -> Result<(), String> {
+pub async fn show_in_folder(state: State<'_, AppState>, image_id: JsInt) -> Result<(), String> {
     if image_id.0 <= 0 {
         return Ok(());
     }
-    let bases = state.db.paths.allowed_media_bases(&state.settings.get());
-    let Some(path) = state.db.resolve_media_path(image_id.0, "media", &bases) else {
-        return Ok(());
-    };
-    Command::new("explorer.exe")
-        .arg(format!("/select,{}", path.to_string_lossy()))
-        .spawn()
-        .map_err(|e| format!("エクスプローラー起動失敗: {e}"))?;
-    Ok(())
+    let db = state.db.clone();
+    let bases = db.paths.allowed_media_bases(&state.settings.get());
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(path) = db.resolve_media_path(image_id.0, "media", &bases) else {
+            return Ok(());
+        };
+        reveal_in_explorer(&path)
+    })
+    .await
+    .map_err(|e| format!("エクスプローラー起動失敗: {e}"))?
 }
 
 #[tauri::command]
@@ -521,10 +519,10 @@ pub async fn start_image_drag(
 
     let temp_dir = staged.temp_dir;
     let files = staged.files;
-    let preview = staged.preview_image;
+    let preview = staged.preview_bitmap;
     let (tx, rx) = mpsc::channel::<Result<(), String>>();
     app.run_on_main_thread(move || {
-        let _ = tx.send(run_win32_file_drag(&temp_dir, &files, preview.as_deref()));
+        let _ = tx.send(run_win32_file_drag(&temp_dir, &files, preview.as_ref()));
     })
     .map_err(|e| format!("Failed to dispatch drag to main thread: {e}"))?;
 
@@ -566,8 +564,8 @@ pub async fn trim_video(
     app: AppHandle,
     state: State<'_, AppState>,
     image_id: JsInt,
-    in_sec: f64,
-    out_sec: f64,
+    in_sec: Option<f64>,
+    out_sec: Option<f64>,
     remove_audio: bool,
 ) -> Result<TrimVideoResult, String> {
     let trim = state.trim.clone();
@@ -585,8 +583,8 @@ pub async fn trim_video(
             busy,
             tagger,
             image_id.0,
-            in_sec,
-            out_sec,
+            in_sec.unwrap_or(f64::NAN),
+            out_sec.unwrap_or(f64::NAN),
             remove_audio,
         )
         .await)
@@ -776,6 +774,7 @@ pub fn tagger_is_downloaded(state: State<'_, AppState>) -> bool {
 
 #[tauri::command]
 pub async fn tagger_delete(state: State<'_, AppState>) -> Result<TaggerDeleteResult, String> {
+    state.retag_task.cancel();
     state.tagger.delete_model().await;
     let db = state.db.clone();
     let removed_tags = tauri::async_runtime::spawn_blocking(move || db.delete_all_ai_tags())

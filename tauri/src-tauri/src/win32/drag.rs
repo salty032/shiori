@@ -10,12 +10,50 @@ pub const MAX_DRAG_FILES: usize = 50;
 pub const MAX_DRAG_BYTES: u64 = 100 * 1024 * 1024;
 const DRAG_PREVIEW_HEIGHT: u32 = 96;
 
+/// Pre-decoded, resized premultiplied-BGRA drag preview prepared off the main UI thread.
+pub struct DragPreviewBitmap {
+    pub width: u32,
+    pub height: u32,
+    pub premul_bgra: Vec<u8>,
+}
+
 pub struct StagedDrag {
     pub temp_dir: PathBuf,
     pub files: Vec<PathBuf>,
-    pub preview_image: Option<PathBuf>,
+    pub preview_bitmap: Option<DragPreviewBitmap>,
     pub requested: i32,
     pub copied: i32,
+}
+
+fn build_drag_preview_bitmap(preview: &Path) -> Option<DragPreviewBitmap> {
+    use image::imageops::FilterType;
+    let img = image::open(preview).ok()?;
+    let (orig_w, orig_h) = (img.width(), img.height());
+    if orig_w == 0 || orig_h == 0 {
+        return None;
+    }
+    let target_h = DRAG_PREVIEW_HEIGHT.min(orig_h).max(16);
+    let target_w = ((u64::from(orig_w) * u64::from(target_h)) / u64::from(orig_h))
+        .clamp(16, 256) as u32;
+    let resized = img
+        .resize_exact(target_w, target_h, FilterType::Triangle)
+        .to_rgba8();
+    let pixel_count = (target_w as usize) * (target_h as usize);
+    let mut premul_bgra = vec![0u8; pixel_count * 4];
+    let src = resized.as_raw();
+    for i in 0..pixel_count {
+        let base = i * 4;
+        let a = u16::from(src[base + 3]);
+        premul_bgra[base] = ((u16::from(src[base + 2]) * a) / 255) as u8;
+        premul_bgra[base + 1] = ((u16::from(src[base + 1]) * a) / 255) as u8;
+        premul_bgra[base + 2] = ((u16::from(src[base]) * a) / 255) as u8;
+        premul_bgra[base + 3] = a as u8;
+    }
+    Some(DragPreviewBitmap {
+        width: target_w,
+        height: target_h,
+        premul_bgra,
+    })
 }
 
 pub fn drag_temp_dir() -> PathBuf {
@@ -129,23 +167,38 @@ pub fn stage_drag_files(
         .collect();
     let requested = unique_ids.len().min(i32::MAX as usize) as i32;
 
-    let temp_dir = drag_temp_dir();
+    let root_temp = drag_temp_dir();
     if unique_ids.is_empty() {
         return Ok(StagedDrag {
-            temp_dir,
+            temp_dir: root_temp,
             files: Vec::new(),
-            preview_image: None,
+            preview_bitmap: None,
             requested: 0,
             copied: 0,
         });
     }
 
-    let _ = std::fs::remove_dir_all(&temp_dir);
+    // Best-effort cleanup of older drag batches (unlocked subfolders/files only, never deleting
+    // files still held open by a drop target from the previous drag).
+    if let Ok(entries) = std::fs::read_dir(&root_temp) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(&p);
+            } else {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+
+    // Stage each drag in its own subfolder so filenames never collide with locked stale files.
+    let temp_dir = root_temp.join(uuid::Uuid::new_v4().simple().to_string());
     std::fs::create_dir_all(&temp_dir)
         .map_err(|e| format!("Failed to prepare drag temp dir: {e}"))?;
 
+    let canonical_bases = db.paths.canonicalize_allowed_bases(allowed_bases);
     let mut files = Vec::new();
-    let mut preview_image: Option<PathBuf> = None;
+    let mut preview_path: Option<PathBuf> = None;
     let mut used_names = HashSet::new();
     let mut total_bytes: u64 = 0;
 
@@ -153,7 +206,10 @@ pub fn stage_drag_files(
         let Ok(Some(image)) = db.get_image(id) else {
             continue;
         };
-        let Some(src) = db.resolve_media_path(id, "media", allowed_bases) else {
+        let Some(src) = db
+            .paths
+            .resolve_safe_media_path_canonical(Path::new(&image.filepath), &canonical_bases)
+        else {
             continue;
         };
         let Ok(meta) = std::fs::metadata(&src) else {
@@ -167,17 +223,27 @@ pub fn stage_drag_files(
         if std::fs::copy(&src, &dest).is_ok() {
             total_bytes = total_bytes.saturating_add(size);
             files.push(dest);
-            if preview_image.is_none() {
-                preview_image = db.resolve_media_path(id, "thumb", allowed_bases);
+            if preview_path.is_none() {
+                preview_path = image
+                    .thumb_path
+                    .as_deref()
+                    .and_then(|tp| {
+                        db.paths
+                            .resolve_safe_media_path_canonical(Path::new(tp), &canonical_bases)
+                    })
+                    .or_else(|| Some(src.clone()));
             }
         }
     }
+
+    // Decode and resize preview off the main UI thread so run_win32_file_drag starts instantly.
+    let preview_bitmap = preview_path.as_deref().and_then(build_drag_preview_bitmap);
 
     let copied = files.len().min(i32::MAX as usize) as i32;
     Ok(StagedDrag {
         temp_dir,
         files,
-        preview_image,
+        preview_bitmap,
         requested,
         copied,
     })
@@ -233,11 +299,13 @@ pub fn open_external_url(_url: &str) -> Result<(), String> {
     Err("open_external_url is only supported on Windows".to_string())
 }
 
-/// Decodes a preview thumbnail and attaches it to `data_object` via `IDragSourceHelper`
+/// Attaches a pre-decoded preview bitmap to `data_object` via `IDragSourceHelper`
 /// so the user sees a 96px-tall preview image next to the cursor while dragging.
 #[cfg(windows)]
-unsafe fn attach_drag_preview(data_object: &windows::Win32::System::Com::IDataObject, preview: &Path) {
-    use image::imageops::FilterType;
+unsafe fn attach_drag_preview(
+    data_object: &windows::Win32::System::Com::IDataObject,
+    preview: &DragPreviewBitmap,
+) {
     use windows::Win32::Foundation::{COLORREF, POINT, SIZE};
     use windows::Win32::Graphics::Gdi::{
         CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
@@ -246,19 +314,12 @@ unsafe fn attach_drag_preview(data_object: &windows::Win32::System::Com::IDataOb
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::{CLSID_DragDropHelper, IDragSourceHelper, SHDRAGIMAGE};
 
-    let Ok(img) = image::open(preview) else {
-        return;
-    };
-    let (orig_w, orig_h) = (img.width(), img.height());
-    if orig_w == 0 || orig_h == 0 {
+    let target_w = preview.width;
+    let target_h = preview.height;
+    let expected_len = (target_w as usize) * (target_h as usize) * 4;
+    if target_w == 0 || target_h == 0 || preview.premul_bgra.len() != expected_len {
         return;
     }
-    let target_h = DRAG_PREVIEW_HEIGHT.min(orig_h).max(16);
-    let target_w = ((u64::from(orig_w) * u64::from(target_h)) / u64::from(orig_h))
-        .clamp(16, 256) as u32;
-    let resized = img
-        .resize_exact(target_w, target_h, FilterType::Triangle)
-        .to_rgba8();
 
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -283,18 +344,8 @@ unsafe fn attach_drag_preview(data_object: &windows::Win32::System::Com::IDataOb
         return;
     }
 
-    let pixel_count = (target_w as usize) * (target_h as usize);
-    let dst = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, pixel_count * 4);
-    let src = resized.as_raw();
-    for i in 0..pixel_count {
-        let base = i * 4;
-        // RGBA -> premultiplied BGRA
-        let a = u16::from(src[base + 3]);
-        dst[base] = ((u16::from(src[base + 2]) * a) / 255) as u8;
-        dst[base + 1] = ((u16::from(src[base + 1]) * a) / 255) as u8;
-        dst[base + 2] = ((u16::from(src[base]) * a) / 255) as u8;
-        dst[base + 3] = a as u8;
-    }
+    let dst = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, expected_len);
+    dst.copy_from_slice(&preview.premul_bgra);
 
     let Ok(helper): Result<IDragSourceHelper, _> =
         CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER)
@@ -328,7 +379,7 @@ unsafe fn attach_drag_preview(data_object: &windows::Win32::System::Com::IDataOb
 pub fn run_win32_file_drag(
     temp_dir: &Path,
     files: &[PathBuf],
-    preview_image: Option<&Path>,
+    preview_bitmap: Option<&DragPreviewBitmap>,
 ) -> Result<(), String> {
     use windows::Win32::Foundation::{
         DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, S_OK,
@@ -428,7 +479,7 @@ pub fn run_win32_file_drag(
             SHCreateDataObject(Some(parent_pidl as *const ITEMIDLIST), Some(&child_pidls), None)
                 .map_err(|e| format!("SHCreateDataObject failed: {e}"))?;
 
-        if let Some(preview) = preview_image {
+        if let Some(preview) = preview_bitmap {
             attach_drag_preview(&data_object, preview);
         }
 
@@ -452,9 +503,68 @@ pub fn run_win32_file_drag(
 pub fn run_win32_file_drag(
     _temp_dir: &Path,
     _files: &[PathBuf],
-    _preview_image: Option<&Path>,
+    _preview_bitmap: Option<&DragPreviewBitmap>,
 ) -> Result<(), String> {
     Err("Native Win32 drag-and-drop is only supported on Windows".to_string())
+}
+
+/// Reveals a file or directory in Windows Explorer via `SHOpenFolderAndSelectItems`, which handles
+/// spaces, commas, and Unicode paths reliably and reuses an already-open Explorer window (unlike
+/// `explorer.exe /select,<path>` which breaks when `Command::arg` quotes the whole flag).
+#[cfg(windows)]
+pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
+    let target = path.to_path_buf();
+    std::thread::Builder::new()
+        .name("shiori-reveal-explorer".to_string())
+        .spawn(move || reveal_in_explorer_sta(&target))
+        .map_err(|e| format!("Failed to spawn Explorer reveal thread: {e}"))?
+        .join()
+        .map_err(|_| "Explorer reveal thread panicked".to_string())?
+}
+
+#[cfg(windows)]
+fn reveal_in_explorer_sta(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+    use windows_core::PCWSTR;
+
+    // Strip Win32 extended-length prefix (\\?\) if present — ILCreateFromPathW prefers standard paths
+    let clean_str = path.to_string_lossy();
+    let display_path = clean_str
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| clean_str.strip_prefix(r"\\?\").map(str::to_string))
+        .unwrap_or_else(|| clean_str.into_owned());
+
+    let wide: Vec<u16> = std::ffi::OsStr::new(&display_path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let should_uninit = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+        let res = if pidl.is_null() {
+            Err(format!("Path could not be resolved in Explorer: {display_path}"))
+        } else {
+            let r = SHOpenFolderAndSelectItems(pidl, None, 0)
+                .map_err(|e| format!("SHOpenFolderAndSelectItems failed: {e}"));
+            ILFree(Some(pidl));
+            r
+        };
+        if should_uninit {
+            CoUninitialize();
+        }
+        res
+    }
+}
+
+#[cfg(not(windows))]
+pub fn reveal_in_explorer(_path: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 #[cfg(test)]

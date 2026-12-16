@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
-    "build": "tsc --noEmit && vite build",
+    "build": "node scripts/stage-vc-redist.mjs && tsc --noEmit && vite build",
+    "test:parity": "npx --prefix ../app vitest run --config ../tauri/vitest.config.ts",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build"

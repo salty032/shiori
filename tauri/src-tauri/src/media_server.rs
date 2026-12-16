@@ -2,15 +2,52 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::db::ShioriDb;
 use crate::system::settings::SettingsStore;
 
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HTTP_HEADERS: usize = 64;
+const MEDIA_WORKER_THREADS: usize = 8;
+const BASE_CACHE_TTL: Duration = Duration::from_secs(5);
+
+struct CanonicalBaseCache {
+    key: (Option<String>, Vec<String>),
+    canonical_bases: Vec<PathBuf>,
+    refreshed_at: Instant,
+}
+
+impl CanonicalBaseCache {
+    fn get_or_refresh(
+        cache: &Mutex<Option<Self>>,
+        db: &ShioriDb,
+        settings: &SettingsStore,
+    ) -> Vec<PathBuf> {
+        let st = settings.get();
+        let key = (st.capture_root.clone(), st.previous_capture_roots.clone());
+        if let Ok(guard) = cache.lock() {
+            if let Some(ref entry) = *guard {
+                if entry.key == key && entry.refreshed_at.elapsed() < BASE_CACHE_TTL {
+                    return entry.canonical_bases.clone();
+                }
+            }
+        }
+        let bases = db.paths.allowed_media_bases(&st);
+        let canonical = db.paths.canonicalize_allowed_bases(&bases);
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some(Self {
+                key,
+                canonical_bases: canonical.clone(),
+                refreshed_at: Instant::now(),
+            });
+        }
+        canonical
+    }
+}
 
 fn is_allowed_media_origin(origin: &str) -> bool {
     matches!(
@@ -91,7 +128,8 @@ pub fn parse_byte_range(range_header: &str, total_len: u64) -> ByteRangeParse {
     ByteRangeParse::Valid(start, end)
 }
 
-/// Spawns the single-boundary local HTTP Range (206) server for Shiori media.
+/// Spawns the single-boundary local HTTP Range (206) server for Shiori media on a bounded
+/// worker thread pool (avoiding unbounded thread creation during rapid thumbnail scrolling).
 /// Only accepts `/capfile?id=<id>&kind=<media|thumb>` resolved strictly via DB + allowed bases.
 pub fn spawn_local_media_server(db: ShioriDb, settings: SettingsStore) -> Result<u16, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -101,15 +139,40 @@ pub fn spawn_local_media_server(db: ShioriDb, settings: SettingsStore) -> Result
         .map_err(|e| format!("Failed to get media server port: {e}"))?
         .port();
 
-    thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let db_clone = db.clone();
-            let settings_clone = settings.clone();
-            thread::spawn(move || {
-                let _ = handle_http_client(stream, &db_clone, &settings_clone);
+    let (tx, rx) = mpsc::channel::<TcpStream>();
+    let rx = Arc::new(Mutex::new(rx));
+    let base_cache: Arc<Mutex<Option<CanonicalBaseCache>>> = Arc::new(Mutex::new(None));
+
+    for i in 0..MEDIA_WORKER_THREADS {
+        let rx_w = rx.clone();
+        let db_w = db.clone();
+        let settings_w = settings.clone();
+        let cache_w = base_cache.clone();
+        let _ = thread::Builder::new()
+            .name(format!("shiori-media-{i}"))
+            .spawn(move || loop {
+                let stream = {
+                    let Ok(guard) = rx_w.lock() else {
+                        break;
+                    };
+                    match guard.recv() {
+                        Ok(s) => s,
+                        Err(_) => break,
+                    }
+                };
+                let _ = handle_http_client(stream, &db_w, &settings_w, &cache_w);
             });
-        }
-    });
+    }
+
+    let _ = thread::Builder::new()
+        .name("shiori-media-accept".to_string())
+        .spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if tx.send(stream).is_err() {
+                    break;
+                }
+            }
+        });
 
     Ok(port)
 }
@@ -128,6 +191,7 @@ fn handle_http_client(
     mut stream: TcpStream,
     db: &ShioriDb,
     settings: &SettingsStore,
+    base_cache: &Mutex<Option<CanonicalBaseCache>>,
 ) -> std::io::Result<()> {
     let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
@@ -179,8 +243,8 @@ fn handle_http_client(
             .filter(|&v| v > 0);
         let kind = q.get("kind").map(String::as_str).unwrap_or("media");
         id.and_then(|image_id| {
-            let bases = db.paths.allowed_media_bases(&settings.get());
-            db.resolve_media_path(image_id, kind, &bases)
+            let canonical_bases = CanonicalBaseCache::get_or_refresh(base_cache, db, settings);
+            db.resolve_media_path_canonical(image_id, kind, &canonical_bases)
         })
     } else {
         None

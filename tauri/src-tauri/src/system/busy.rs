@@ -184,44 +184,105 @@ pub fn show_confirm_dialog_default_no(_title: &str, _body: &str) -> bool {
 /// `userData` separation before `requestSingleInstanceLock()`.
 pub struct SingleInstanceGuard {
     #[cfg(windows)]
-    handle: windows::Win32::Foundation::HANDLE,
+    mutex_handle: windows::Win32::Foundation::HANDLE,
+    #[cfg(windows)]
+    wakeup_event: Option<windows::Win32::Foundation::HANDLE>,
 }
 
 #[cfg(windows)]
 unsafe impl Send for SingleInstanceGuard {}
+#[cfg(windows)]
+unsafe impl Sync for SingleInstanceGuard {}
 
 #[cfg(windows)]
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
         use windows::Win32::Foundation::CloseHandle;
         unsafe {
-            let _ = CloseHandle(self.handle);
+            if let Some(ev) = self.wakeup_event.take() {
+                let _ = CloseHandle(ev);
+            }
+            let _ = CloseHandle(self.mutex_handle);
         }
     }
 }
 
 #[cfg(windows)]
+fn single_instance_names(is_dev_isolated: bool) -> (&'static str, &'static str) {
+    if is_dev_isolated {
+        (
+            "Local\\Shiori-v2-SingleInstance-Dev",
+            "Local\\Shiori-v2-Wakeup-Dev",
+        )
+    } else {
+        ("Local\\Shiori-v2-SingleInstance", "Local\\Shiori-v2-Wakeup")
+    }
+}
+
+impl SingleInstanceGuard {
+    /// Spawns a zero-CPU waiter thread that listens for second-instance launch signals and
+    /// opens/focuses the Shiori main window (including recreating WebView2 in low-memory mode
+    /// and restoring taskbar visibility after `--hidden` login startup).
+    #[cfg(windows)]
+    pub fn start_wakeup_listener(&mut self, app: tauri::AppHandle) {
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+
+        let Some(ev) = self.wakeup_event.take() else {
+            return;
+        };
+        let raw_ev = ev.0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("shiori-instance-wakeup".to_string())
+            .spawn(move || {
+                let handle = windows::Win32::Foundation::HANDLE(raw_ev as *mut core::ffi::c_void);
+                loop {
+                    let wait = unsafe { WaitForSingleObject(handle, INFINITE) };
+                    if wait != WAIT_OBJECT_0 {
+                        break;
+                    }
+                    if crate::system::window::is_quitting() {
+                        break;
+                    }
+                    let app_clone = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        crate::system::window::show_or_create_main_window(&app_clone, false);
+                    });
+                }
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+            });
+    }
+
+    #[cfg(not(windows))]
+    pub fn start_wakeup_listener(&mut self, _app: tauri::AppHandle) {}
+}
+
+#[cfg(windows)]
 pub fn acquire_single_instance_lock(is_dev_isolated: bool) -> Option<SingleInstanceGuard> {
     use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
-    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::System::Threading::{CreateEventW, CreateMutexW};
     use windows_core::HSTRING;
 
-    let name = if is_dev_isolated {
-        "Local\\Shiori-v2-SingleInstance-Dev"
-    } else {
-        "Local\\Shiori-v2-SingleInstance"
-    };
-    let name_w = HSTRING::from(name);
-    let handle = unsafe { CreateMutexW(None, false, &name_w) }.ok()?;
+    let (mutex_name, event_name) = single_instance_names(is_dev_isolated);
+    let mutex_w = HSTRING::from(mutex_name);
+    let handle = unsafe { CreateMutexW(None, false, &mutex_w) }.ok()?;
     let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     if already_exists {
         unsafe {
             let _ = CloseHandle(handle);
         }
-        focus_existing_shiori_window();
+        signal_existing_instance(event_name);
         return None;
     }
-    Some(SingleInstanceGuard { handle })
+
+    let event_w = HSTRING::from(event_name);
+    let wakeup_event = unsafe { CreateEventW(None, false, false, &event_w) }.ok();
+    Some(SingleInstanceGuard {
+        mutex_handle: handle,
+        wakeup_event,
+    })
 }
 
 #[cfg(not(windows))]
@@ -230,18 +291,16 @@ pub fn acquire_single_instance_lock(_is_dev_isolated: bool) -> Option<SingleInst
 }
 
 #[cfg(windows)]
-fn focus_existing_shiori_window() {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
-    };
-    use windows_core::{w, PCWSTR};
+fn signal_existing_instance(event_name: &str) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+    use windows_core::HSTRING;
 
+    let event_w = HSTRING::from(event_name);
     unsafe {
-        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), w!("Shiori")) {
-            if !hwnd.0.is_null() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = SetForegroundWindow(hwnd);
-            }
+        if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, &event_w) {
+            let _ = SetEvent(ev);
+            let _ = CloseHandle(ev);
         }
     }
 }

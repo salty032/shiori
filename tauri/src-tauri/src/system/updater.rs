@@ -52,6 +52,10 @@ impl AutoUpdater {
         self.downloaded.lock().ok().and_then(|g| g.clone())
     }
 
+    pub fn take_downloaded_update(&self) -> Option<DownloadedUpdate> {
+        self.downloaded.lock().ok().and_then(|mut g| g.take())
+    }
+
     /// Starts background update checking in release builds only (matches `updater.ts:88-119`).
     /// Immediately cleans stale pending installers from `%LOCALAPPDATA%\Shiori-updater`,
     /// checks GitHub Releases on launch, and re-checks every 24 hours.
@@ -119,7 +123,25 @@ impl AutoUpdater {
             .map_err(|e| format!("Failed to create updater pending dir: {e}"))?;
 
         let dest = pending_dir.join(format!("{APP_NAME}-Setup-{}.exe", candidate.version));
-        if !dest.is_file() {
+        let cached_ok = if dest.is_file() {
+            if let Some(expected_sha) = candidate.sha256.clone() {
+                let dest_clone = dest.clone();
+                let verified = tokio::task::spawn_blocking(move || {
+                    verify_file_sha256(&dest_clone, &expected_sha)
+                })
+                .await
+                .unwrap_or(false);
+                if !verified {
+                    let _ = std::fs::remove_file(&dest);
+                }
+                verified
+            } else {
+                std::fs::metadata(&dest).map(|m| m.len() > 0).unwrap_or(false)
+            }
+        } else {
+            false
+        };
+        if !cached_ok {
             let (_tx, mut cancel_rx) = watch::channel(false);
             download_file_verified(
                 &candidate.download_url,
@@ -181,6 +203,50 @@ fn is_numeric_version(v: &str) -> bool {
 }
 
 #[cfg(any(test, not(debug_assertions)))]
+pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return false,
+        }
+    }
+    let actual: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    actual.eq_ignore_ascii_case(expected_hex.trim())
+}
+
+/// Semver-aware comparison where a stable release (`2.0.0`) is strictly newer than a prerelease
+/// of the same core version (`2.0.0-alpha.0`).
+#[cfg(any(test, not(debug_assertions)))]
+fn is_newer_release(candidate: &str, current: &str) -> bool {
+    let (cand_core, cand_pre) = match candidate.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (candidate, None),
+    };
+    let (cur_core, cur_pre) = match current.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (current, None),
+    };
+    match compare_versions(cand_core, cur_core) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => cand_pre.is_none() && cur_pre.is_some(),
+    }
+}
+
+#[cfg(any(test, not(debug_assertions)))]
 fn select_release_update(release: &GithubRelease, current_version: &str) -> Option<ReleaseCandidate> {
     if release.draft || release.prerelease {
         return None;
@@ -189,7 +255,7 @@ fn select_release_update(release: &GithubRelease, current_version: &str) -> Opti
     if !is_numeric_version(version) {
         return None;
     }
-    if compare_versions(version, current_version) != Ordering::Greater {
+    if !is_newer_release(version, current_version) {
         return None;
     }
     let asset = release.assets.iter().find(|a| {
@@ -213,7 +279,7 @@ fn select_release_update(release: &GithubRelease, current_version: &str) -> Opti
 }
 
 /// Parses `[temp-]<appName>-Setup-<version>.exe[.blockmap]` (exact port of `PENDING_FILE` in
-/// `app/src/main/system/updater.ts`).
+/// `app/src/main/system/updater.ts`) as well as Tauri's `<appName>_<version>_x64-setup.exe`.
 fn parse_pending_installer_version<'a>(name: &'a str, app_name: &str) -> Option<&'a str> {
     let stripped_temp = name
         .strip_prefix("temp-")
@@ -228,9 +294,19 @@ fn parse_pending_installer_version<'a>(name: &'a str, app_name: &str) -> Option<
         return None;
     };
 
+    let base_lower = base.to_ascii_lowercase();
     let prefix = format!("{}-setup-", app_name.to_ascii_lowercase());
-    if base.to_ascii_lowercase().starts_with(&prefix) {
+    if base_lower.starts_with(&prefix) {
         return Some(&base[prefix.len()..]);
+    }
+    let tauri_prefix = format!("{}_", app_name.to_ascii_lowercase());
+    let tauri_suffix = "_x64-setup";
+    if base_lower.starts_with(&tauri_prefix) && base_lower.ends_with(tauri_suffix) {
+        let start = tauri_prefix.len();
+        let end = base.len() - tauri_suffix.len();
+        if start < end {
+            return Some(&base[start..end]);
+        }
     }
     None
 }
@@ -306,19 +382,70 @@ pub fn clean_pending_cache(current_version: &str) {
     }
 }
 
-/// Launches the downloaded NSIS installer silently (`/S`) so it upgrades and restarts Shiori.
-pub fn spawn_silent_installer(installer_path: &Path) -> Result<(), String> {
+/// Builds the NSIS silent update flags:
+/// - `/S`: silent install
+/// - `/UPDATE`: preserves shortcuts and `HKCU\...\Run\Shiori` auto-start key
+/// - `/NS`: avoids recreating a deleted Desktop shortcut on every update
+/// - `/R`: relaunches Shiori after install (omitted for `autoInstallOnAppQuit`)
+pub fn silent_installer_args(relaunch: bool) -> &'static str {
+    if relaunch {
+        "/S /R /UPDATE /NS"
+    } else {
+        "/S /UPDATE /NS"
+    }
+}
+
+/// Launches the downloaded NSIS installer silently via `ShellExecuteW` (handles both per-user and
+/// UAC-elevated installers without `ERROR_ELEVATION_REQUIRED` 740).
+pub fn spawn_silent_installer(installer_path: &Path, relaunch: bool) -> Result<(), String> {
     if !installer_path.is_file() {
         return Err(format!(
             "Downloaded installer not found: {}",
             installer_path.display()
         ));
     }
-    let mut cmd = std::process::Command::new(installer_path);
-    cmd.arg("/S");
-    cmd.spawn()
-        .map_err(|e| format!("Failed to launch updater installer: {e}"))?;
-    Ok(())
+    let args = silent_installer_args(relaunch);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows_core::PCWSTR;
+
+        let exe_wide: Vec<u16> = installer_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let args_wide: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
+        let res = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR::null(),
+                PCWSTR(exe_wide.as_ptr()),
+                PCWSTR(args_wide.as_ptr()),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        let code = res.0 as isize;
+        if code <= 32 {
+            return Err(format!("Failed to launch updater installer (ShellExecuteW code {code})"));
+        }
+        return Ok(());
+    }
+
+    #[cfg(not(windows))]
+    {
+        let mut cmd = std::process::Command::new(installer_path);
+        for arg in args.split_whitespace() {
+            cmd.arg(arg);
+        }
+        cmd.spawn()
+            .map_err(|e| format!("Failed to launch updater installer: {e}"))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -394,11 +521,47 @@ mod tests {
         assert!(select_release_update(&rel, "2.0.1").is_none());
         assert!(select_release_update(&rel, "2.1.0").is_none());
 
+        // Stable 2.0.0 is strictly newer than prerelease 2.0.0-alpha.0
+        let stable_200 = GithubRelease {
+            tag_name: "v2.0.0".to_string(),
+            draft: false,
+            prerelease: false,
+            assets: vec![GithubAsset {
+                name: "Shiori_2.0.0_x64-setup.exe".to_string(),
+                browser_download_url: "https://example.com/setup200.exe".to_string(),
+                digest: None,
+            }],
+        };
+        assert_eq!(
+            select_release_update(&stable_200, "2.0.0-alpha.0")
+                .unwrap()
+                .version,
+            "2.0.0"
+        );
+        assert!(select_release_update(&stable_200, "2.0.0").is_none());
+
         // Prerelease -> None
         let pre = GithubRelease {
             prerelease: true,
             ..rel
         };
         assert!(select_release_update(&pre, "2.0.0").is_none());
+    }
+
+    #[test]
+    fn verify_file_sha256_detects_match_and_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("installer.exe");
+        std::fs::write(&p, b"shiori-test-payload").unwrap();
+        // sha256("shiori-test-payload")
+        use sha2::{Digest, Sha256};
+        let expected: String = Sha256::digest(b"shiori-test-payload")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert!(verify_file_sha256(&p, &expected));
+        assert!(!verify_file_sha256(&p, &"0".repeat(64)));
+        assert_eq!(silent_installer_args(true), "/S /R /UPDATE /NS");
+        assert_eq!(silent_installer_args(false), "/S /UPDATE /NS");
     }
 }

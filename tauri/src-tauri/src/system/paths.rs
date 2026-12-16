@@ -314,12 +314,20 @@ impl AppPaths {
         out
     }
 
-    /// Resolves `candidate` to its canonical real path ONLY if it exists, has a supported
-    /// media extension, and resides strictly inside one of `allowed_bases`.
-    pub fn resolve_safe_media_path(
+    /// Canonicalizes existing directories in `allowed_bases` once so callers serving batches
+    /// (media server, export, drag staging) do not re-canonicalize base folders per item.
+    pub fn canonicalize_allowed_bases(&self, allowed_bases: &[PathBuf]) -> Vec<PathBuf> {
+        allowed_bases
+            .iter()
+            .filter_map(|base| std::fs::canonicalize(base).ok())
+            .collect()
+    }
+
+    /// Resolves `candidate` against pre-canonicalized base directories.
+    pub fn resolve_safe_media_path_canonical(
         &self,
         candidate: &Path,
-        allowed_bases: &[PathBuf],
+        canonical_bases: &[PathBuf],
     ) -> Option<PathBuf> {
         if !candidate.is_file() || !is_supported_media_ext(candidate) {
             return None;
@@ -328,14 +336,23 @@ impl AppPaths {
         if !is_supported_media_ext(&real_target) {
             return None;
         }
-        for base in allowed_bases {
-            if let Ok(real_base) = std::fs::canonicalize(base) {
-                if real_target.starts_with(&real_base) && real_target != real_base {
-                    return Some(strip_windows_verbatim(real_target));
-                }
+        for real_base in canonical_bases {
+            if real_target.starts_with(real_base) && real_target != *real_base {
+                return Some(strip_windows_verbatim(real_target));
             }
         }
         None
+    }
+
+    /// Resolves `candidate` to its canonical real path ONLY if it exists, has a supported
+    /// media extension, and resides strictly inside one of `allowed_bases`.
+    pub fn resolve_safe_media_path(
+        &self,
+        candidate: &Path,
+        allowed_bases: &[PathBuf],
+    ) -> Option<PathBuf> {
+        let canonical_bases = self.canonicalize_allowed_bases(allowed_bases);
+        self.resolve_safe_media_path_canonical(candidate, &canonical_bases)
     }
 
     /// Returns true if `path` resides strictly inside this instance's `data_dir`.

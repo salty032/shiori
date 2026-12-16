@@ -125,6 +125,38 @@ pub fn attach_close_handler(win: &WebviewWindow, app: AppHandle) {
     });
 }
 
+/// Builds the Shiori `"main"` WebView2 window with external navigation/new-window guards
+/// and close-to-tray / low-memory handlers attached.
+pub fn create_main_window(app: &AppHandle, visible: bool) -> Result<WebviewWindow, String> {
+    let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
+        .title("Shiori")
+        .inner_size(1280.0, 800.0)
+        .min_inner_size(960.0, 480.0)
+        .visible(visible)
+        .skip_taskbar(!visible)
+        .background_color(tauri::window::Color(0x0d, 0x0d, 0x10, 0xff))
+        .on_navigation(|url| {
+            if is_allowed_app_navigation(url) {
+                true
+            } else {
+                let _ = open_external_url(url.as_str());
+                false
+            }
+        })
+        .on_new_window(|url, _| {
+            let _ = open_external_url(url.as_str());
+            tauri::webview::NewWindowResponse::Deny
+        })
+        .build()
+        .map_err(|e| format!("Failed to create main window: {e}"))?;
+    attach_close_handler(&win, app.clone());
+    if visible {
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    Ok(win)
+}
+
 /// Shows and focuses the main window, recreating it cleanly if it was destroyed for
 /// low-memory tray residency.
 pub fn show_or_create_main_window(app: &AppHandle, open_settings_after: bool) {
@@ -142,29 +174,7 @@ pub fn show_or_create_main_window(app: &AppHandle, open_settings_after: bool) {
     if open_settings_after {
         PENDING_OPEN_SETTINGS.store(true, Ordering::SeqCst);
     }
-    if let Ok(win) = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
-        .title("Shiori")
-        .inner_size(1280.0, 800.0)
-        .min_inner_size(960.0, 480.0)
-        .background_color(tauri::window::Color(0x0d, 0x0d, 0x10, 0xff))
-        .on_navigation(|url| {
-            if is_allowed_app_navigation(url) {
-                true
-            } else {
-                let _ = open_external_url(url.as_str());
-                false
-            }
-        })
-        .on_new_window(|url, _| {
-            let _ = open_external_url(url.as_str());
-            tauri::webview::NewWindowResponse::Deny
-        })
-        .build()
-    {
-        attach_close_handler(&win, app.clone());
-        let _ = win.show();
-        let _ = win.set_focus();
-    } else if open_settings_after {
+    if create_main_window(app, true).is_err() && open_settings_after {
         PENDING_OPEN_SETTINGS.store(false, Ordering::SeqCst);
     }
 }

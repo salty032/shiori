@@ -21,8 +21,8 @@ use crate::video::ffmpeg::{get_timeline_strip, get_video_duration, get_video_fra
 use crate::video::frames::{count_frame_table, slice_frame_table};
 use crate::video::recorder::verify_clip_frames;
 
-/// Matches `app/src/shared/constants.ts` (`MIN_TRIM_SECONDS = 0.2`).
-const MIN_TRIM_SECONDS: f64 = 0.2;
+/// Matches `app/src/shared/constants.ts` (`MIN_TRIM_SECONDS = 0.1`).
+const MIN_TRIM_SECONDS: f64 = 0.1;
 
 #[derive(Clone, Default)]
 pub struct TrimCoordinator {

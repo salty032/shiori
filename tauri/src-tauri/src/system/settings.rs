@@ -83,6 +83,22 @@ impl SettingsStore {
         false
     }
 
+    /// Persists `last_run_version` during startup WITHOUT tripping `persist_failed_notified`,
+    /// so subsequent user setting edits still surface real disk/write-blocked errors.
+    pub fn record_last_run_version(&self, version: &str) {
+        let (clone, write_blocked) = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return;
+            };
+            guard.settings.last_run_version = Some(version.to_string());
+            (guard.settings.clone(), guard.write_blocked)
+        };
+        if !write_blocked {
+            let _io = self.io_lock.lock();
+            let _ = persist_to_disk(&self.path, &clone);
+        }
+    }
+
     /// Applies a typed non-dedicated patch and persists atomically to disk.
     /// Returns `(updated_settings, should_notify_persist_failed)`.
     pub fn apply_patch(&self, patch: SettingsPatch) -> Result<(Settings, bool), String> {

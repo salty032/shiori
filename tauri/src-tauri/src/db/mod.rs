@@ -55,6 +55,9 @@ pub struct ShioriDb {
     pub paths: AppPaths,
     backup_failed_on_init: Arc<AtomicBool>,
     conn: Arc<Mutex<Connection>>,
+    /// Dedicated read-only WAL connection for high-frequency media/thumb path lookups so
+    /// HTTP gallery scrolling never stalls behind background SQLite writers.
+    read_conn: Arc<Mutex<Connection>>,
     clip_frames_cache: Arc<Mutex<HashMap<i64, ClipFrames>>>,
 }
 
@@ -77,10 +80,20 @@ impl ShioriDb {
 
         let report = init_database(&mut conn, &paths.db_path)?;
 
+        let read_conn = Connection::open_with_flags(
+            &paths.db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| DbInitError::Other {
+            detail: format!("Failed to open read-only DB ({}): {e}", paths.db_path.display()),
+        })?;
+        let _ = read_conn.busy_timeout(std::time::Duration::from_millis(5_000));
+
         Ok(Self {
             paths,
             backup_failed_on_init: Arc::new(AtomicBool::new(report.backup_failed)),
             conn: Arc::new(Mutex::new(conn)),
+            read_conn: Arc::new(Mutex::new(read_conn)),
             clip_frames_cache: Arc::new(Mutex::new(HashMap::new())),
         })
     }
@@ -757,19 +770,8 @@ impl ShioriDb {
 
     /// Recomputes and backfills the 5 count columns on `images` from stored usable `video_frames`.
     /// Direct port of `backfillFrameCounts` in `app/src/main/db/db-video-frames.ts`.
+    /// Decodes JSON outside the SQLite lock and batches updates in one transaction to avoid UI stalls.
     pub fn backfill_frame_counts(&self) -> usize {
-        let Ok(conn) = self.conn.lock() else {
-            return 0;
-        };
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT v.image_id, v.data,
-                    i.uncaptured_frames, i.source_frames,
-                    i.unreported_frames, i.misaligned_frames, i.anime_missing_frames
-             FROM video_frames v
-             JOIN images i ON i.id = v.image_id",
-        ) else {
-            return 0;
-        };
         let rows: Vec<(
             i64,
             String,
@@ -778,8 +780,20 @@ impl ShioriDb {
             Option<i32>,
             Option<i32>,
             Option<i32>,
-        )> = stmt
-            .query_map([], |r| {
+        )> = {
+            let Ok(conn) = self.read_conn.lock() else {
+                return 0;
+            };
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT v.image_id, v.data,
+                        i.uncaptured_frames, i.source_frames,
+                        i.unreported_frames, i.misaligned_frames, i.anime_missing_frames
+                 FROM video_frames v
+                 JOIN images i ON i.id = v.image_id",
+            ) else {
+                return 0;
+            };
+            stmt.query_map([], |r| {
                 Ok((
                     r.get(0)?,
                     r.get(1)?,
@@ -792,10 +806,11 @@ impl ShioriDb {
             })
             .ok()
             .map(|it| it.flatten().collect())
-            .unwrap_or_default();
-        drop(stmt);
+            .unwrap_or_default()
+        };
 
-        let mut fixed = 0usize;
+        // Decode frame tables and compute diffs outside the DB lock
+        let mut updates = Vec::new();
         for (image_id, data, uncap, total, unrep, mis, anime) in rows {
             let Some(frames) = decode_frames(&data) else {
                 continue;
@@ -812,56 +827,79 @@ impl ShioriDb {
             {
                 continue;
             }
-            if conn
-                .execute(
-                    "UPDATE images
-                     SET uncaptured_frames = ?,
-                         source_frames = ?,
-                         unreported_frames = ?,
-                         misaligned_frames = ?,
-                         anime_missing_frames = ?
-                     WHERE id = ?",
-                    params![
+            updates.push((image_id, counts));
+        }
+
+        if updates.is_empty() {
+            return 0;
+        }
+
+        let Ok(mut conn) = self.conn.lock() else {
+            return 0;
+        };
+        let Ok(tx) = conn.transaction() else {
+            return 0;
+        };
+        let mut fixed = 0usize;
+        if let Ok(mut stmt) = tx.prepare(
+            "UPDATE images
+             SET uncaptured_frames = ?,
+                 source_frames = ?,
+                 unreported_frames = ?,
+                 misaligned_frames = ?,
+                 anime_missing_frames = ?
+             WHERE id = ?",
+        ) {
+            for (image_id, counts) in updates {
+                if stmt
+                    .execute(params![
                         counts.uncaptured,
                         counts.source_frames,
                         counts.unreported,
                         counts.misaligned,
                         counts.anime_missing,
                         image_id
-                    ],
-                )
-                .is_ok()
-            {
-                fixed += 1;
+                    ])
+                    .is_ok()
+                {
+                    fixed += 1;
+                }
             }
         }
-        fixed
+        if tx.commit().is_ok() {
+            fixed
+        } else {
+            0
+        }
     }
 
     /// Lists clips with marked/unusable frame tables that haven't been rechecked with `RECHECK_VERSION`.
     /// Direct port of `listClipsForRecheck` in `app/src/main/db/db-video-frames.ts`.
     pub fn list_clips_for_recheck(&self) -> Vec<RecheckTarget> {
-        let Ok(conn) = self.conn.lock() else {
-            return Vec::new();
-        };
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT v.image_id, v.data, i.filepath, i.captured_at, i.frames_rechecked_with
-             FROM video_frames v
-             JOIN images i ON i.id = v.image_id",
-        ) else {
-            return Vec::new();
-        };
-        let rows: Vec<(i64, String, String, Option<i64>, Option<i32>)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        let rows: Vec<(i64, String, String, Option<i64>)> = {
+            let Ok(conn) = self.read_conn.lock() else {
+                return Vec::new();
+            };
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT v.image_id, v.data, i.filepath, i.captured_at
+                 FROM video_frames v
+                 JOIN images i ON i.id = v.image_id
+                 WHERE i.filepath IS NOT NULL
+                   AND i.filepath <> ''
+                   AND (i.frames_rechecked_with IS NULL OR i.frames_rechecked_with < ?)",
+            ) else {
+                return Vec::new();
+            };
+            stmt.query_map([RECHECK_VERSION], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
             .ok()
             .map(|it| it.flatten().collect())
-            .unwrap_or_default();
+            .unwrap_or_default()
+        };
 
         let mut out = Vec::new();
-        for (image_id, data, filepath, captured_at, rechecked_with) in rows {
-            if filepath.is_empty() || rechecked_with.unwrap_or(0) >= RECHECK_VERSION {
-                continue;
-            }
+        for (image_id, data, filepath, captured_at) in rows {
             let unusable = read_unusable_reason(&data).is_some();
             let frames = if unusable {
                 read_unusable_frames(&data)
@@ -1134,9 +1172,14 @@ impl ShioriDb {
 
     // ── Media resolution & clip frames ──
 
-    pub fn resolve_media_path(&self, id: i64, kind: &str, allowed_bases: &[PathBuf]) -> Option<PathBuf> {
+    pub fn resolve_media_path_canonical(
+        &self,
+        id: i64,
+        kind: &str,
+        canonical_bases: &[PathBuf],
+    ) -> Option<PathBuf> {
         let (filepath, thumb_path): (String, Option<String>) = {
-            let conn = self.conn.lock().ok()?;
+            let conn = self.read_conn.lock().ok()?;
             conn.query_row(
                 "SELECT filepath, thumb_path FROM images WHERE id = ?",
                 [id],
@@ -1147,13 +1190,21 @@ impl ShioriDb {
 
         if kind == "thumb" {
             if let Some(tp) = thumb_path {
-                if let Some(safe) = self.paths.resolve_safe_media_path(Path::new(&tp), allowed_bases) {
+                if let Some(safe) = self
+                    .paths
+                    .resolve_safe_media_path_canonical(Path::new(&tp), canonical_bases)
+                {
                     return Some(safe);
                 }
             }
         }
         self.paths
-            .resolve_safe_media_path(Path::new(&filepath), allowed_bases)
+            .resolve_safe_media_path_canonical(Path::new(&filepath), canonical_bases)
+    }
+
+    pub fn resolve_media_path(&self, id: i64, kind: &str, allowed_bases: &[PathBuf]) -> Option<PathBuf> {
+        let canonical = self.paths.canonicalize_allowed_bases(allowed_bases);
+        self.resolve_media_path_canonical(id, kind, &canonical)
     }
 
     pub fn get_clip_frames(

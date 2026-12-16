@@ -30,7 +30,7 @@ pub fn decide_version_notice(
     }
     let message = match lang {
         Lang::Ja => format!("Shiori を v{current_version} に更新しました"),
-        Lang::En => format!("Updated Shiori to v{current_version}"),
+        Lang::En => format!("Shiori updated to v{current_version}"),
     };
     VersionNotice::Toast { message }
 }
@@ -86,7 +86,7 @@ mod tests {
         assert_eq!(
             decide_version_notice(Some("1.1.2"), "1.1.3", None, Lang::En),
             VersionNotice::Toast {
-                message: "Updated Shiori to v1.1.3".to_string(),
+                message: "Shiori updated to v1.1.3".to_string(),
             }
         );
     }

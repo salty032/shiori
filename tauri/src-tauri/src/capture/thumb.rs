@@ -76,15 +76,19 @@ pub fn create_image_thumb(src: &Path, dst: &Path) -> Result<(), String> {
     std::fs::write(dst, buf).map_err(|e| format!("Failed to write thumb {}: {e}", dst.display()))
 }
 
-/// Extracts a 480px PNG thumbnail from a video clip via `ffmpeg.exe`.
+/// Extracts a 480px PNG thumbnail from a video clip via `ffmpeg.exe` (with a 60s timeout so a
+/// malformed video cannot permanently wedge trim/import/share tasks).
 pub fn extract_video_thumb(ffmpeg: &Path, video_path: &Path, dst: &Path) -> Result<(), String> {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
     if !ffmpeg.exists() {
         return Err("ffmpeg.exe not found".to_string());
     }
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let status = ffmpeg_command(ffmpeg)
+    let mut child = ffmpeg_command(ffmpeg)
         .args([
             "-hide_banner",
             "-loglevel",
@@ -102,8 +106,31 @@ pub fn extract_video_thumb(ffmpeg: &Path, video_path: &Path, dst: &Path) -> Resu
             "scale=480:-2",
             &dst.to_string_lossy(),
         ])
-        .status()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
         .map_err(|e| format!("Failed to launch ffmpeg: {e}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("ffmpeg thumbnail extraction timed out".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Failed waiting for ffmpeg: {e}"));
+            }
+        }
+    };
     if !status.success() || !dst.is_file() {
         return Err("ffmpeg thumbnail extraction failed".to_string());
     }

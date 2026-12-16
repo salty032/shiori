@@ -10,17 +10,7 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "windows": [
-      {
-        "title": "Shiori",
-        "width": 1280,
-        "height": 800,
-        "minWidth": 960,
-        "minHeight": 480,
-        "visible": false,
-        "backgroundColor": "#0d0d10"
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": null
     }
@@ -35,13 +25,16 @@
     "resources": {
       "../../app/resources/ffmpeg.exe": "ffmpeg.exe",
       "../../app/resources/ffmpeg-LICENSE.txt": "ffmpeg-LICENSE.txt",
-      "../../extension/**/*": "extension/",
+      "../../extension/*.js": "extension/",
+      "../../extension/*.json": "extension/",
+      "../../extension/*.png": "extension/",
+      "redist/*.dll": "./",
       "../../LICENSE": "LICENSE.txt",
       "../../NOTICE.md": "NOTICE.md"
     },
     "windows": {
       "nsis": {
-        "installMode": "both",
+        "installMode": "currentUser",
         "languages": ["Japanese", "English"],
         "displayLanguageSelector": false,
         "compression": "lzma",

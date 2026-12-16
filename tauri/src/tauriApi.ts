@@ -40,6 +40,52 @@ function channel<T>(): {
   }
 }
 
+/**
+ * Buffered channel: events emitted before the first React subscriber mounts are queued and
+ * replayed immediately when the first subscriber registers (eliminates cold-boot race drops).
+ */
+function bufferedChannel<T>(): {
+  emit: (data: T) => void
+  on: (cb: (data: T) => void) => () => void
+} {
+  const subscribers = new Set<(data: T) => void>()
+  const queue: T[] = []
+  return {
+    emit: (data) => {
+      if (subscribers.size === 0) {
+        queue.push(data)
+        return
+      }
+      subscribers.forEach((cb) => cb(data))
+    },
+    on: (cb) => {
+      subscribers.add(cb)
+      if (queue.length > 0) {
+        const pending = queue.splice(0, queue.length)
+        queueMicrotask(() => {
+          for (const item of pending) {
+            if (subscribers.has(cb)) cb(item)
+          }
+        })
+      }
+      return () => {
+        subscribers.delete(cb)
+      }
+    },
+  }
+}
+
+async function awaitedEventChannel<T>(
+  eventName: string,
+  buffered = false,
+): Promise<(cb: (data: T) => void) => () => void> {
+  const ch = buffered ? bufferedChannel<T>() : channel<T>()
+  await listen<T>(eventName, (ev) => {
+    ch.emit(ev.payload)
+  })
+  return ch.on
+}
+
 function tauriEventChannel<T>(eventName: string): (cb: (data: T) => void) => () => void {
   const ch = channel<T>()
   void listen<T>(eventName, (ev) => {
@@ -123,11 +169,18 @@ function dispatchSyntheticFileDrag(type: 'dragenter' | 'dragleave' | 'drop', pat
 
 export async function installTauriApi(): Promise<BootInfo_Serialize> {
   // Subscribe to backend push notices BEFORE calling bootInfo() (which sets RENDERER_READY=true)
-  // so zero notices can be dropped in the gap between drain_pending_notices() and listen().
-  const notice = channel<AppNotice>()
+  // using a buffered channel so notices arriving before App.tsx mounts are replayed instead of dropped.
+  const notice = bufferedChannel<AppNotice>()
   await listen<AppNotice>('shiori://app-notice', (ev) => {
     notice.emit(ev.payload)
   })
+
+  const [onCapture, onExtensionTimecode, onOpenSettingsRaw, onUpdateDownloaded] = await Promise.all([
+    awaitedEventChannel<CaptureData>('shiori://capture'),
+    awaitedEventChannel<ExtensionTimecode>('shiori://extension-timecode'),
+    awaitedEventChannel<unknown>('shiori://open-settings'),
+    awaitedEventChannel<string>('shiori://updater-downloaded', true),
+  ])
 
   const boot = await commands.bootInfo()
 
@@ -136,11 +189,8 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
   )
 
   const dragTruncated = channel<{ requested: number; copied: number }>()
-  const whatsNew = channel<WhatsNewData>()
+  const whatsNew = bufferedChannel<WhatsNewData>()
 
-  const onCapture = tauriEventChannel<CaptureData>('shiori://capture')
-  const onExtensionTimecode = tauriEventChannel<ExtensionTimecode>('shiori://extension-timecode')
-  const onOpenSettingsRaw = tauriEventChannel<unknown>('shiori://open-settings')
   const onFramesVerified = tauriEventChannel<FramesVerified>('shiori://frames-verified')
   const onTrimProgress = tauriEventChannel<TrimProgress>('shiori://trim-progress')
   const onExportProgress = tauriEventChannel<{ current: number; total: number }>('shiori://export-progress')
@@ -151,7 +201,6 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
   const onTaggerError = tauriEventChannel<string>('shiori://tagger-error')
   const onTaggerRetagProgress = tauriEventChannel<{ current: number; total: number }>('shiori://tagger-retag-progress')
   const onTaggerRetagDone = tauriEventChannel<{ tagged: number; canceled: boolean }>('shiori://tagger-retag-done')
-  const onUpdateDownloaded = tauriEventChannel<string>('shiori://updater-downloaded')
   let pendingOpenSettings = boot.openSettingsOnBoot
 
   // Bridge Tauri v2 native OS file drag-drop events into App.tsx's React useFileDrop handlers
@@ -270,6 +319,11 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
             message: `ドラッグ開始に失敗しました: ${String(err)}`,
           })
         })
+        .finally(() => {
+          // Clear useSelection's selfDragRef even if the user dropped outside Shiori and immediately
+          // drags an external file back in without hovering Shiori first.
+          window.dispatchEvent(new MouseEvent('mousemove', { buttons: 0 }))
+        })
     },
 
     // ── M4: 動画編集・書き出し・ライブラリ共有・取り込み・クリップボード・保存先変更 ──
@@ -346,7 +400,12 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
       outSec: number,
       removeAudio: boolean,
     ): Promise<TrimVideoResult> => {
-      const res = await commands.trimVideo(imageId, inSec, outSec, removeAudio)
+      const res = await commands.trimVideo(
+        imageId,
+        Number.isFinite(inSec) ? inSec : null,
+        Number.isFinite(outSec) ? outSec : null,
+        removeAudio,
+      )
       if (res.ok && res.newId !== undefined) {
         return { ok: true, newId: res.newId }
       }
@@ -403,63 +462,96 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
 
   window.api = api
 
-  setTimeout(() => {
-    const isEn = boot.settings.language === 'en'
-    if (boot.settingsLoadProblem === 'corrupt') {
-      notice.emit({
-        level: 'error',
-        message: isEn
-          ? 'Your settings file was damaged, so Shiori started with default settings.'
-          : '設定ファイルが破損していたため、デフォルト設定で起動しました。',
-        sticky: true,
-      })
-    } else if (boot.settingsLoadProblem === 'unreadable') {
-      notice.emit({
-        level: 'error',
-        message: isEn
-          ? 'Shiori could not read your settings file, so it started with default settings.\nTo protect the original file, settings changed during this session will not be saved. Restart Shiori.'
-          : '設定ファイルを読み込めなかったため、デフォルト設定で起動しました。\n元の設定ファイルを守るため、この起動中に変更した設定はファイルへ保存されません。Shiori を再起動してください。',
-        sticky: true,
-      })
+  // Enqueue sticky startup notices immediately into the buffered channel (delivered as soon as
+  // App.tsx subscribes, regardless of mount duration). Defer non-sticky toasts & What's New
+  // until the window is actually visible so --hidden login startup never auto-dismisses them
+  // inside an invisible window.
+  const isEn = boot.settings.language === 'en'
+  if (boot.settingsLoadProblem === 'corrupt') {
+    notice.emit({
+      level: 'error',
+      message: isEn
+        ? 'Your settings file was damaged, so Shiori started with default settings.'
+        : '設定ファイルが破損していたため、デフォルト設定で起動しました。',
+      sticky: true,
+    })
+  } else if (boot.settingsLoadProblem === 'unreadable') {
+    notice.emit({
+      level: 'error',
+      message: isEn
+        ? 'Shiori could not read your settings file, so it started with default settings.\nTo protect the original file, settings changed during this session will not be saved. Restart Shiori.'
+        : '設定ファイルを読み込めなかったため、デフォルト設定で起動しました。\n元の設定ファイルを守るため、この起動中に変更した設定はファイルへ保存されません。Shiori を再起動してください。',
+      sticky: true,
+    })
+  }
+  const deferredNonSticky: Array<() => void> = []
+  for (const p of boot.pendingNotices) {
+    const level = p.level === 'error' || p.level === 'warning' ? p.level : 'info'
+    if (p.sticky) {
+      notice.emit({ level, message: p.message, sticky: true })
+    } else {
+      deferredNonSticky.push(() => notice.emit({ level, message: p.message, sticky: false }))
     }
-    if (boot.dbBackupFailed) {
+  }
+  if (boot.dbBackupFailed) {
+    deferredNonSticky.push(() =>
       notice.emit({
         level: 'warning',
         message: isEn
           ? 'Shiori could not back up your database before changing its structure, so it cannot be rolled back. Check your free disk space.'
           : 'データベースをバックアップできませんでした。次に問題が発生した場合、最後に成功したバックアップ以降の変更を復元できない可能性があります。ディスクの空き容量を確認してください。',
-      })
-    }
-    for (const p of boot.pendingNotices) {
-      const level = p.level === 'error' || p.level === 'warning' ? p.level : 'info'
-      notice.emit({ level, message: p.message, sticky: p.sticky })
-    }
-    if (boot.updatedToVersion) {
-      const notes = releaseNotesFor(boot.updatedToVersion, boot.settings.language)
+      }),
+    )
+  }
+  if (boot.updatedToVersion) {
+    const updatedVer = boot.updatedToVersion
+    const notes = releaseNotesFor(updatedVer, boot.settings.language)
+    deferredNonSticky.push(() => {
       if (notes && notes.length > 0) {
-        whatsNew.emit({ version: boot.updatedToVersion, notes })
+        whatsNew.emit({ version: updatedVer, notes })
       } else {
         notice.emit({
           level: 'info',
           message: isEn
-            ? `Updated Shiori to v${boot.updatedToVersion}`
-            : `Shiori を v${boot.updatedToVersion} に更新しました`,
+            ? `Shiori updated to v${updatedVer}`
+            : `Shiori を v${updatedVer} に更新しました`,
         })
       }
-    }
-    if (boot.isDevIsolated) {
-      const cloneNote = boot.clonedFromProd ? '（本番DBから初回スナップショット作成）' : ''
+    })
+  }
+  if (boot.isDevIsolated) {
+    const cloneNote = boot.clonedFromProd ? '（本番DBから初回スナップショット作成）' : ''
+    deferredNonSticky.push(() =>
       notice.emit({
         level: 'info',
         message: `開発モード（Shiori-Dev 隔離）— ${boot.totalImages} 件読み込み${cloneNote}`,
-      })
-    } else if (!boot.dbFound) {
+      }),
+    )
+  } else if (!boot.dbFound) {
+    deferredNonSticky.push(() =>
       notice.emit({
         level: 'warning',
         message: `DB が見つかりませんでした: ${boot.dbPath}`,
-      })
+      }),
+    )
+  }
+
+  const flushDeferred = () => {
+    for (const fn of deferredNonSticky.splice(0, deferredNonSticky.length)) {
+      fn()
     }
-  }, 600)
+  }
+  if (document.visibilityState === 'visible') {
+    flushDeferred()
+  } else {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        document.removeEventListener('visibilitychange', onVisible)
+        flushDeferred()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisible)
+  }
 
   return boot
 }

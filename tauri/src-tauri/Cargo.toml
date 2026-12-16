@@ -2,6 +2,7 @@
 name = "shiori"
 version = "2.0.0-alpha.0"
 edition = "2021"
+default-run = "shiori"
 description = "Shiori v2 — anime capture & clip library (Tauri + Rust)"
 
 [lib]
@@ -23,7 +24,7 @@ rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 unicode-normalization = "0.1"
 unicode-general-category = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
 tokio-tungstenite = "0.26"
 futures-util = "0.3"

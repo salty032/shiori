@@ -3,8 +3,28 @@ use std::path::{Path, PathBuf};
 /// Opens a native Windows folder-picker dialog (`IFileOpenDialog` with `FOS_PICKFOLDERS`),
 /// optionally parented to `owner_hwnd` so it stays cleanly above the Shiori main window
 /// (matching `app/src/main/system/dialogs.ts` `showOpenDialogOver`).
+///
+/// Runs on a dedicated, non-pooled OS thread so `CoInitializeEx(COINIT_APARTMENTTHREADED)`
+/// always succeeds (Tokio `spawn_blocking` threads may already be initialized as MTA by WGC/WinRT,
+/// which would cause `RPC_E_CHANGED_MODE` and break Common Item Dialogs).
 #[cfg(windows)]
 pub fn pick_folder_dialog(
+    title: &str,
+    default_dir: Option<&Path>,
+    owner_hwnd: Option<isize>,
+) -> Option<PathBuf> {
+    let title_owned = title.to_string();
+    let default_owned = default_dir.map(Path::to_path_buf);
+    std::thread::Builder::new()
+        .name("shiori-folder-dialog".to_string())
+        .spawn(move || pick_folder_dialog_sta(&title_owned, default_owned.as_deref(), owner_hwnd))
+        .ok()?
+        .join()
+        .ok()?
+}
+
+#[cfg(windows)]
+fn pick_folder_dialog_sta(
     title: &str,
     default_dir: Option<&Path>,
     owner_hwnd: Option<isize>,

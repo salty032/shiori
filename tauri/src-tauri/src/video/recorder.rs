@@ -18,7 +18,7 @@ use crate::system::busy::BusyTaskKind;
 use crate::system::settings::SettingsStore;
 use crate::system::tray::set_tray_recording;
 use crate::types::Lang;
-use crate::video::ffmpeg::{get_frame_signatures, mux_video_and_pcm_audio};
+use crate::video::ffmpeg::{get_frame_signatures, get_video_frame_pts, mux_video_and_pcm_audio};
 use crate::video::frames::{
     apply_anime_gap_estimates, check_table_against_file, count_frame_table,
     find_frame_divergence, fit_grid_period_ms, is_steady_sequence, match_frames,
@@ -1166,7 +1166,10 @@ pub async fn recheck_marked_clips(
     if !ffmpeg_path.is_file() {
         return;
     }
-    let targets = db.list_clips_for_recheck();
+    let db_list = db.clone();
+    let targets = tauri::async_runtime::spawn_blocking(move || db_list.list_clips_for_recheck())
+        .await
+        .unwrap_or_default();
     if targets.is_empty() {
         return;
     }
@@ -1180,31 +1183,43 @@ pub async fn recheck_marked_clips(
         }
         let ff = ffmpeg_path.clone();
         let path = PathBuf::from(&target.filepath);
-        let decoded = tauri::async_runtime::spawn_blocking(move || get_frame_signatures(&ff, &path))
+        // Only PTS timestamps are needed here — avoid scaling/piping 32x32 frame signatures
+        let pts = tauri::async_runtime::spawn_blocking(move || get_video_frame_pts(&ff, &path))
             .await
-            .ok()
-            .and_then(|r| r.ok());
-        let Some(decoded) = decoded else {
-            continue;
-        };
-        if decoded.pts.is_empty() {
-            db.mark_frames_rechecked(target.image_id);
+            .unwrap_or_default();
+        if pts.is_empty() {
+            let db_mark = db.clone();
+            let id = target.image_id;
+            let _ = tauri::async_runtime::spawn_blocking(move || db_mark.mark_frames_rechecked(id)).await;
             continue;
         }
-        let checked = check_table_against_file(&target.frames, &decoded.pts);
+        let checked = check_table_against_file(&target.frames, &pts);
         let misaligned = checked.iter().filter(|f| f.misaligned).count();
         let usable = checked.len().saturating_sub(misaligned);
         if usable == 0 {
-            db.mark_frames_rechecked(target.image_id);
+            let db_mark = db.clone();
+            let id = target.image_id;
+            let _ = tauri::async_runtime::spawn_blocking(move || db_mark.mark_frames_rechecked(id)).await;
             continue;
         }
         let counts = count_frame_table(&checked);
-        if db
-            .save_video_frames_and_counts(target.image_id, &checked, counts, None)
-            .is_ok()
-        {
-            db.mark_frames_rechecked(target.image_id);
-            db.invalidate_clip_frames_cache(target.image_id);
+        let db_save = db.clone();
+        let id = target.image_id;
+        let saved = tauri::async_runtime::spawn_blocking(move || {
+            if db_save
+                .save_video_frames_and_counts(id, &checked, counts, None)
+                .is_ok()
+            {
+                db_save.mark_frames_rechecked(id);
+                db_save.invalidate_clip_frames_cache(id);
+                true
+            } else {
+                false
+            }
+        })
+        .await
+        .unwrap_or(false);
+        if saved {
             eprintln!(
                 "[frame-recheck] image {}: restored ({usable} usable, {misaligned} misaligned)",
                 target.image_id

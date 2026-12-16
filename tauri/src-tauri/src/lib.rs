@@ -14,7 +14,6 @@ use std::time::Duration;
 use chrono::{DateTime, Local};
 #[cfg(any(debug_assertions, test))]
 use specta_typescript::Typescript;
-use tauri::Manager;
 use tauri_specta::{collect_commands, Builder};
 
 use crate::browser::bridge::ExtensionBridge;
@@ -43,10 +42,10 @@ use crate::system::tray::create_tray;
 use crate::system::updater::AutoUpdater;
 use crate::system::version_notice::upgraded_to_version;
 use crate::system::window::{
-    attach_close_handler, emit_or_queue_notice, is_quitting, set_pending_updated_version,
+    create_main_window, emit_or_queue_notice, is_quitting, set_pending_updated_version,
     wait_for_renderer_ready_or_timeout,
 };
-use crate::types::{Lang, SettingsPatch};
+use crate::types::Lang;
 use crate::video::recorder::{recheck_marked_clips, VideoRecorder};
 use crate::video::trim::TrimCoordinator;
 
@@ -292,8 +291,8 @@ pub fn run() {
         }
     };
 
-    // Single-instance guard (distinct mutex for dev-isolated vs production)
-    let Some(_single_instance) = acquire_single_instance_lock(paths.is_dev_isolated) else {
+    // Single-instance guard (distinct mutex + named wakeup event for dev-isolated vs production)
+    let Some(mut single_instance) = acquire_single_instance_lock(paths.is_dev_isolated) else {
         return;
     };
 
@@ -308,20 +307,6 @@ pub fn run() {
     let bundled_ext_ver = check_extension_update(&paths);
     let settings = SettingsStore::load(paths.settings_path.clone());
     let initial_settings = settings.get();
-
-    // Detect upgrade from a previous run version and persist current version (bootstrap.ts:376-386)
-    let current_version = env!("CARGO_PKG_VERSION").to_string();
-    if initial_settings.last_run_version.as_deref() != Some(current_version.as_str()) {
-        if let Some(updated_to) =
-            upgraded_to_version(initial_settings.last_run_version.as_deref(), &current_version)
-        {
-            set_pending_updated_version(updated_to);
-        }
-        let _ = settings.apply_patch(SettingsPatch {
-            last_run_version: Some(Some(current_version.clone())),
-            ..Default::default()
-        });
-    }
 
     // Migrate legacy Windows Run entries (missing --hidden or Electron key) in release builds only
     migrate_startup_args();
@@ -341,6 +326,18 @@ pub fn run() {
             return;
         }
     };
+
+    // Detect upgrade from a previous run version and persist current version AFTER DB & media
+    // server init succeed (bootstrap.ts:376-386) without tripping `persist_failed_notified`.
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    if initial_settings.last_run_version.as_deref() != Some(current_version.as_str()) {
+        if let Some(updated_to) =
+            upgraded_to_version(initial_settings.last_run_version.as_deref(), &current_version)
+        {
+            set_pending_updated_version(updated_to);
+        }
+        settings.record_last_run_version(&current_version);
+    }
     let ffmpeg_path = resolve_ffmpeg_path();
 
     let hub = WsHub::new(&initial_settings);
@@ -412,24 +409,20 @@ pub fn run() {
             });
             bridge.start_listener(app.handle().clone());
 
-            // Create system tray & configure main window visibility (--hidden login startup vs normal)
+            // Start second-instance wakeup listener so relaunching Shiori opens/recreates the window
+            // even in low-memory tray mode or after --hidden login startup.
+            single_instance.start_wakeup_listener(app.handle().clone());
+
+            // Create system tray & initial main window (--hidden + low_memory_mode skips creating
+            // WebView2 altogether so Shiori idles in Rust only; normal/non-low-memory creates main
+            // via create_main_window so external navigation/new-window guards are always attached).
             if let Err(err) = create_tray(app.handle(), initial_settings.language) {
                 eprintln!("[tray] failed to create tray: {err}");
             }
             let start_hidden = is_startup_launch();
-            if let Some(win) = app.get_webview_window("main") {
-                if start_hidden && initial_settings.low_memory_mode {
-                    // Destroy initial WebView2 on low-memory login startup so Shiori idles in Rust only
-                    let _ = win.destroy();
-                } else {
-                    attach_close_handler(&win, app.handle().clone());
-                    if start_hidden {
-                        let _ = win.set_skip_taskbar(true);
-                        let _ = win.hide();
-                    } else {
-                        let _ = win.show();
-                        let _ = win.set_focus();
-                    }
+            if !(start_hidden && initial_settings.low_memory_mode) {
+                if let Err(err) = create_main_window(app.handle(), !start_hidden) {
+                    eprintln!("[window] {err}");
                 }
             }
 

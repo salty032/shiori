@@ -7,6 +7,27 @@ LangString SHIORI_CAPTURE_ROOT_IN_INSTALL_DIR 1033 "Captures or recordings are s
 LangString SHIORI_CAPTURE_ROOT_IN_INSTALL_DIR 1041 "Shiori のインストール先に、キャプチャや録画が入っています。このまま更新すると消えてしまうため、更新を中止しました。$\r$\n$\r$\n設定 > データ で、保存先を別のフォルダに変更してください。変更するときに『移動する』を選ぶと、インストール先のキャプチャや録画も新しい保存先へ移ります。そのあと、もう一度更新してください。"
 
 !ifndef BUILD_UNINSTALLER
+; Run before MUI_PAGE_WELCOME / PageReinstall so an interactive upgrade aborts
+; BEFORE the previous uninstaller executes RMDir /r on $INSTDIR.
+Page custom shioriPreReinstallCheck
+
+Function shioriPreReinstallCheck
+  StrCmp $INSTDIR "" skipPage
+  Push $R9
+  Push ""
+  Call shioriFindMedia
+  Pop $R9
+  StrCmp $R9 "" noMediaFound
+  Pop $R9
+  MessageBox MB_OK|MB_ICONSTOP|MB_TOPMOST "$(SHIORI_CAPTURE_ROOT_IN_INSTALL_DIR)"
+  Quit
+noMediaFound:
+  Pop $R9
+skipPage:
+  ; Abort inside a custom page creator silently skips the page
+  Abort
+FunctionEnd
+
 Function shioriFindMedia
   Exch $R0
   Push $R1
@@ -15,6 +36,7 @@ Function shioriFindMedia
   Push $R4
   StrCpy $R3 ""
 
+  StrCmp $INSTDIR "" done
   ClearErrors
   FindFirst $R1 $R2 "$INSTDIR$R0\*.*"
   IfErrors done

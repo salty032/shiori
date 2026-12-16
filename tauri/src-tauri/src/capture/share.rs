@@ -470,19 +470,24 @@ pub fn run_share_export(
         if run.is_canceled() {
             break;
         }
-        let Some(src) = db.resolve_media_path(item.id.0, "media", &allowed_bases) else {
-            if throttle.should_send(i + 1) {
+        let emit_progress = |done: usize, thr: &mut ProgressThrottle| {
+            if thr.should_send(done) {
                 let _ = app.emit(
                     "shiori://export-progress",
                     ProgressEvent {
-                        current: (i + 1) as i32,
+                        current: done as i32,
                         total: total as i32,
                     },
                 );
             }
+        };
+
+        let Some(src) = db.resolve_media_path(item.id.0, "media", &allowed_bases) else {
+            emit_progress(i + 1, &mut throttle);
             continue;
         };
         if !src.is_file() {
+            emit_progress(i + 1, &mut throttle);
             continue;
         }
 
@@ -493,6 +498,7 @@ pub fn run_share_export(
         let filename = unique_export_filename(&images_dir, base_name);
         if let Err(err) = std::fs::copy(&src, images_dir.join(&filename)) {
             eprintln!("[share:export] copy failed {}: {err}", src.display());
+            emit_progress(i + 1, &mut throttle);
             continue;
         }
 

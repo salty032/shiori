@@ -5,7 +5,9 @@ use tauri::{AppHandle, Emitter};
 
 use crate::capture::pipeline::CaptureDoneEvent;
 use crate::capture::tagger::{spawn_auto_tag, TaggerService};
-use crate::capture::thumb::{create_image_thumb, extract_video_thumb, thumb_path_for};
+use crate::capture::thumb::{
+    create_image_thumb, create_image_thumb_from_rgb, extract_video_thumb, thumb_path_for,
+};
 use crate::db::ShioriDb;
 use crate::system::busy::{BusyTaskKind, BusyTasks};
 use crate::system::paths::{
@@ -90,13 +92,15 @@ pub fn run_clipboard_paste(
     settings_store: &SettingsStore,
     tagger: &TaggerService,
 ) -> ClipboardPasteResult {
-    let Some((png_bytes, width, height)) = read_clipboard_image_png() else {
+    let Some(clip) = read_clipboard_image_png() else {
         return ClipboardPasteResult {
             ok: false,
             id: None,
             reason: Some("empty".to_string()),
         };
     };
+    let width = clip.width;
+    let height = clip.height;
 
     let settings = settings_store.get();
     let ts = now_ms();
@@ -108,7 +112,7 @@ pub fn run_clipboard_paste(
         };
     };
     let dest_file = dir.join(capture_file_name(ts, ".png"));
-    if std::fs::write(&dest_file, &png_bytes).is_err() {
+    if std::fs::write(&dest_file, &clip.png_bytes).is_err() {
         return ClipboardPasteResult {
             ok: false,
             id: None,
@@ -117,7 +121,11 @@ pub fn run_clipboard_paste(
     }
 
     let thumb_file = thumb_path_for(&db.paths, &dest_file, ".jpg");
-    let thumb_ok = create_image_thumb(&dest_file, &thumb_file).is_ok();
+    let thumb_ok = if let Some(ref rgb) = clip.rgb {
+        create_image_thumb_from_rgb(rgb, &thumb_file).is_ok()
+    } else {
+        create_image_thumb(&dest_file, &thumb_file).is_ok()
+    };
     let thumb_str = if thumb_ok {
         Some(thumb_file.to_string_lossy().to_string())
     } else {
@@ -295,7 +303,9 @@ pub fn run_import_files(
             if create_image_thumb(&dest_file, &tf).is_ok() {
                 thumb_path_opt = Some(tf);
             }
-            if is_decodable_image_ext(&raw_path) && width.is_none() && thumb_path_opt.is_none() {
+            // Match Electron's full-decode validation: if a decodable image format fails full pixel
+            // decode (create_image_thumb fails), reject it even if the 24-byte header parsed cleanly.
+            if is_decodable_image_ext(&raw_path) && thumb_path_opt.is_none() {
                 let _ = std::fs::remove_file(&dest_file);
                 errors.push(format!("not a valid image: {fname}"));
                 continue;
