@@ -76,11 +76,23 @@ pub struct ThumbRefineResult {
 }
 
 /// Refines time-matched `StoredFrame` rows against source-frame 32×32 grayscale thumbnails.
-/// Direct port of `refineByThumbnails` in `app/src/main/video/frame-thumbs.ts`.
+/// Direct port of `refineByThumbnails` in `app/src/main/video/frame-thumbs.ts`, extended with
+/// optional boundary neighbors (just before/after `matches`) so head/tail frames cannot silently
+/// match an out-of-window neighbor and pre-start / post-stop uncaptured boundary ghosts are trimmed.
 pub fn refine_by_thumbnails(
     matches: &[StoredFrame],
     thumbs: &HashMap<u64, String>,
     signatures: &[Vec<u8>],
+) -> ThumbRefineResult {
+    refine_by_thumbnails_with_neighbors(matches, thumbs, signatures, &[], &[])
+}
+
+fn refine_by_thumbnails_with_neighbors(
+    matches: &[StoredFrame],
+    thumbs: &HashMap<u64, String>,
+    signatures: &[Vec<u8>],
+    leading_neighbors: &[Vec<f64>],
+    trailing_neighbors: &[Vec<f64>],
 ) -> ThumbRefineResult {
     let sig_len = signatures.first().map(|s| s.len()).unwrap_or(0);
     let own: Vec<Option<Vec<f64>>> = matches
@@ -106,12 +118,20 @@ pub fn refine_by_thumbnails(
         let Some(ref t) = own[k] else {
             continue;
         };
-        let has_near_diff = [k.checked_sub(1), k.checked_add(1)]
+        let has_inner_diff = [k.checked_sub(1), k.checked_add(1)]
             .into_iter()
             .flatten()
             .filter_map(|idx| own.get(idx).and_then(|o| o.as_ref()))
             .any(|r| cosine_sim(r, t) < SAME_PICTURE);
-        if !has_near_diff {
+        let has_leading_diff = k == 0
+            && leading_neighbors
+                .last()
+                .is_some_and(|r| cosine_sim(r, t) < SAME_PICTURE);
+        let has_trailing_diff = k + 1 == out.len()
+            && trailing_neighbors
+                .first()
+                .is_some_and(|r| cosine_sim(r, t) < SAME_PICTURE);
+        if !has_inner_diff && !has_leading_diff && !has_trailing_diff {
             continue;
         }
 
@@ -123,6 +143,21 @@ pub fn refine_by_thumbnails(
             let j = (k as isize) + delta;
             if j >= 0 && (j as usize) < own.len() {
                 if let Some(ref r) = own[j as usize] {
+                    if cosine_sim(r, t) < SAME_PICTURE {
+                        rivals.push(r.as_slice());
+                    }
+                }
+            } else if j < 0 {
+                let back = (-j) as usize;
+                if back <= leading_neighbors.len() {
+                    let r = &leading_neighbors[leading_neighbors.len() - back];
+                    if cosine_sim(r, t) < SAME_PICTURE {
+                        rivals.push(r.as_slice());
+                    }
+                }
+            } else {
+                let ahead = (j as usize) - own.len();
+                if let Some(r) = trailing_neighbors.get(ahead) {
                     if cosine_sim(r, t) < SAME_PICTURE {
                         rivals.push(r.as_slice());
                     }
@@ -196,6 +231,31 @@ pub fn refine_by_thumbnails(
             out[k].frame_index = out[k - 1].frame_index;
             out[k].captured = false;
             moved += 1;
+        }
+    }
+
+    // Trim pre-recording boundary ghosts: if row 0 is uncaptured at frame 0 while the next row
+    // actually occupies frame 0, row 0 finished before recording captured its first frame.
+    while out.len() > 1
+        && !out[0].captured
+        && out[0].frame_index == 0
+        && out[1].frame_index == 0
+    {
+        out.remove(0);
+    }
+
+    // Trim post-recording boundary ghosts: if the final row is uncaptured at the last encoded
+    // frame while the preceding row already occupies that final frame, recording stopped before it.
+    let last_sig_idx = signatures.len().saturating_sub(1);
+    while out.len() > 1 {
+        let last = out.len() - 1;
+        if !out[last].captured
+            && out[last].frame_index == last_sig_idx
+            && out[last - 1].frame_index == last_sig_idx
+        {
+            out.pop();
+        } else {
+            break;
         }
     }
 
@@ -443,11 +503,54 @@ pub fn rematch_from_pictures(
     let mut refined = None;
 
     if use_thumbs && source.iter().any(|f| f.thumb.is_some()) {
+        let sig_len = signatures.first().map(|s| s.len()).unwrap_or(0);
         let thumbs: HashMap<u64, String> = source
             .iter()
             .filter_map(|f| f.thumb.as_ref().map(|t| (f.media_time.to_bits(), t.clone())))
             .collect();
-        let r = refine_by_thumbnails(&matches, &thumbs, signatures);
+        let decode_norm = |sf: &SourceFrame| -> Option<Vec<f64>> {
+            let raw = decode_thumb(sf.thumb.as_deref())?;
+            if raw.len() == sig_len {
+                normalize_pixels(&raw)
+            } else {
+                None
+            }
+        };
+        let span = CANDIDATE_SPAN as usize;
+        let leading_neighbors: Vec<Vec<f64>> = matches
+            .first()
+            .and_then(|first| {
+                source
+                    .iter()
+                    .position(|s| s.media_time.to_bits() == first.media_time.to_bits())
+            })
+            .map(|pos| {
+                let start = pos.saturating_sub(span);
+                source[start..pos].iter().filter_map(decode_norm).collect()
+            })
+            .unwrap_or_default();
+        let trailing_neighbors: Vec<Vec<f64>> = matches
+            .last()
+            .and_then(|last| {
+                source
+                    .iter()
+                    .rposition(|s| s.media_time.to_bits() == last.media_time.to_bits())
+            })
+            .map(|pos| {
+                let end = (pos + 1 + span).min(source.len());
+                source[(pos + 1)..end]
+                    .iter()
+                    .filter_map(decode_norm)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let r = refine_by_thumbnails_with_neighbors(
+            &matches,
+            &thumbs,
+            signatures,
+            &leading_neighbors,
+            &trailing_neighbors,
+        );
         matches = r.matches;
         refined = Some(RematchRefinement::Thumbnails {
             decided: r.decided,
@@ -610,5 +713,52 @@ mod tests {
             uncaptured, 0,
             "every captured frame must stay captured without false drops"
         );
+    }
+
+    #[test]
+    fn refine_trims_pre_start_ghost_and_fixes_tail_using_out_of_window_neighbors() {
+        // Video captured patterns [p1, p2, p3, p4] (4 frames: indices 0..3).
+        // Pre-start source frame p0 ended before frame 0, while trailing frame p4 sits just
+        // outside time-matched rows [p0, p1, p2, p3] -> previously row 0 stayed as a false
+        // uncaptured ghost and row 3 silently stayed on frame 3 (which actually holds p4!).
+        let p0 = make_pattern(10);
+        let p1 = make_pattern(20);
+        let p2 = make_pattern(30);
+        let p3 = make_pattern(40);
+        let p4 = make_pattern(50);
+
+        let signatures = vec![p1.clone(), p2.clone(), p3.clone(), p4.clone()];
+        let mut thumbs = HashMap::new();
+        thumbs.insert(0.0f64.to_bits(), b64(&p0));
+        thumbs.insert(1.0f64.to_bits(), b64(&p1));
+        thumbs.insert(2.0f64.to_bits(), b64(&p2));
+        thumbs.insert(3.0f64.to_bits(), b64(&p3));
+
+        let initial: Vec<StoredFrame> = (0..4)
+            .map(|i| StoredFrame {
+                media_time: i as f64,
+                frame_index: i,
+                captured: true,
+                verified: FrameVerify::Unknown,
+                misaligned: false,
+                presented_frames: Some(i as i64),
+                anime_gap_missing: None,
+            })
+            .collect();
+
+        let trailing = vec![normalize_pixels(&p4).unwrap()];
+        let res = refine_by_thumbnails_with_neighbors(&initial, &thumbs, &signatures, &[], &trailing);
+
+        // Pre-start ghost p0 is trimmed; remaining rows p1, p2, p3 map 1:1 to frames 0, 1, 2
+        assert_eq!(res.matches.len(), 3);
+        assert_eq!(res.matches[0].media_time, 1.0);
+        assert_eq!(res.matches[0].frame_index, 0);
+        assert!(res.matches[0].captured);
+        assert_eq!(res.matches[1].media_time, 2.0);
+        assert_eq!(res.matches[1].frame_index, 1);
+        assert!(res.matches[1].captured);
+        assert_eq!(res.matches[2].media_time, 3.0);
+        assert_eq!(res.matches[2].frame_index, 2);
+        assert!(res.matches[2].captured);
     }
 }
