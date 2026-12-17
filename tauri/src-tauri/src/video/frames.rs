@@ -2,7 +2,9 @@ use serde_json::Value;
 
 use crate::types::{ClipFrames, ClipGap, FiniteF64};
 
-const CAPTURE_LATENCY_MS: f64 = 17.0;
+// Calibrated to measured WGC capture latency (~21-36ms across 24/25/30fps recordings) so
+// match_frames' 1-period search window covers the full WGC range without ceiling clipping.
+const CAPTURE_LATENCY_MS: f64 = 22.0;
 const CELL_DIFF: i16 = 5;
 const CHANGED_CELLS: usize = 3;
 const MISALIGN_SUSTAIN: usize = 3;

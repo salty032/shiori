@@ -22,10 +22,17 @@ const TIME_TOLERANCE_MS: f64 = 6.0;
 const STAY_ON_CHANGE: f64 = 6.0;
 const ADVANCE_WITHOUT_CHANGE: f64 = 1.0;
 const CANDIDATE_FRAMES: isize = 3;
-const TYPICAL_DELAY_MS: f64 = 13.0;
+const TYPICAL_DELAY_MS: f64 = 22.0;
 const DELAY_SPREAD_MS: f64 = 5.0;
 const DELAY_PRIOR: f64 = 3.0;
 const SEARCH_BELOW_MS: i64 = 10;
+/// `align_whole_recording` penalizes advancing a source frame when consecutive captured frames
+/// look identical (`ADVANCE_WITHOUT_CHANGE`). That assumption only holds when capture genuinely
+/// oversamples the video (e.g. constant 60fps capture of 24/30fps anime). Event-driven WGC
+/// delivers ~1 frame per video frame (`ratio ~= 1.0`), so on anime (held drawings on 2s/3s)
+/// running the DP on a ~1:1 stream merges consecutive WGC captures onto one source frame and
+/// falsely marks 20-25% of captured frames as `uncaptured`.
+const MIN_OVERSAMPLE_RATIO_FOR_ALIGN: f64 = 1.5;
 
 pub fn decode_thumb(b64: Option<&str>) -> Option<Vec<u8>> {
     let raw = b64?;
@@ -333,7 +340,7 @@ pub fn align_whole_recording(
     if rows.is_empty() || drawn_at.is_empty() || changed.len() != drawn_at.len() {
         return None;
     }
-    if period_ms <= median_interval(drawn_at, false) {
+    if period_ms < median_interval(drawn_at, false) * MIN_OVERSAMPLE_RATIO_FOR_ALIGN {
         return None;
     }
 
@@ -569,6 +576,39 @@ mod tests {
             .matches;
         assert!(
             align_whole_recording(&rows, &source, &drawn_at, &changed, (0, 20), period_ms).is_none()
+        );
+    }
+
+    #[test]
+    fn rematch_skips_viterbi_align_on_1_to_1_wgc_anime_and_keeps_zero_uncaptured() {
+        // Reproduces real 29.97fps DRM anime captured 1:1 by WGC on a 200Hz display:
+        // WGC intervals [30, 32, 38]ms have median 32.0ms (< 33.367ms source period),
+        // and anime holds drawings on 3s (2/3 of frames have identical pixels).
+        let period_ms = 1000.0 / 29.97;
+        let n = 60usize;
+        let source: Vec<SourceFrame> = (0..n)
+            .map(|k| SourceFrame {
+                media_time: (k as f64) * period_ms / 1000.0,
+                display_at: 10_000.0 + (k as f64) * period_ms,
+                presented_frames: Some(k as i64),
+                thumb: None,
+            })
+            .collect();
+        let jitter = [0.0, -3.3, -4.7];
+        let drawn_at: Vec<f64> = (0..n)
+            .map(|k| 10_000.0 + (k as f64) * period_ms + 24.0 + jitter[k % 3])
+            .collect();
+        let signatures: Vec<Vec<u8>> = (0..n).map(|k| make_pattern((k / 3 + 1) as u8)).collect();
+
+        let res = rematch_from_pictures(&source, &drawn_at, &signatures, true).expect("rematch");
+        assert!(
+            res.refined.is_none(),
+            "1:1 WGC capture must not invoke oversampled Viterbi DP aligner"
+        );
+        let uncaptured = res.matches.iter().filter(|m| !m.captured).count();
+        assert_eq!(
+            uncaptured, 0,
+            "every captured frame must stay captured without false drops"
         );
     }
 }
