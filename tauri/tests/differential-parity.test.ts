@@ -10,7 +10,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -21,7 +21,13 @@ import {
   normalizeSearchText,
 } from '../../app/src/shared/normalize'
 import { urlHost } from '../../app/src/shared/url-host'
-import { normalizeCaptureHotkey } from '../../app/src/shared/hotkey'
+import { NAMED_CAPTURE_KEY_VALUES, normalizeCaptureHotkey } from '../../app/src/shared/hotkey'
+import {
+  FRAME_THUMB_SIZE,
+  readGeneratedBlock,
+  renderExtensionBlocks,
+  renderRustWireLimitsBlock,
+} from '../../app/src/shared/wire-limits'
 import { decodeTimesheet, encodeTimesheet } from '../../app/src/shared/timesheet'
 import { matchFrames } from '../../app/src/main/video/frame-match'
 import { checkTableAgainstFile, findFrameDivergence } from '../../app/src/main/video/frame-verify'
@@ -771,5 +777,31 @@ describe('Differential Parity: Electron TS vs Tauri Rust', () => {
     })
     expect(rustCorrupt.loadProblem).toBe('corrupt')
     expect(rustCorrupt.settings.thumbnailSize).toBe(230)
+  })
+
+  it('10. Shared wire-limits constants stay in sync across TS, extension JS, and Rust', () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+    for (const block of renderExtensionBlocks(NAMED_CAPTURE_KEY_VALUES)) {
+      const extSource = readFileSync(path.join(repoRoot, 'extension', block.file), 'utf-8')
+      expect(
+        readGeneratedBlock(extSource, block.id),
+        `extension/${block.file} (${block.id}) is out of sync — run npm run ext:limits --prefix app`,
+      ).toBe(block.text)
+    }
+
+    const rustBlock = renderRustWireLimitsBlock()
+    const rustSource = readFileSync(path.join(repoRoot, rustBlock.file), 'utf-8')
+    expect(
+      readGeneratedBlock(rustSource, rustBlock.id),
+      `${rustBlock.file} (${rustBlock.id}) is out of sync — run npm run ext:limits --prefix app`,
+    ).toBe(rustBlock.text)
+
+    const ffmpegSource = readFileSync(
+      path.join(repoRoot, 'tauri/src-tauri/src/video/ffmpeg.rs'),
+      'utf-8',
+    )
+    const gridMatch = /const SIGNATURE_GRID:\s*usize\s*=\s*(\d+);/.exec(ffmpegSource)
+    expect(gridMatch, 'SIGNATURE_GRID constant missing in ffmpeg.rs').not.toBeNull()
+    expect(Number(gridMatch![1])).toBe(FRAME_THUMB_SIZE)
   })
 })

@@ -16,24 +16,27 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::browser::hotkey::capture_hotkey_main_key;
 use crate::types::{Lang, Settings};
 
-/// Matches `app/src/shared/wire-limits.ts`.
+// ==== ここから自動生成: wire-limits ====
+// 以下は app/src/shared/wire-limits.ts が原本。**手で書き換えない**（test:parity が落とす）。
+// 直すときは wire-limits.ts を変えてから app/ で `npm run ext:limits` を実行する。
 pub const WS_PORTS: &[u16] = &[39821, 41821, 43821, 45821];
 pub const MAX_TITLE_LENGTH: usize = 500;
 pub const MAX_URL_LENGTH: usize = 2048;
-pub const MAX_WS_PAYLOAD_BYTES: usize = 16 * 1024;
+pub const MAX_WS_PAYLOAD_BYTES: usize = 16384;
 pub const MAX_REQUEST_ID_LENGTH: usize = 80;
-pub const MAX_TIMECODE_SECONDS: f64 = 10_000_000.0;
-pub const MIN_SCREEN_COORD: f64 = -100_000.0;
-pub const MAX_SCREEN_COORD: f64 = 100_000.0;
+pub const MAX_TIMECODE_SECONDS: f64 = 10000000.0;
+pub const MIN_SCREEN_COORD: f64 = -100000.0;
+pub const MAX_SCREEN_COORD: f64 = 100000.0;
 pub const MIN_SCREEN_SIZE: f64 = 1.0;
-pub const MAX_SCREEN_SIZE: f64 = 20_000.0;
+pub const MAX_SCREEN_SIZE: f64 = 20000.0;
 pub const MIN_DEVICE_PIXEL_RATIO: f64 = 0.25;
 pub const MAX_DEVICE_PIXEL_RATIO: f64 = 8.0;
-pub const MIN_SOURCE_FRAME_MS: f64 = 1000.0 / 120.0;
-pub const MAX_SOURCE_FRAME_MS: f64 = 1000.0 / 10.0;
-pub const MAX_EPOCH_MS: f64 = 4_102_444_800_000.0;
-pub const MAX_PRESENTED_FRAMES: f64 = 100_000_000.0;
+pub const MIN_SOURCE_FRAME_MS: f64 = 8.333333333333334;
+pub const MAX_SOURCE_FRAME_MS: f64 = 100.0;
+pub const MAX_EPOCH_MS: f64 = 4102444800000.0;
+pub const MAX_PRESENTED_FRAMES: f64 = 100000000.0;
 pub const FRAME_THUMB_BASE64_LENGTH: usize = 1368;
+// ==== ここまで自動生成: wire-limits ====
 const MAX_VERSION_LENGTH: usize = 32;
 
 #[derive(Debug, Clone, Copy)]

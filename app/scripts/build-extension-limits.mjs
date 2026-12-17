@@ -14,28 +14,31 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { renderExtensionBlocks, writeGeneratedBlock } from '../src/shared/wire-limits.ts'
+import { renderExtensionBlocks, renderRustWireLimitsBlock, writeGeneratedBlock } from '../src/shared/wire-limits.ts'
 import { NAMED_CAPTURE_KEY_VALUES } from '../src/shared/hotkey.ts'
 
-const extensionDir = join(dirname(fileURLToPath(import.meta.url)), '../../extension')
+const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '../..')
+const extensionDir = join(repoRoot, 'extension')
 
 const byFile = new Map()
 for (const block of renderExtensionBlocks(NAMED_CAPTURE_KEY_VALUES)) {
-  if (!byFile.has(block.file)) byFile.set(block.file, [])
-  byFile.get(block.file).push(block)
+  const rel = `extension/${block.file}`
+  if (!byFile.has(rel)) byFile.set(rel, { path: join(extensionDir, block.file), blocks: [] })
+  byFile.get(rel).blocks.push(block)
 }
+const rustBlock = renderRustWireLimitsBlock()
+byFile.set(rustBlock.file, { path: join(repoRoot, rustBlock.file), blocks: [rustBlock] })
 
 let changed = 0
-for (const [file, blocks] of byFile) {
-  const path = join(extensionDir, file)
+for (const [rel, { path, blocks }] of byFile) {
   const before = readFileSync(path, 'utf-8')
   let after = before
   for (const block of blocks) after = writeGeneratedBlock(after, block.id, block.text)
   if (after !== before) {
     writeFileSync(path, after)
     changed++
-    console.log(`更新: extension/${file}`)
+    console.log(`更新: ${rel}`)
   } else {
-    console.log(`変更なし: extension/${file}`)
+    console.log(`変更なし: ${rel}`)
   }
 }

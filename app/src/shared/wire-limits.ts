@@ -246,6 +246,43 @@ export function renderExtensionBlocks(namedCaptureKeys: ReadonlySet<string>): Ge
   ]
 }
 
+function rustF64(value: number): string {
+  return Number.isInteger(value) ? `${value}.0` : String(value)
+}
+
+/**
+ * Tauri（Rust）側の `browser/ws_server.rs` へ差し込む定数ブロックを組み立てる。
+ * 拡張側と同じ原本から生成し、Rust・TS・拡張の 3 箇所が黙ってズレるのを防ぐ。
+ */
+export function renderRustWireLimitsBlock(): GeneratedBlock {
+  const lines = [
+    '// 以下は app/src/shared/wire-limits.ts が原本。**手で書き換えない**（test:parity が落とす）。',
+    '// 直すときは wire-limits.ts を変えてから app/ で `npm run ext:limits` を実行する。',
+    `pub const WS_PORTS: &[u16] = &[${WS_PORTS.join(', ')}];`,
+    `pub const MAX_TITLE_LENGTH: usize = ${MAX_TITLE_LENGTH};`,
+    `pub const MAX_URL_LENGTH: usize = ${MAX_URL_LENGTH};`,
+    `pub const MAX_WS_PAYLOAD_BYTES: usize = ${MAX_WS_PAYLOAD_BYTES};`,
+    `pub const MAX_REQUEST_ID_LENGTH: usize = ${MAX_REQUEST_ID_LENGTH};`,
+    `pub const MAX_TIMECODE_SECONDS: f64 = ${rustF64(MAX_TIMECODE_SECONDS)};`,
+    `pub const MIN_SCREEN_COORD: f64 = ${rustF64(MIN_SCREEN_COORD)};`,
+    `pub const MAX_SCREEN_COORD: f64 = ${rustF64(MAX_SCREEN_COORD)};`,
+    `pub const MIN_SCREEN_SIZE: f64 = ${rustF64(MIN_SCREEN_SIZE)};`,
+    `pub const MAX_SCREEN_SIZE: f64 = ${rustF64(MAX_SCREEN_SIZE)};`,
+    `pub const MIN_DEVICE_PIXEL_RATIO: f64 = ${rustF64(MIN_DEVICE_PIXEL_RATIO)};`,
+    `pub const MAX_DEVICE_PIXEL_RATIO: f64 = ${rustF64(MAX_DEVICE_PIXEL_RATIO)};`,
+    `pub const MIN_SOURCE_FRAME_MS: f64 = ${rustF64(MIN_SOURCE_FRAME_MS)};`,
+    `pub const MAX_SOURCE_FRAME_MS: f64 = ${rustF64(MAX_SOURCE_FRAME_MS)};`,
+    `pub const MAX_EPOCH_MS: f64 = ${rustF64(MAX_EPOCH_MS)};`,
+    `pub const MAX_PRESENTED_FRAMES: f64 = ${rustF64(MAX_PRESENTED_FRAMES)};`,
+    `pub const FRAME_THUMB_BASE64_LENGTH: usize = ${FRAME_THUMB_BASE64_LENGTH};`,
+  ]
+  return {
+    file: 'tauri/src-tauri/src/browser/ws_server.rs',
+    id: 'wire-limits',
+    text: lines.join('\n'),
+  }
+}
+
 function blockPattern(id: string): RegExp {
   return new RegExp(
     `(^[^\\S\\r\\n]*// ==== ここから自動生成: ${id} ====[^\\S\\r\\n]*\\r?\\n)([\\s\\S]*?)(^[^\\S\\r\\n]*// ==== ここまで自動生成: ${id} ====)`,
