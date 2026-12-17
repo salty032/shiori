@@ -28,7 +28,13 @@ export default function ShortcutsFlyout({ anchorEl, onClose }: Props) {
   const { t } = useT()
   const captureHotkey = useSettingsStore((st) => st.settings.captureHotkey)
   const clipHotkey = useSettingsStore((st) => st.settings.clipHotkey)
-  const groups = shortcutGroups(t, { capture: captureHotkey, clip: clipHotkey })
+  const replayEnabled = useSettingsStore((st) => st.settings.replayEnabled)
+  const replayHotkey = useSettingsStore((st) => st.settings.replayHotkey)
+  const groups = shortcutGroups(t, {
+    capture: captureHotkey,
+    clip: clipHotkey,
+    replay: replayEnabled ? replayHotkey : undefined,
+  })
   const panelRef = useRef<HTMLDivElement>(null)
   const [pos, setPos] = useState<{ left: number; bottom: number } | null>(null)
   const [closing, setClosing] = useState(false)

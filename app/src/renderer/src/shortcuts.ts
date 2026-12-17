@@ -19,13 +19,14 @@ import { VOLUME_STEP } from './video/volumeStep'
 type ShortcutGroup = { title: string; items: { keys: string; desc: string }[]; note?: string }
 
 // キャプチャのホットキーは設定で変えられるので、今の設定の値を受け取って出す。
-export function shortcutGroups(t: Translate['t'], hotkeys: { capture: string; clip: string }): ShortcutGroup[] {
+export function shortcutGroups(t: Translate['t'], hotkeys: { capture: string; clip: string; replay?: string }): ShortcutGroup[] {
   return [
     {
       title: t('shortcuts.group.capture'),
       items: [
         { keys: hotkeys.capture, desc: t('shortcuts.captureStill') },
         { keys: hotkeys.clip, desc: t('shortcuts.captureClip') },
+        ...(hotkeys.replay ? [{ keys: hotkeys.replay, desc: t('shortcuts.captureReplay') }] : []),
       ],
       note: t('shortcuts.hint'),
     },

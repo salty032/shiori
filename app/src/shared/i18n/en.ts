@@ -172,6 +172,7 @@ export const en: Record<keyof typeof ja, string> = {
   'shortcuts.group.capture': 'Capture (while a video plays in the browser)',
   'shortcuts.captureStill': 'Capture a still',
   'shortcuts.captureClip': 'Record a clip (press again to stop)',
+  'shortcuts.captureReplay': 'Save a replay of recent moments',
   'shortcuts.group.global': 'Global',
   'shortcuts.group.viewer': 'Viewer',
   'shortcuts.group.timesheet': 'Timesheet',

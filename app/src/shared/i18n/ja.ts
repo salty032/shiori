@@ -188,6 +188,7 @@ export const ja = {
   'shortcuts.group.capture': 'キャプチャ（ブラウザで再生中に）',
   'shortcuts.captureStill': '静止画を撮る',
   'shortcuts.captureClip': '動画を録画する（もう一度押すと止める）',
+  'shortcuts.captureReplay': '直前の映像をリプレイ保存する',
   'shortcuts.group.global': '全体',
   'shortcuts.group.viewer': 'ビューア',
   'shortcuts.group.timesheet': 'タイムシート',
