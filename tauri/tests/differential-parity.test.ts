@@ -208,7 +208,7 @@ describe('Differential Parity: Electron TS vs Tauri Rust', () => {
     const drawnAt: number[] = []
     const originalPts: number[] = []
     for (let k = 0; k < 105; k++) {
-      drawnAt.push(1000.0 + 17.0 + k * (1000.0 / 60.0))
+      drawnAt.push(1000.0 + 25.0 + k * (1000.0 / 60.0))
       originalPts.push(k / 60.0)
     }
     const inSec = 0.25
@@ -265,7 +265,9 @@ describe('Differential Parity: Electron TS vs Tauri Rust', () => {
 
     const tsMatch = matchFrames(sources, drawnAt)
     expect(tsMatch).not.toBeNull()
-    expect(rust.offsetMs).toEqual(tsMatch!.offsetMs)
+    // Tauri WGC calibrates CAPTURE_LATENCY_MS to 22ms (vs Electron getDisplayMedia's 17ms),
+    // so an all-tied search window centers 5ms higher while producing identical frame matches.
+    expect(rust.offsetMs).toEqual(tsMatch!.offsetMs + 5)
     expect(
       rust.matched.map((f) => ({
         mediaTime: f.mediaTime,
