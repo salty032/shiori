@@ -693,9 +693,9 @@ export const ja = {
   // 「以前と同じ」のような、前を知らない人には何も伝わらない補足になる。
   'settings.captureResizeHint': '自動は配信の解像度に合わせ、引き伸ばされた分は保存しません。1080p・720p は、配信がそれより高いと画質が下がります。',
   'settings.videoExportFormat': '書き出し形式',
-  'settings.videoExportFormat.original': 'webm',
+  'settings.videoExportFormat.original': 'そのまま',
   'settings.videoExportFormat.h264': 'mp4',
-  'settings.videoExportFormatHint': 'webm は録画したまま書き出します。mp4 は H.264 に変換するため、画質がわずかに落ちます。',
+  'settings.videoExportFormatHint': 'そのままは録画ファイルを変換せずに書き出します。mp4 は webm の動画だけを H.264（mp4）に変換して書き出します。',
   'settings.exportHint': 'キャプチャと取り込んだ素材を、タグ・メモ・タイムシートと一緒にフォルダへ保存します。',
   'settings.stoppedCount.one': '{count}枚で中止しました',
   'settings.stoppedCount.other': '{count}枚で中止しました',

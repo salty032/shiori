@@ -37,6 +37,9 @@ const WATCHER_POLL_MS: u64 = 600;
 const TARGET_STALE_SECS: u64 = 12;
 const PAUSE_GRACE_SECS: u64 = 4;
 const FRAME_FEED_REARM_MS: u64 = 2500;
+const GEOMETRY_SETTLE_MS: u64 = 1200;
+const MIN_REPLAY_WIDTH: u32 = 240;
+const MIN_REPLAY_HEIGHT: u32 = 180;
 const MAX_VIDEO_RING_BYTES: usize = 128 * 1024 * 1024;
 const MAX_SOURCE_RING_FRAMES: usize = 4000;
 const MIN_REPLAY_FRAMES: usize = 12;
@@ -498,6 +501,55 @@ struct SessionKey {
     replay_seconds: u64,
 }
 
+/// Filters out tiny hover previews and videos that are mostly scrolled off-screen (e.g. 1704x148).
+fn is_replay_geometry_valid(crop_w: u32, crop_h: u32, video_size: Option<(u32, u32)>) -> bool {
+    if crop_w < MIN_REPLAY_WIDTH || crop_h < MIN_REPLAY_HEIGHT {
+        return false;
+    }
+    if let Some((vw, vh)) = video_size {
+        if vw > 0 && vh > 0 {
+            let src_ar = f64::from(vw) / f64::from(vh);
+            let crop_ar = f64::from(crop_w) / f64::from(crop_h);
+            let ratio = (crop_ar / src_ar).max(src_ar / crop_ar);
+            if ratio > 1.8 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Debounces Replay Buffer start/restart so scrolling, resizing, or hovering previews
+/// does not thrash WGC/FFmpeg/WASAPI processes.
+#[derive(Default)]
+struct GeometryStabilityGate {
+    pending: Option<(SessionKey, Instant)>,
+}
+
+impl GeometryStabilityGate {
+    fn reset(&mut self) {
+        self.pending = None;
+    }
+
+    fn is_settled(&mut self, key: &SessionKey, now: Instant) -> bool {
+        match &self.pending {
+            Some((prev, since)) if prev == key => {
+                if now.saturating_duration_since(*since) >= Duration::from_millis(GEOMETRY_SETTLE_MS)
+                {
+                    self.pending = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => {
+                self.pending = Some((key.clone(), now));
+                false
+            }
+        }
+    }
+}
+
 struct ActiveReplaySession {
     key: SessionKey,
     video_ring: VideoRingBuffer,
@@ -648,6 +700,7 @@ impl ReplayManager {
             let mut paused_since: Option<Instant> = None;
             let mut last_active_url: Option<String> = None;
             let mut last_rearm_sent = Instant::now() - Duration::from_secs(10);
+            let mut stability_gate = GeometryStabilityGate::default();
             loop {
                 let _ = tokio::time::timeout(
                     Duration::from_millis(WATCHER_POLL_MS),
@@ -667,6 +720,7 @@ impl ReplayManager {
                     || !ffmpeg_path.is_file()
                 {
                     paused_since = None;
+                    stability_gate.reset();
                     mgr.stop_active(&bridge);
                     continue;
                 }
@@ -675,12 +729,19 @@ impl ReplayManager {
                     bridge.snapshot_target();
                 let (playing_opt, frame_dur_ms) = bridge.snapshot_replay_state();
 
+                let has_active = mgr.active.lock().map(|g| g.is_some()).unwrap_or(false);
                 let stale = tc_age
                     .map(|a| a > Duration::from_secs(TARGET_STALE_SECS))
                     .unwrap_or(true);
                 if playing_opt == Some(false) {
+                    if !has_active {
+                        paused_since = None;
+                        stability_gate.reset();
+                        continue;
+                    }
                     let since = paused_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= Duration::from_secs(PAUSE_GRACE_SECS) {
+                        stability_gate.reset();
                         mgr.stop_active(&bridge);
                         continue;
                     }
@@ -691,10 +752,12 @@ impl ReplayManager {
                 let (Some(tc), Some(browser_win), Some(video_rect)) =
                     (tc_opt, browser_win_opt, video_rect_opt)
                 else {
+                    stability_gate.reset();
                     mgr.stop_active(&bridge);
                     continue;
                 };
                 if stale || video_rect.width <= 10.0 || video_rect.height <= 10.0 {
+                    stability_gate.reset();
                     mgr.stop_active(&bridge);
                     continue;
                 }
@@ -703,6 +766,7 @@ impl ReplayManager {
                 let cx = browser_win.left + browser_win.width / 2.0;
                 let cy = browser_win.top + browser_win.height / 2.0;
                 let Some(display) = display_at_point(&displays, cx, cy).cloned() else {
+                    stability_gate.reset();
                     mgr.stop_active(&bridge);
                     continue;
                 };
@@ -714,9 +778,18 @@ impl ReplayManager {
                     display.physical.height as u32,
                     display.clone(),
                 ) else {
+                    stability_gate.reset();
                     mgr.stop_active(&bridge);
                     continue;
                 };
+                let video_dims = tc
+                    .video_size
+                    .map(|v| (v.width.round().max(0.0) as u32, v.height.round().max(0.0) as u32));
+                if !is_replay_geometry_valid(phys_crop.w, phys_crop.h, video_dims) {
+                    stability_gate.reset();
+                    mgr.stop_active(&bridge);
+                    continue;
+                }
 
                 let browser_window = compute_video_crop(
                     browser_win,
@@ -743,6 +816,7 @@ impl ReplayManager {
                 });
                 let Some(bw) = browser_window else {
                     // Browser window minimized or closed
+                    stability_gate.reset();
                     mgr.stop_active(&bridge);
                     continue;
                 };
@@ -772,6 +846,7 @@ impl ReplayManager {
                     .and_then(|g| g.as_ref().map(|s| s.key == desired_key && s.is_alive()))
                     .unwrap_or(false);
                 if already_ok {
+                    stability_gate.reset();
                     // Re-arm extension frame reporting if the page navigated to a new URL or
                     // extension reconnected (no source frames received while video is playing).
                     let url_changed = tc.url.is_some() && tc.url != last_active_url;
@@ -797,8 +872,12 @@ impl ReplayManager {
                     continue;
                 }
 
-                // Tear down stale or mismatched session and start fresh for the new geometry
+                // Tear down stale or mismatched session, then wait for geometry to settle
+                // before spawning a new WGC/FFmpeg/WASAPI pipeline.
                 mgr.stop_active(&bridge);
+                if !stability_gate.is_settled(&desired_key, Instant::now()) {
+                    continue;
+                }
 
                 let even_w = (phys_crop.w & !1).max(2);
                 let even_h = (phys_crop.h & !1).max(2);
@@ -1316,5 +1395,37 @@ mod tests {
         assert_eq!(g2.clusters.front().unwrap().pts_ms, 0);
         assert!(g2.clusters.front().unwrap().is_keyframe);
         assert_eq!(g2.clusters.back().unwrap().pts_ms, 9500);
+    }
+
+    #[test]
+    fn replay_geometry_filter_rejects_tiny_previews_and_scrolled_slivers() {
+        assert!(is_replay_geometry_valid(1280, 720, Some((1920, 1080))));
+        assert!(is_replay_geometry_valid(480, 480, Some((480, 480))));
+        assert!(!is_replay_geometry_valid(200, 150, Some((1920, 1080))));
+        assert!(!is_replay_geometry_valid(1704, 148, Some((1920, 1080))));
+        assert!(!is_replay_geometry_valid(1704, 220, Some((1920, 1080))));
+    }
+
+    #[test]
+    fn geometry_stability_gate_debounces_scrolling_until_settled() {
+        let mut gate = GeometryStabilityGate::default();
+        let make_key = |y: u32| SessionKey {
+            hwnd: Some(1),
+            dev_name: "DISPLAY1".to_string(),
+            crop: (100, y, 1280, 720),
+            output_size: Some((1280, 720)),
+            encoder: RecordingEncoder::H264Nvenc,
+            replay_seconds: 15,
+        };
+        let t0 = Instant::now();
+        let k1 = make_key(100);
+        let k2 = make_key(140);
+        assert!(!gate.is_settled(&k1, t0));
+        assert!(!gate.is_settled(&k1, t0 + Duration::from_millis(600)));
+        // Geometry shifts while scrolling -> timer resets
+        assert!(!gate.is_settled(&k2, t0 + Duration::from_millis(1200)));
+        assert!(!gate.is_settled(&k2, t0 + Duration::from_millis(1800)));
+        // Stable for GEOMETRY_SETTLE_MS -> allowed to start
+        assert!(gate.is_settled(&k2, t0 + Duration::from_millis(2400)));
     }
 }

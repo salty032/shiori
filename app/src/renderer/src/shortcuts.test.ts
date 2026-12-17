@@ -45,6 +45,8 @@ function normalizeImplKey(raw: string): string {
   if (raw === ' ') return 'Space'
   if (ARROWS[raw]) return ARROWS[raw]
   if (raw === '=') return '+' // ズームインは + と =（Shift 無しの同じキー）
+  if (raw === 'Comma') return ',' // IME 有効時でも反応させる e.code
+  if (raw === 'Period') return '.'
   if (raw.length === 1) return raw.toUpperCase()
   return raw
 }

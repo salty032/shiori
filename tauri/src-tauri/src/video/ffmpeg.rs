@@ -69,7 +69,7 @@ impl RecordingEncoder {
 fn gpu_recording_vf(output_size: Option<(u32, u32)>) -> String {
     match output_size {
         Some((w, h)) => {
-            format!("scale={w}:{h}:flags=lanczos:out_color_matrix=bt709:out_range=tv,format=nv12")
+            format!("scale={w}:{h}:flags=lanczos:out_color_matrix=bt709:out_range=tv,setsar=1,format=nv12")
         }
         None => GPU_BT709_VF.to_string(),
     }
@@ -223,7 +223,7 @@ pub fn build_recording_ffmpeg_args(
             if let Some((w, h)) = output_size {
                 args.extend([
                     "-vf".to_string(),
-                    format!("scale={w}:{h}:flags=lanczos,format=yuv420p"),
+                    format!("scale={w}:{h}:flags=lanczos,setsar=1,format=yuv420p"),
                 ]);
             } else {
                 args.extend(["-pix_fmt".to_string(), "yuv420p".to_string()]);
@@ -895,6 +895,11 @@ pub fn mux_video_and_pcm_audio(
         "1:a:0".to_string(),
         "-c:v".to_string(),
         "copy".to_string(),
+        // Pad trailing silence on audio before `-shortest` so video is always the limiting stream:
+        // if WASAPI stops a few ms earlier than WGC's final frame, `-shortest` alone would drop
+        // the last 1-2 video frames and break 1:1 signature/packet correspondence.
+        "-af".to_string(),
+        "apad".to_string(),
         "-c:a".to_string(),
         audio_codec.to_string(),
         "-b:a".to_string(),
@@ -1659,6 +1664,40 @@ mod tests {
         let sig = compute_bgra_signature_32x32(&bgra, 64, 64);
         assert_eq!(sig.len(), SIGNATURE_BYTES);
         assert!((sig[0] as i32 - 147).abs() <= 1, "sig[0]={}", sig[0]);
+        // 11. mux_video_and_pcm_audio preserves 100% of video packets whether PCM is shorter or longer
+        let short_pcm = tmp.path().join("short.pcm");
+        // 1.0s of 48kHz stereo f32 silence (< 1.5s video)
+        std::fs::write(&short_pcm, vec![0u8; 48_000 * 2 * 4]).expect("write short pcm");
+        let muxed_short = tmp.path().join("muxed_short.mp4");
+        mux_video_and_pcm_audio(&ffmpeg, &remuxed, &short_pcm, 48_000, 2, &muxed_short)
+            .expect("mux with shorter audio");
+        let muxed_short_pts = get_video_packet_pts(&ffmpeg, &muxed_short).expect("short mux pts");
+        assert_eq!(
+            muxed_short_pts.len(),
+            pkt_pts.len(),
+            "shorter audio must never truncate trailing video frames"
+        );
+        let muxed_short_meta = get_video_meta(&ffmpeg, &muxed_short).expect("short mux meta");
+        assert!((muxed_short_meta.duration.unwrap_or(0.0) - dur).abs() < 0.25);
+
+        let long_pcm = tmp.path().join("long.pcm");
+        // 2.5s of 48kHz stereo f32 silence (> 1.5s video)
+        std::fs::write(&long_pcm, vec![0u8; 48_000 * 5 * 4]).expect("write long pcm");
+        let muxed_long = tmp.path().join("muxed_long.mp4");
+        mux_video_and_pcm_audio(&ffmpeg, &remuxed, &long_pcm, 48_000, 2, &muxed_long)
+            .expect("mux with longer audio");
+        let muxed_long_pts = get_video_packet_pts(&ffmpeg, &muxed_long).expect("long mux pts");
+        assert_eq!(
+            muxed_long_pts.len(),
+            pkt_pts.len(),
+            "longer audio must preserve all video frames"
+        );
+        let muxed_long_meta = get_video_meta(&ffmpeg, &muxed_long).expect("long mux meta");
+        assert!(
+            muxed_long_meta.duration.unwrap_or(9.9) < dur + 0.35,
+            "longer audio must be trimmed to video duration, got {:?}",
+            muxed_long_meta.duration
+        );
     }
 
     #[test]
@@ -1692,12 +1731,12 @@ mod tests {
                 assert!(scaled.windows(2).any(|w| {
                     w == [
                         "-vf",
-                        "scale=1280:720:flags=lanczos:out_color_matrix=bt709:out_range=tv,format=nv12",
+                        "scale=1280:720:flags=lanczos:out_color_matrix=bt709:out_range=tv,setsar=1,format=nv12",
                     ]
                 }));
             } else {
                 assert!(scaled.windows(2).any(|w| {
-                    w == ["-vf", "scale=1280:720:flags=lanczos,format=yuv420p"]
+                    w == ["-vf", "scale=1280:720:flags=lanczos,setsar=1,format=yuv420p"]
                 }));
             }
         }
