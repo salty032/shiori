@@ -52,6 +52,10 @@ const FROZEN_TIMECODE_PAUSE_MS: f64 = 1100.0;
 pub struct ReplayCluster {
     pub pts_ms: u64,
     pub is_keyframe: bool,
+    /// Exact stream PTS (in ms) of every video frame (SimpleBlock) packed inside this cluster.
+    /// FFmpeg's Matroska muxer groups multiple frames (e.g. a 10-frame GOP) into a single Cluster,
+    /// so frame-level `drawn_at` and `signatures` must expand every block, not one per Cluster.
+    pub frame_pts_ms: Vec<u64>,
     /// Cluster child elements excluding CRC-32 (`0xBF`) and Cluster Timestamp (`0xE7`).
     pub blocks_after_ts: Vec<u8>,
 }
@@ -175,7 +179,8 @@ impl VideoRingBuffer {
         play_end_epoch_ms: Option<f64>,
     ) -> Option<ReplayVideoSnapshot> {
         let g = self.inner.lock().ok()?;
-        if g.header.is_empty() || g.clusters.len() < MIN_REPLAY_FRAMES {
+        let buffered_frames: usize = g.clusters.iter().map(|c| c.frame_pts_ms.len()).sum();
+        if g.header.is_empty() || buffered_frames < MIN_REPLAY_FRAMES {
             return None;
         }
 
@@ -194,18 +199,19 @@ impl VideoRingBuffer {
                     .min_by_key(|(p, _, _)| p.abs_diff(first_all_pts))
                     .map(|(p, ep, _)| *ep + (first_all_pts as f64 - *p as f64))
             })?;
+        let epoch_for_pts = |pts_ms: u64| -> f64 {
+            drawn_map
+                .get(&pts_ms)
+                .map(|(ep, _)| *ep)
+                .unwrap_or_else(|| {
+                    anchor_all_epoch + (pts_ms.saturating_sub(first_all_pts) as f64)
+                })
+        };
 
         let cluster_epochs: Vec<f64> = g
             .clusters
             .iter()
-            .map(|c| {
-                drawn_map
-                    .get(&c.pts_ms)
-                    .map(|(ep, _)| *ep)
-                    .unwrap_or_else(|| {
-                        anchor_all_epoch + (c.pts_ms.saturating_sub(first_all_pts) as f64)
-                    })
-            })
+            .map(|c| epoch_for_pts(c.pts_ms))
             .collect();
 
         // Trim any paused tail captured after the video was paused.
@@ -218,11 +224,17 @@ impl VideoRingBuffer {
         } else {
             g.clusters.len()
         };
-        if end_exclusive < MIN_REPLAY_FRAMES {
+        if end_exclusive == 0 {
             return None;
         }
 
-        let latest_ep = cluster_epochs[end_exclusive - 1];
+        let last_cluster = &g.clusters[end_exclusive - 1];
+        let latest_pts = last_cluster
+            .frame_pts_ms
+            .last()
+            .copied()
+            .unwrap_or(last_cluster.pts_ms);
+        let latest_ep = epoch_for_pts(latest_pts);
         let window_start_ep = latest_ep - (replay_seconds.clamp(5, 30) as f64) * 1000.0;
 
         // If continuous playback began more recently than `replay_seconds`, cut out the paused
@@ -259,24 +271,27 @@ impl VideoRingBuffer {
             .take(end_exclusive - start)
             .cloned()
             .collect();
-        if clusters.len() < MIN_REPLAY_FRAMES {
+        let total_frames: usize = clusters.iter().map(|c| c.frame_pts_ms.len()).sum();
+        if total_frames < MIN_REPLAY_FRAMES {
             return None;
         }
 
-        let mut drawn_at = Vec::with_capacity(clusters.len());
-        let mut signatures = Vec::with_capacity(clusters.len());
+        let mut drawn_at = Vec::with_capacity(total_frames);
+        let mut signatures = Vec::with_capacity(total_frames);
         let mut all_sigs_present = true;
-        for (offset, c) in clusters.iter().enumerate() {
-            let ep = cluster_epochs[start + offset];
-            drawn_at.push(ep);
-            if let Some(&(_, sig)) = drawn_map.get(&c.pts_ms) {
-                if !sig.is_empty() {
-                    signatures.push(sig.clone());
+        for c in &clusters {
+            for &fpts in &c.frame_pts_ms {
+                if let Some(&(ep, sig)) = drawn_map.get(&fpts) {
+                    drawn_at.push(ep);
+                    if !sig.is_empty() {
+                        signatures.push(sig.clone());
+                    } else {
+                        all_sigs_present = false;
+                    }
                 } else {
+                    drawn_at.push(epoch_for_pts(fpts));
                     all_sigs_present = false;
                 }
-            } else {
-                all_sigs_present = false;
             }
         }
         if !all_sigs_present {
@@ -403,6 +418,7 @@ fn parse_cluster_payload(payload: &[u8]) -> Option<ReplayCluster> {
     let mut pts_ms: Option<u64> = None;
     let mut is_keyframe = false;
     let mut checked_first_block = false;
+    let mut rel_frame_offsets: Vec<i16> = Vec::with_capacity(16);
     let mut blocks_after_ts = Vec::with_capacity(payload.len());
 
     while pos < payload.len() {
@@ -425,11 +441,14 @@ fn parse_cluster_payload(payload: &[u8]) -> Option<ReplayCluster> {
                 pts_ms = Some(v);
             }
             0xA3 => {
-                if !checked_first_block {
-                    checked_first_block = true;
-                    if let Some((_, after_track)) = slice_read_size(payload, p3) {
-                        if let Some(&flags) = payload.get(after_track + 2) {
-                            is_keyframe = (flags & 0x80) != 0;
+                if let Some((_, after_track)) = slice_read_size(payload, p3) {
+                    if after_track + 3 <= end {
+                        let rel_ts =
+                            i16::from_be_bytes([payload[after_track], payload[after_track + 1]]);
+                        rel_frame_offsets.push(rel_ts);
+                        if !checked_first_block {
+                            checked_first_block = true;
+                            is_keyframe = (payload[after_track + 2] & 0x80) != 0;
                         }
                     }
                 }
@@ -442,9 +461,20 @@ fn parse_cluster_payload(payload: &[u8]) -> Option<ReplayCluster> {
         pos = end;
     }
 
+    let base_pts = pts_ms?;
+    let frame_pts_ms = if rel_frame_offsets.is_empty() {
+        vec![base_pts]
+    } else {
+        rel_frame_offsets
+            .into_iter()
+            .map(|rel| base_pts.saturating_add_signed(i64::from(rel)))
+            .collect()
+    };
+
     Some(ReplayCluster {
-        pts_ms: pts_ms?,
+        pts_ms: base_pts,
         is_keyframe,
+        frame_pts_ms,
         blocks_after_ts,
     })
 }
@@ -1390,7 +1420,7 @@ impl ReplayManager {
                 "[replay] saved id={id} {}x{} {duration_sec:.2}s ({} frames, source_frames={}, audio={})",
                 snap.width,
                 snap.height,
-                snap.clusters.len(),
+                snap.drawn_at.len(),
                 source_frames.len(),
                 audio_res.is_some()
             ));
@@ -1696,5 +1726,52 @@ mod tests {
         fb.on_timecode(12_000.0, None, Some(6.5), Some("https://b"));
         assert!(!fb.is_paused());
         assert_eq!(fb.trim_bounds(), (Some(12_000.0), None));
+    }
+
+    #[test]
+    fn multi_frame_matroska_clusters_expand_every_simpleblock_for_drawn_at_and_signatures() {
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&[0x1a, 0x45, 0xdf, 0xa3, 0x84, 0x42, 0x86, 0x81, 0x01]);
+        stream.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+        stream.extend_from_slice(&[0xec, 0x82, 0x00, 0x00]);
+
+        let base_ep = 1_700_000_000_000.0;
+        let ring = VideoRingBuffer::new(15, 1694, 952);
+        // 5 Clusters, each containing 10 SimpleBlocks (50 frames total at 33ms spacing)
+        for c_idx in 0..5u64 {
+            let cluster_pts = c_idx * 330;
+            let mut body = Vec::new();
+            let ts_bytes = encode_ebml_uint(cluster_pts);
+            body.push(0xe7);
+            body.push(0x80 | (ts_bytes.len() as u8));
+            body.extend_from_slice(&ts_bytes);
+            for f in 0..10u64 {
+                let rel_ms = (f * 33) as i16;
+                let abs_pts = cluster_pts + (f * 33);
+                ring.record_drawn_frame(
+                    abs_pts,
+                    base_ep + (abs_pts as f64),
+                    vec![(c_idx * 10 + f) as u8; 1024],
+                );
+                let flags = if f == 0 { 0x80 } else { 0x00 };
+                let [r_hi, r_lo] = rel_ms.to_be_bytes();
+                let sb_payload = [0x81, r_hi, r_lo, flags, f as u8, 1, 2, 3];
+                body.push(0xa3);
+                body.push(0x80 | (sb_payload.len() as u8));
+                body.extend_from_slice(&sb_payload);
+            }
+            let mut cluster = vec![0x1f, 0x43, 0xb6, 0x75];
+            encode_ebml_vint(body.len() as u64, &mut cluster);
+            cluster.extend_from_slice(&body);
+            stream.extend_from_slice(&cluster);
+        }
+
+        ingest_matroska_stream(std::io::Cursor::new(&stream), &ring);
+        let snap = ring.snapshot_last(15, None, None).expect("snapshot");
+        assert_eq!(snap.clusters.len(), 5);
+        assert_eq!(snap.drawn_at.len(), 50);
+        assert_eq!(snap.signatures.len(), 50);
+        assert_eq!(snap.win_start_epoch_ms, base_ep);
+        assert_eq!(snap.win_end_epoch_ms, base_ep + (4 * 330 + 9 * 33) as f64);
     }
 }
