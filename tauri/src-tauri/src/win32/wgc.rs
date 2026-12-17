@@ -16,9 +16,9 @@ use crate::win32::display::{CapturedBitmap, PhysicalRect};
 
 /// Matches `app/src/shared/recorder-api.ts` (`RECORDING_KEYFRAME_INTERVAL_FRAMES = 10`).
 const KEYFRAME_INTERVAL_FRAMES: &str = "10";
-/// Keyframe interval for Replay Buffer (~0.5s at 30fps, ~0.6s at 24fps) so every saved replay
-/// starts cleanly on an IDR keyframe right near the requested lookback window.
-const REPLAY_KEYFRAME_INTERVAL_FRAMES: &str = "15";
+/// Keyframe interval for Replay Buffer, matched to `KEYFRAME_INTERVAL_FRAMES` (`10`) so
+/// frame-stepping and lookback cuts have identical parity with manual `Alt+D` recordings.
+const REPLAY_KEYFRAME_INTERVAL_FRAMES: &str = KEYFRAME_INTERVAL_FRAMES;
 /// Matches `app/src/shared/recorder-api.ts` (`MAX_CAPTURE_FPS = 120` -> 8.333ms min interval).
 const MIN_CAPTURE_INTERVAL: Duration = Duration::from_micros(8333);
 const FFMPEG_FINALIZE_TIMEOUT: Duration = Duration::from_secs(30);

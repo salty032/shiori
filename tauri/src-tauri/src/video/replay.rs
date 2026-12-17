@@ -36,6 +36,7 @@ use crate::win32::wgc::{
 const WATCHER_POLL_MS: u64 = 600;
 const TARGET_STALE_SECS: u64 = 12;
 const PAUSE_GRACE_SECS: u64 = 4;
+const FRAME_FEED_REARM_MS: u64 = 2500;
 const MAX_VIDEO_RING_BYTES: usize = 128 * 1024 * 1024;
 const MAX_SOURCE_RING_FRAMES: usize = 4000;
 const MIN_REPLAY_FRAMES: usize = 12;
@@ -512,6 +513,7 @@ pub struct ReplayManager {
     suspended: Arc<AtomicBool>,
     saving: Arc<AtomicBool>,
     source_frames: Arc<Mutex<VecDeque<SourceFrame>>>,
+    last_source_frame_at: Arc<Mutex<Option<Instant>>>,
     wake: Arc<Notify>,
 }
 
@@ -522,6 +524,7 @@ impl Default for ReplayManager {
             suspended: Arc::new(AtomicBool::new(false)),
             saving: Arc::new(AtomicBool::new(false)),
             source_frames: Arc::new(Mutex::new(VecDeque::with_capacity(1024))),
+            last_source_frame_at: Arc::new(Mutex::new(None)),
             wake: Arc::new(Notify::new()),
         }
     }
@@ -559,6 +562,9 @@ impl ReplayManager {
         if let Ok(mut sf) = self.source_frames.lock() {
             sf.clear();
         }
+        if let Ok(mut t) = self.last_source_frame_at.lock() {
+            *t = None;
+        }
     }
 
     /// Spawns the lightweight background lifecycle watcher and source-frame collector.
@@ -573,6 +579,7 @@ impl ReplayManager {
         // 1. Lightweight source-frame ring collector (only pushes while replay buffer is active)
         let active_ref = self.active.clone();
         let sf_ref = self.source_frames.clone();
+        let last_sf_at_ref = self.last_source_frame_at.clone();
         let mut frame_rx = bridge.hub().subscribe();
         tauri::async_runtime::spawn(async move {
             loop {
@@ -590,6 +597,9 @@ impl ReplayManager {
                             .unwrap_or(false);
                         if !running {
                             continue;
+                        }
+                        if let Ok(mut t) = last_sf_at_ref.lock() {
+                            *t = Some(Instant::now());
                         }
                         if let Ok(mut q) = sf_ref.lock() {
                             q.push_back(SourceFrame {
@@ -619,6 +629,8 @@ impl ReplayManager {
         let mgr = self.clone();
         tauri::async_runtime::spawn(async move {
             let mut paused_since: Option<Instant> = None;
+            let mut last_active_url: Option<String> = None;
+            let mut last_rearm_sent = Instant::now() - Duration::from_secs(10);
             loop {
                 let _ = tokio::time::timeout(
                     Duration::from_millis(WATCHER_POLL_MS),
@@ -743,6 +755,28 @@ impl ReplayManager {
                     .and_then(|g| g.as_ref().map(|s| s.key == desired_key && s.is_alive()))
                     .unwrap_or(false);
                 if already_ok {
+                    // Re-arm extension frame reporting if the page navigated to a new URL or
+                    // extension reconnected (no source frames received while video is playing).
+                    let url_changed = tc.url.is_some() && tc.url != last_active_url;
+                    let feed_quiet = playing_opt != Some(false)
+                        && mgr
+                            .last_source_frame_at
+                            .lock()
+                            .ok()
+                            .and_then(|g| *g)
+                            .map(|t| t.elapsed() >= Duration::from_millis(FRAME_FEED_REARM_MS))
+                            .unwrap_or(true);
+                    if (url_changed || feed_quiet)
+                        && last_rearm_sent.elapsed() >= Duration::from_millis(FRAME_FEED_REARM_MS)
+                    {
+                        if url_changed {
+                            last_active_url = tc.url.clone();
+                        }
+                        last_rearm_sent = Instant::now();
+                        bridge
+                            .hub()
+                            .broadcast(&AppToExtensionMessage::ReplayFrames { active: true });
+                    }
                     continue;
                 }
 
@@ -822,6 +856,8 @@ impl ReplayManager {
                                 wasapi_handle: Some(wasapi_handle),
                             });
                         }
+                        last_active_url = tc.url.clone();
+                        last_rearm_sent = Instant::now();
                         bridge
                             .hub()
                             .broadcast(&AppToExtensionMessage::ReplayFrames { active: true });
@@ -961,6 +997,7 @@ impl ReplayManager {
             source_frames: Vec<SourceFrame>,
             table: Vec<crate::video::frames::StoredFrame>,
             duration_sec: f64,
+            initial_missed: i32,
         }
 
         let save_res = tauri::async_runtime::spawn_blocking(move || -> Result<SavedReplay, String> {
@@ -1049,12 +1086,12 @@ impl ReplayManager {
                 thumb_str.as_deref(),
             )?;
 
-            let table = if let Some(table) = matched {
+            let (table, initial_missed) = if let Some(table) = matched {
                 let counts = count_frame_table(&table);
                 let _ = db_save.save_video_frames_and_counts(id, &table, counts, None);
-                table
+                (table, counts.uncaptured)
             } else {
-                Vec::new()
+                (Vec::new(), 0)
             };
 
             log_info(&format!(
@@ -1074,6 +1111,7 @@ impl ReplayManager {
                 source_frames,
                 table,
                 duration_sec,
+                initial_missed,
             })
         })
         .await;
@@ -1101,21 +1139,20 @@ impl ReplayManager {
                 }
                 let secs = clip.duration_sec.round().max(1.0) as u64;
                 let dur_str = format!("{}:{:02}", secs / 60, secs % 60);
-                if notify_clip {
-                    bridge.send_browser_notice(
-                        "success",
-                        match lang {
-                            Lang::Ja => format!("リプレイを保存しました（{dur_str}）"),
-                            Lang::En => format!("Replay saved ({dur_str})"),
-                        },
-                    );
-                }
                 if !clip.table.is_empty() && !clip.source_frames.is_empty() {
+                    if notify_clip {
+                        bridge.send_browser_notice_pending(
+                            "success",
+                            format_replay_saved_checking(lang, &dur_str),
+                            true,
+                        );
+                    }
                     let app_v = app.clone();
                     let db_v = db.clone();
                     let ff_v = ffmpeg_path.clone();
+                    let bridge_v = bridge.clone();
                     tauri::async_runtime::spawn_blocking(move || {
-                        verify_clip_frames(
+                        let verified_missed = verify_clip_frames(
                             &app_v,
                             &db_v,
                             &ff_v,
@@ -1125,7 +1162,22 @@ impl ReplayManager {
                             Some(&clip.drawn_at),
                             &clip.source_frames,
                         );
+                        if notify_clip {
+                            let (missed, confirmed) = match verified_missed {
+                                Some(m) => (m, true),
+                                None => (clip.initial_missed, false),
+                            };
+                            bridge_v.send_browser_notice(
+                                "success",
+                                format_replay_saved_final(lang, &dur_str, missed, confirmed),
+                            );
+                        }
                     });
+                } else if notify_clip {
+                    bridge.send_browser_notice(
+                        "success",
+                        format_replay_saved_final(lang, &dur_str, clip.initial_missed, false),
+                    );
                 }
             }
             Ok(Err(err)) => {
@@ -1143,6 +1195,37 @@ impl ReplayManager {
             Err(err) => {
                 log_error(&format!("[replay] save task failed: {err}"));
             }
+        }
+    }
+}
+
+fn format_replay_saved_checking(lang: Lang, duration: &str) -> String {
+    match lang {
+        Lang::Ja => format!("リプレイを保存しました（{duration}・撮り逃し 確認中）"),
+        Lang::En => format!("Replay saved ({duration}, missed frames: checking)"),
+    }
+}
+
+fn format_replay_saved_final(
+    lang: Lang,
+    duration: &str,
+    missed: i32,
+    confirmed: bool,
+) -> String {
+    if missed > 0 {
+        match lang {
+            Lang::Ja => format!("リプレイを保存しました（{duration}・撮り逃し {missed}コマ）"),
+            Lang::En => format!("Replay saved ({duration}, missed frames: {missed})"),
+        }
+    } else if confirmed {
+        match lang {
+            Lang::Ja => format!("リプレイを保存しました（{duration}・撮り逃し なし）"),
+            Lang::En => format!("Replay saved ({duration}, missed frames: none)"),
+        }
+    } else {
+        match lang {
+            Lang::Ja => format!("リプレイを保存しました（{duration}）"),
+            Lang::En => format!("Replay saved ({duration})"),
         }
     }
 }
