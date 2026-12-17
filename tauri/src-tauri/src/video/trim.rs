@@ -17,7 +17,10 @@ use crate::system::window::emit_or_queue_notice;
 use crate::types::{
     FiniteF64, ImageTagSource, JsInt, Lang, MediaType, TrimProgress, TrimVideoResult,
 };
-use crate::video::ffmpeg::{get_timeline_strip, get_video_duration, get_video_frame_pts, trim_webm};
+use crate::video::ffmpeg::{
+    detect_recording_encoder, get_timeline_strip, get_video_duration, get_video_frame_pts,
+    trim_webm,
+};
 use crate::video::frames::{count_frame_table, slice_frame_table};
 use crate::video::recorder::verify_clip_frames;
 
@@ -161,7 +164,23 @@ impl TrimCoordinator {
             Ok(d) => d,
             Err(err) => return trim_failed(&err.chars().take(200).collect::<String>()),
         };
-        let webm_out = sub_dir.join(capture_file_name(ts, ".webm"));
+        let whole_clip = in_sec <= 0.0
+            && duration
+                .map(|d| out_sec >= d - 0.01)
+                .unwrap_or(false);
+        let src_is_mp4 = real_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.eq_ignore_ascii_case("mp4"))
+            .unwrap_or(false);
+        let out_ext = if remove_audio && whole_clip {
+            if src_is_mp4 { ".mp4" } else { ".webm" }
+        } else if detect_recording_encoder(&ffmpeg_path).is_mp4() {
+            ".mp4"
+        } else {
+            ".webm"
+        };
+        let webm_out = sub_dir.join(capture_file_name(ts, out_ext));
         let thumb_out = thumb_path_for(&db.paths, &webm_out, ".png");
 
         let app_prog = app.clone();

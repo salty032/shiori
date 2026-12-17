@@ -1138,8 +1138,13 @@ fn parse_progress_time_sec(line: &str) -> Option<f64> {
     }
 }
 
-/// Trims a video to `[in_sec, out_sec]` as VP9/WebM (or stream-copies video when stripping audio
-/// from the whole clip), matching `app/src/main/video/ffmpeg.ts` (`trimWebm`).
+/// Trims a video to `[in_sec, out_sec]`.
+/// - When stripping audio from the whole clip with matching container extension (`.mp4` or `.webm`),
+///   performs an instant lossless video stream copy (`-c:v copy -an`).
+/// - When `out_path` is `.mp4`, encodes with the detected GPU H.264 encoder (Constant QP, VFR
+///   passthrough, `-g 10`, `-bf 0`, AAC 192k, `+faststart`), falling back to `libopenh264` if no
+///   GPU encoder is available.
+/// - When `out_path` is `.webm`, encodes with `libvpx-vp9` + `libopus` (matching Electron `trimWebm`).
 pub fn trim_webm<F>(
     ffmpeg: &Path,
     input_path: &Path,
@@ -1154,6 +1159,11 @@ where
 {
     let src_bytes = std::fs::metadata(input_path).ok().map(|m| m.len());
     let src_duration = get_video_duration(ffmpeg, input_path);
+    let out_is_mp4 = out_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("mp4"))
+        .unwrap_or(false);
 
     let whole_clip = in_sec <= 0.0
         && src_duration
@@ -1166,23 +1176,28 @@ where
         .map(|(a, b)| a.eq_ignore_ascii_case(b))
         .unwrap_or(false);
     if remove_audio && whole_clip && same_container {
+        let mut copy_args = vec![
+            "-hide_banner".to_string(),
+            "-y".to_string(),
+            "-format_whitelist".to_string(),
+            "matroska,mov".to_string(),
+            "-protocol_whitelist".to_string(),
+            "file".to_string(),
+            "-i".to_string(),
+            input_path.to_string_lossy().to_string(),
+            "-map".to_string(),
+            "0:v".to_string(),
+            "-c:v".to_string(),
+            "copy".to_string(),
+            "-an".to_string(),
+        ];
+        if out_is_mp4 {
+            copy_args.extend(["-movflags".to_string(), "+faststart".to_string()]);
+        }
+        copy_args.push(out_path.to_string_lossy().to_string());
+
         let mut child = ffmpeg_command(ffmpeg)
-            .args([
-                "-hide_banner",
-                "-y",
-                "-format_whitelist",
-                "matroska,mov",
-                "-protocol_whitelist",
-                "file",
-                "-i",
-                &input_path.to_string_lossy(),
-                "-map",
-                "0:v",
-                "-c:v",
-                "copy",
-                "-an",
-                &out_path.to_string_lossy(),
-            ])
+            .args(&copy_args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -1225,34 +1240,148 @@ where
         (in_sec - pre_seek).to_string(),
         "-to".to_string(),
         (out_sec - pre_seek).to_string(),
-        "-c:v".to_string(),
-        "libvpx-vp9".to_string(),
-        "-b:v".to_string(),
-        video_bitrate.to_string(),
-        "-g".to_string(),
-        TRIM_KEYFRAME_INTERVAL_FRAMES.to_string(),
-        "-row-mt".to_string(),
-        "1".to_string(),
-        "-deadline".to_string(),
-        "good".to_string(),
-        "-cpu-used".to_string(),
-        "2".to_string(),
     ]);
-    if remove_audio {
-        args.push("-an".to_string());
+
+    if out_is_mp4 {
+        let encoder = detect_recording_encoder(ffmpeg);
+        args.extend([
+            "-fps_mode".to_string(),
+            "passthrough".to_string(),
+            "-enc_time_base".to_string(),
+            "1/1000".to_string(),
+        ]);
+        match encoder {
+            RecordingEncoder::H264Nvenc => args.extend([
+                "-vf".to_string(),
+                "pad=ceil(iw/2)*2:ceil(ih/2)*2,format=nv12".to_string(),
+                "-c:v".to_string(),
+                "h264_nvenc".to_string(),
+                "-profile:v".to_string(),
+                "high".to_string(),
+                "-preset".to_string(),
+                "p4".to_string(),
+                "-tune".to_string(),
+                "hq".to_string(),
+                "-rc".to_string(),
+                "constqp".to_string(),
+                "-qp".to_string(),
+                GPU_NVENC_QP.to_string(),
+                "-g".to_string(),
+                TRIM_KEYFRAME_INTERVAL_FRAMES.to_string(),
+                "-bf".to_string(),
+                "0".to_string(),
+            ]),
+            RecordingEncoder::H264Qsv => args.extend([
+                "-vf".to_string(),
+                "pad=ceil(iw/2)*2:ceil(ih/2)*2,format=nv12".to_string(),
+                "-c:v".to_string(),
+                "h264_qsv".to_string(),
+                "-profile:v".to_string(),
+                "high".to_string(),
+                "-preset".to_string(),
+                "veryfast".to_string(),
+                "-global_quality".to_string(),
+                GPU_QSV_QUALITY.to_string(),
+                "-g".to_string(),
+                TRIM_KEYFRAME_INTERVAL_FRAMES.to_string(),
+                "-bf".to_string(),
+                "0".to_string(),
+            ]),
+            RecordingEncoder::H264Amf => args.extend([
+                "-vf".to_string(),
+                "pad=ceil(iw/2)*2:ceil(ih/2)*2,format=nv12".to_string(),
+                "-c:v".to_string(),
+                "h264_amf".to_string(),
+                "-profile:v".to_string(),
+                "high".to_string(),
+                "-quality".to_string(),
+                "balanced".to_string(),
+                "-rc".to_string(),
+                "cqp".to_string(),
+                "-qp_i".to_string(),
+                GPU_AMF_QP.to_string(),
+                "-qp_p".to_string(),
+                GPU_AMF_QP.to_string(),
+                "-g".to_string(),
+                TRIM_KEYFRAME_INTERVAL_FRAMES.to_string(),
+                "-bf".to_string(),
+                "0".to_string(),
+            ]),
+            RecordingEncoder::H264Mf => args.extend([
+                "-vf".to_string(),
+                "pad=ceil(iw/2)*2:ceil(ih/2)*2,format=nv12".to_string(),
+                "-c:v".to_string(),
+                "h264_mf".to_string(),
+                "-rate_control".to_string(),
+                "quality".to_string(),
+                "-quality".to_string(),
+                GPU_MF_QUALITY.to_string(),
+                "-g".to_string(),
+                TRIM_KEYFRAME_INTERVAL_FRAMES.to_string(),
+                "-bf".to_string(),
+                "0".to_string(),
+            ]),
+            RecordingEncoder::Libvpx => args.extend([
+                "-vf".to_string(),
+                "pad=ceil(iw/2)*2:ceil(ih/2)*2".to_string(),
+                "-c:v".to_string(),
+                H264_ENCODER.to_string(),
+                "-b:v".to_string(),
+                video_bitrate.to_string(),
+                "-g".to_string(),
+                TRIM_KEYFRAME_INTERVAL_FRAMES.to_string(),
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+            ]),
+        }
+        if remove_audio {
+            args.push("-an".to_string());
+        } else {
+            args.extend([
+                "-c:a".to_string(),
+                "aac".to_string(),
+                "-b:a".to_string(),
+                RECORDING_AUDIO_BITRATE.to_string(),
+            ]);
+        }
+        args.extend([
+            "-movflags".to_string(),
+            "+faststart".to_string(),
+            "-avoid_negative_ts".to_string(),
+            "make_zero".to_string(),
+            out_path.to_string_lossy().to_string(),
+        ]);
     } else {
         args.extend([
-            "-c:a".to_string(),
-            "libopus".to_string(),
-            "-b:a".to_string(),
-            RECORDING_AUDIO_BITRATE.to_string(),
+            "-c:v".to_string(),
+            "libvpx-vp9".to_string(),
+            "-b:v".to_string(),
+            video_bitrate.to_string(),
+            "-g".to_string(),
+            TRIM_KEYFRAME_INTERVAL_FRAMES.to_string(),
+            "-row-mt".to_string(),
+            "1".to_string(),
+            "-deadline".to_string(),
+            "good".to_string(),
+            "-cpu-used".to_string(),
+            "2".to_string(),
+        ]);
+        if remove_audio {
+            args.push("-an".to_string());
+        } else {
+            args.extend([
+                "-c:a".to_string(),
+                "libopus".to_string(),
+                "-b:a".to_string(),
+                RECORDING_AUDIO_BITRATE.to_string(),
+            ]);
+        }
+        args.extend([
+            "-avoid_negative_ts".to_string(),
+            "make_zero".to_string(),
+            out_path.to_string_lossy().to_string(),
         ]);
     }
-    args.extend([
-        "-avoid_negative_ts".to_string(),
-        "make_zero".to_string(),
-        out_path.to_string_lossy().to_string(),
-    ]);
 
     let mut child = ffmpeg_command(ffmpeg)
         .args(&args)
@@ -1698,6 +1827,27 @@ mod tests {
             "longer audio must be trimmed to video duration, got {:?}",
             muxed_long_meta.duration
         );
+
+        // 12. MP4 trim (GPU H.264 if available, else libopenh264) + whole-clip lossless mute copy
+        let trimmed_mp4 = tmp.path().join("trimmed_gpu.mp4");
+        trim_webm(&ffmpeg, &muxed_short, &trimmed_mp4, 0.25, 1.05, false, |_| {})
+            .expect("trim mp4");
+        let trimmed_mp4_meta = get_video_meta(&ffmpeg, &trimmed_mp4).expect("trimmed mp4 meta");
+        assert_eq!(trimmed_mp4_meta.codec.as_deref(), Some("h264"));
+        assert!((trimmed_mp4_meta.duration.unwrap_or(0.0) - 0.8).abs() < 0.25);
+        let trimmed_mp4_pts = get_video_packet_pts(&ffmpeg, &trimmed_mp4).expect("trimmed mp4 pts");
+        assert!(
+            (17..=22).contains(&trimmed_mp4_pts.len()),
+            "expected ~19 frames for 0.8s @ 24fps, got {}",
+            trimmed_mp4_pts.len()
+        );
+
+        let muted_mp4 = tmp.path().join("muted_copy.mp4");
+        let muxed_dur = muxed_short_meta.duration.unwrap_or(dur);
+        trim_webm(&ffmpeg, &muxed_short, &muted_mp4, 0.0, muxed_dur, true, |_| {})
+            .expect("whole-clip mp4 mute copy");
+        let muted_mp4_pts = get_video_packet_pts(&ffmpeg, &muted_mp4).expect("muted mp4 pts");
+        assert_eq!(muted_mp4_pts.len(), muxed_short_pts.len());
     }
 
     #[test]
