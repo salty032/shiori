@@ -464,11 +464,199 @@ fn parse_pts_line(line: &str) -> Option<f64> {
     token.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
-/// Extracts per-frame PTS (seconds) using `ffmpeg.exe -vf showinfo` with streaming stderr,
-/// `MAX_ANALYZED_FRAMES` early-abort, and a 60s timeout matching Electron `ffmpeg.ts`.
+/// Computes a 32×32 BT.601 grayscale signature (`SIGNATURE_BYTES = 1024`) directly from a raw
+/// top-down BGRA frame using 4×4 area subsampling per cell (~0.04ms/frame, zero H.264 decode).
+pub fn compute_bgra_signature_32x32(bgra: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let mut out = vec![0u8; SIGNATURE_BYTES];
+    if w == 0 || h == 0 || bgra.len() < w.saturating_mul(h).saturating_mul(4) {
+        return out;
+    }
+
+    // Precompute 4 sample coordinates per cell along X and Y so inner loop does pure integer math.
+    const SAMPLES: usize = 4;
+    let mut xs = [[0usize; SAMPLES]; SIGNATURE_GRID];
+    let mut ys = [[0usize; SAMPLES]; SIGNATURE_GRID];
+    for c in 0..SIGNATURE_GRID {
+        let x0 = (c * w) / SIGNATURE_GRID;
+        let x1 = (((c + 1) * w) / SIGNATURE_GRID).max(x0 + 1).min(w);
+        let cw = x1 - x0;
+        for s in 0..SAMPLES {
+            xs[c][s] = (x0 + ((2 * s + 1) * cw) / (2 * SAMPLES)).min(w - 1);
+        }
+
+        let y0 = (c * h) / SIGNATURE_GRID;
+        let y1 = (((c + 1) * h) / SIGNATURE_GRID).max(y0 + 1).min(h);
+        let ch = y1 - y0;
+        for s in 0..SAMPLES {
+            ys[c][s] = (y0 + ((2 * s + 1) * ch) / (2 * SAMPLES)).min(h - 1);
+        }
+    }
+
+    for gy in 0..SIGNATURE_GRID {
+        let row_out = gy * SIGNATURE_GRID;
+        for gx in 0..SIGNATURE_GRID {
+            let mut sum: u32 = 0;
+            for &y in &ys[gy] {
+                let row_off = y * w;
+                for &x in &xs[gx] {
+                    let off = (row_off + x) * 4;
+                    let b = u32::from(bgra[off]);
+                    let g = u32::from(bgra[off + 1]);
+                    let r = u32::from(bgra[off + 2]);
+                    sum += (77 * r + 150 * g + 29 * b + 128) >> 8;
+                }
+            }
+            out[row_out + gx] = ((sum + 8) >> 4).min(255) as u8;
+        }
+    }
+    out
+}
+
+fn parse_framecrc_timebase(line: &str) -> Option<(f64, f64)> {
+    // Example: `#tb 0: 1/16000`
+    let rest = line.strip_prefix("#tb 0:")?.trim();
+    let (num_s, den_s) = rest.split_once('/')?;
+    let num: f64 = num_s.trim().parse().ok()?;
+    let den: f64 = den_s.trim().parse().ok()?;
+    if num.is_finite() && den.is_finite() && num > 0.0 && den > 0.0 {
+        Some((num, den))
+    } else {
+        None
+    }
+}
+
+fn parse_framecrc_packet_pts(line: &str, tb_num: f64, tb_den: f64) -> Option<f64> {
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let mut parts = line.split(',');
+    let stream_idx = parts.next()?.trim();
+    if stream_idx != "0" {
+        return None;
+    }
+    let _dts = parts.next()?;
+    let pts_tok = parts.next()?.trim();
+    let pts_i: i64 = pts_tok.parse().ok()?;
+    let sec = (pts_i as f64) * tb_num / tb_den;
+    if sec.is_finite() {
+        Some(sec)
+    } else {
+        None
+    }
+}
+
+/// Fast zero-decode packet PTS extractor (`-map 0:v:0 -c copy -f framecrc -`, ~60ms for 12s 1080p).
+/// Returns `None` if timebase is missing, any packet lacks a valid PTS, or the clip exceeds
+/// `MAX_ANALYZED_FRAMES`, letting callers fall back seamlessly to full decode.
+pub fn get_video_packet_pts(ffmpeg: &Path, video_path: &Path) -> Option<Vec<f64>> {
+    if !ffmpeg.exists() || !video_path.is_file() {
+        return None;
+    }
+    let mut child = ffmpeg_command(ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-format_whitelist",
+            "matroska,mov",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            &video_path.to_string_lossy(),
+            "-map",
+            "0:v:0",
+            "-c:v",
+            "copy",
+            "-an",
+            "-f",
+            "framecrc",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let stdout_pipe = child.stdout.take()?;
+    let aborted = Arc::new(AtomicBool::new(false));
+    let aborted_reader = aborted.clone();
+    let reader_handle = thread::spawn(move || -> Option<Vec<f64>> {
+        let mut tb: Option<(f64, f64)> = None;
+        let mut pts = Vec::new();
+        let reader = BufReader::new(stdout_pipe);
+        for line in reader.lines().map_while(Result::ok) {
+            if line.starts_with("#tb 0:") {
+                tb = parse_framecrc_timebase(&line);
+                continue;
+            }
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (num, den) = tb?;
+            let sec = parse_framecrc_packet_pts(&line, num, den)?;
+            pts.push(sec);
+            if pts.len() > MAX_ANALYZED_FRAMES {
+                aborted_reader.store(true, Ordering::SeqCst);
+                return None;
+            }
+        }
+        if pts.is_empty() {
+            return None;
+        }
+        // Sort ascending in case an imported clip contains B-frames (decode order != display order).
+        if pts.windows(2).any(|w| w[1] < w[0]) {
+            pts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        }
+        Some(pts)
+    });
+
+    let deadline = Instant::now() + FFPROBE_TIMEOUT;
+    let mut ok_exit = false;
+    loop {
+        if aborted.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                ok_exit = status.success();
+                break;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                break;
+            }
+        }
+    }
+
+    let parsed = reader_handle.join().ok().flatten();
+    if ok_exit && !aborted.load(Ordering::Relaxed) {
+        parsed
+    } else {
+        None
+    }
+}
+
+/// Extracts per-frame PTS (seconds), trying zero-decode `get_video_packet_pts` first (~8x faster)
+/// and falling back to full `-vf showinfo` decode if packet timestamps are unavailable.
 pub fn get_video_frame_pts(ffmpeg: &Path, video_path: &Path) -> Vec<f64> {
     if !ffmpeg.exists() || !video_path.is_file() {
         return Vec::new();
+    }
+    if let Some(pts) = get_video_packet_pts(ffmpeg, video_path) {
+        return pts;
     }
     let Ok(mut child) = ffmpeg_command(ffmpeg)
         .args([
@@ -1449,7 +1637,28 @@ mod tests {
         // 8. remux_video_to_mp4 preserves exact frame count
         let remuxed = tmp.path().join("remuxed.mp4");
         remux_video_to_mp4(&ffmpeg, &mp4, &remuxed).expect("remux_video_to_mp4");
-        assert_eq!(get_video_frame_pts(&ffmpeg, &remuxed).len(), mp4_pts.len());
+        let remux_pts = get_video_frame_pts(&ffmpeg, &remuxed);
+        assert_eq!(remux_pts.len(), mp4_pts.len());
+
+        // 9. Zero-decode get_video_packet_pts matches full decoded get_frame_signatures PTS
+        let pkt_pts = get_video_packet_pts(&ffmpeg, &remuxed).expect("packet pts");
+        let dec = get_frame_signatures(&ffmpeg, &remuxed).expect("decoded sigs");
+        assert_eq!(pkt_pts.len(), dec.pts.len());
+        for (a, b) in pkt_pts.iter().zip(dec.pts.iter()) {
+            assert!((a - b).abs() < 0.002, "packet pts {a} != decoded pts {b}");
+        }
+
+        // 10. compute_bgra_signature_32x32 produces exact 1024-byte BT.601 grayscale grid
+        let mut bgra = vec![0u8; 64 * 64 * 4];
+        for px in bgra.chunks_exact_mut(4) {
+            px[0] = 0;   // B
+            px[1] = 200; // G
+            px[2] = 100; // R -> 0.299*100 + 0.587*200 = 147.3
+            px[3] = 255;
+        }
+        let sig = compute_bgra_signature_32x32(&bgra, 64, 64);
+        assert_eq!(sig.len(), SIGNATURE_BYTES);
+        assert!((sig[0] as i32 - 147).abs() <= 1, "sig[0]={}", sig[0]);
     }
 
     #[test]

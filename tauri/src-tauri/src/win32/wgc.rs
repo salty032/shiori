@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::system::diag_log::{log_info, log_warn};
 use crate::video::ffmpeg::{
-    build_recording_ffmpeg_args, build_replay_ffmpeg_args, ffmpeg_command_low_priority,
-    RecordingEncoder,
+    build_recording_ffmpeg_args, build_replay_ffmpeg_args, compute_bgra_signature_32x32,
+    ffmpeg_command_low_priority, RecordingEncoder,
 };
 use crate::video::replay::{ingest_matroska_stream, VideoRingBuffer};
 use crate::win32::display::{CapturedBitmap, PhysicalRect};
@@ -132,6 +132,9 @@ pub fn window_target_can_contain_video(
 pub struct WgcRecordingResult {
     pub video_path: PathBuf,
     pub drawn_at: Vec<f64>,
+    /// In-flight 32×32 grayscale signatures (1:1 with `drawn_at`) computed directly from raw WGC
+    /// BGRA frames so post-recording frame verification skips full H.264 decoding.
+    pub signatures: Vec<Vec<u8>>,
     pub width: u32,
     pub height: u32,
 }
@@ -1049,23 +1052,26 @@ pub fn run_wgc_recording(
 
     let writer_handle = match std::thread::Builder::new()
         .name("shiori-wgc-writer".to_string())
-        .spawn(move || -> Vec<f64> {
+        .spawn(move || -> (Vec<f64>, Vec<Vec<u8>>) {
             let buffered = BufWriter::with_capacity(256 * 1024, stdin);
             let Ok(mut mkv) = MatroskaRawBgraWriter::new(buffered, even_w, even_h) else {
-                return Vec::new();
+                return (Vec::new(), Vec::new());
             };
             let mut drawn_at = Vec::with_capacity(512);
+            let mut signatures = Vec::with_capacity(512);
             while let Ok((captured_ms, buf)) = frame_rx.recv() {
                 if mkv.write_frame(captured_ms, &buf).is_err() {
                     let _ = free_tx.try_send(buf);
                     break;
                 }
+                let sig = compute_bgra_signature_32x32(&buf, even_w, even_h);
                 drawn_at.push(captured_ms);
+                signatures.push(sig);
                 let _ = free_tx.try_send(buf);
             }
             let _ = mkv.flush();
             // `mkv` (and FFmpeg's stdin) drops here, signaling clean EOF to FFmpeg.
-            drawn_at
+            (drawn_at, signatures)
         }) {
         Ok(h) => h,
         Err(e) => {
@@ -1104,7 +1110,7 @@ pub fn run_wgc_recording(
     // Drop any unclaimed sender so the writer thread sees EOF even if zero frames arrived.
     let _ = frame_tx_slot.lock().map(|mut g| g.take());
     let stop_res = control.stop();
-    let drawn_at = writer_handle.join().unwrap_or_default();
+    let (drawn_at, signatures) = writer_handle.join().unwrap_or_default();
     let wait_res = wait_ffmpeg_child(child);
     let stderr_text = stderr_tail
         .and_then(|h| h.join().ok())
@@ -1115,6 +1121,7 @@ pub fn run_wgc_recording(
         return Ok(WgcRecordingResult {
             video_path: out_video_webm,
             drawn_at,
+            signatures,
             width: out_w,
             height: out_h,
         });
@@ -1155,6 +1162,7 @@ pub fn run_wgc_recording(
     Ok(WgcRecordingResult {
         video_path: out_video_webm,
         drawn_at,
+        signatures,
         width: out_w,
         height: out_h,
     })
@@ -1530,7 +1538,8 @@ pub fn start_wgc_replay_stream(
             while let Ok((captured_ms, buf)) = frame_rx.recv() {
                 match mkv.write_frame(captured_ms, &buf) {
                     Ok(pts_ms) => {
-                        ring_for_writer.record_drawn_frame(pts_ms, captured_ms);
+                        let sig = compute_bgra_signature_32x32(&buf, even_w, even_h);
+                        ring_for_writer.record_drawn_frame(pts_ms, captured_ms, sig);
                         let _ = free_tx.try_send(buf);
                     }
                     Err(_) => {

@@ -309,7 +309,7 @@ impl TrimCoordinator {
                         let path_v = webm_out.clone();
                         tauri::async_runtime::spawn_blocking(move || {
                             verify_clip_frames(
-                                &app_v, &db_v, &ff_v, new_id, &path_v, &sliced, None, &[],
+                                &app_v, &db_v, &ff_v, new_id, &path_v, &sliced, None, None, &[],
                             );
                         });
                     }

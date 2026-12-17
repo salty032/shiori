@@ -22,8 +22,8 @@ use crate::system::settings::SettingsStore;
 use crate::system::tray::set_tray_recording;
 use crate::types::{CaptureResize, Lang};
 use crate::video::ffmpeg::{
-    detect_recording_encoder, get_frame_signatures, get_video_frame_pts, mux_video_and_pcm_audio,
-    remux_video_to_mp4,
+    detect_recording_encoder, get_frame_signatures, get_video_frame_pts, get_video_packet_pts,
+    mux_video_and_pcm_audio, remux_video_to_mp4, DecodedSignatures,
 };
 use crate::video::frames::{
     apply_anime_gap_estimates, check_table_against_file, count_frame_table,
@@ -780,6 +780,7 @@ impl VideoRecorder {
             final_path: PathBuf,
             thumb_path: Option<PathBuf>,
             drawn_at: Vec<f64>,
+            signatures: Vec<Vec<u8>>,
             source_frames: Vec<SourceFrame>,
             table: Vec<StoredFrame>,
             duration_sec: f64,
@@ -915,6 +916,7 @@ impl VideoRecorder {
                 final_path,
                 thumb_path: if thumb_ok { Some(thumb_path) } else { None },
                 drawn_at: wgc.drawn_at,
+                signatures: wgc.signatures,
                 source_frames,
                 table,
                 duration_sec,
@@ -971,6 +973,7 @@ impl VideoRecorder {
                             &clip.final_path,
                             &clip.table,
                             Some(&clip.drawn_at),
+                            Some(&clip.signatures),
                             &clip.source_frames,
                         );
                         if should_notify {
@@ -1023,14 +1026,33 @@ pub fn verify_clip_frames(
     video_path: &Path,
     table: &[StoredFrame],
     drawn_at: Option<&[f64]>,
+    in_flight_signatures: Option<&[Vec<u8>]>,
     source_frames: &[SourceFrame],
 ) -> Option<i32> {
-    let Ok(decoded) = get_frame_signatures(ffmpeg, video_path) else {
-        return None;
+    let t_start = std::time::Instant::now();
+    let (decoded, fast_mode) = match in_flight_signatures.filter(|s| !s.is_empty()) {
+        Some(sigs) => match get_video_packet_pts(ffmpeg, video_path) {
+            Some(pts) if pts.len() == sigs.len() => (
+                DecodedSignatures {
+                    pts,
+                    signatures: sigs.to_vec(),
+                },
+                true,
+            ),
+            _ => match get_frame_signatures(ffmpeg, video_path) {
+                Ok(d) => (d, false),
+                Err(_) => return None,
+            },
+        },
+        None => match get_frame_signatures(ffmpeg, video_path) {
+            Ok(d) => (d, false),
+            Err(_) => return None,
+        },
     };
     if decoded.pts.is_empty() || decoded.signatures.is_empty() {
         return None;
     }
+    let mode_label = if fast_mode { "fast" } else { "decode" };
 
     let mut frames = table.to_vec();
 
@@ -1184,8 +1206,12 @@ pub fn verify_clip_frames(
     let counts = count_frame_table(&with_gaps);
     if counts.uncaptured == 0 {
         log_info(&format!(
-            "[frame-verify] image {image_id}: rows={} uncaptured=0 unreported={} misaligned={} anime_missing={}",
-            counts.source_frames, counts.unreported, counts.misaligned, counts.anime_missing
+            "[frame-verify] image {image_id}: rows={} uncaptured=0 unreported={} misaligned={} anime_missing={} ({}ms, {mode_label})",
+            counts.source_frames,
+            counts.unreported,
+            counts.misaligned,
+            counts.anime_missing,
+            t_start.elapsed().as_millis()
         ));
         if db
             .save_video_frames_and_counts(image_id, &with_gaps, counts, None)
@@ -1211,13 +1237,14 @@ pub fn verify_clip_frames(
     let (verified, ambiguous) = verify_frame_table(&with_gaps, &decoded.signatures);
     let final_counts = count_frame_table(&verified);
     log_info(&format!(
-        "[frame-verify] image {image_id}: rows={} uncaptured={} ambiguous={} unreported={} misaligned={} anime_missing={}",
+        "[frame-verify] image {image_id}: rows={} uncaptured={} ambiguous={} unreported={} misaligned={} anime_missing={} ({}ms, {mode_label})",
         final_counts.source_frames,
         final_counts.uncaptured,
         ambiguous,
         final_counts.unreported,
         final_counts.misaligned,
-        final_counts.anime_missing
+        final_counts.anime_missing,
+        t_start.elapsed().as_millis()
     ));
     if db
         .save_video_frames_and_counts(image_id, &verified, final_counts, Some(ambiguous))

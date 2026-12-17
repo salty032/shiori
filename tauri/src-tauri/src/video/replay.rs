@@ -55,7 +55,7 @@ struct VideoRingInner {
     header: Vec<u8>,
     clusters: VecDeque<ReplayCluster>,
     total_bytes: usize,
-    drawn: VecDeque<(u64, f64)>,
+    drawn: VecDeque<(u64, f64, Vec<u8>)>,
     max_keep_ms: u64,
     width: u32,
     height: u32,
@@ -72,6 +72,7 @@ pub struct ReplayVideoSnapshot {
     pub header: Vec<u8>,
     pub clusters: Vec<ReplayCluster>,
     pub drawn_at: Vec<f64>,
+    pub signatures: Vec<Vec<u8>>,
     pub win_start_epoch_ms: f64,
     pub win_end_epoch_ms: f64,
     pub width: u32,
@@ -102,12 +103,12 @@ impl VideoRingBuffer {
         }
     }
 
-    pub fn record_drawn_frame(&self, pts_ms: u64, captured_ms: f64) {
+    pub fn record_drawn_frame(&self, pts_ms: u64, captured_ms: f64, signature: Vec<u8>) {
         if let Ok(mut g) = self.inner.lock() {
-            g.drawn.push_back((pts_ms, captured_ms));
+            g.drawn.push_back((pts_ms, captured_ms, signature));
             let cutoff = pts_ms.saturating_sub(g.max_keep_ms + 5000);
-            while let Some(&(front_pts, _)) = g.drawn.front() {
-                if front_pts < cutoff {
+            while let Some((front_pts, _, _)) = g.drawn.front() {
+                if *front_pts < cutoff {
                     g.drawn.pop_front();
                 } else {
                     break;
@@ -188,22 +189,37 @@ impl VideoRingBuffer {
             return None;
         }
 
-        let drawn_map: HashMap<u64, f64> = g.drawn.iter().copied().collect();
+        let drawn_map: HashMap<u64, (f64, &Vec<u8>)> = g
+            .drawn
+            .iter()
+            .map(|(p, ep, sig)| (*p, (*ep, sig)))
+            .collect();
         let mut drawn_at = Vec::with_capacity(clusters.len());
+        let mut signatures = Vec::with_capacity(clusters.len());
+        let mut all_sigs_present = true;
         let first_pts = clusters[0].pts_ms;
-        let anchor_epoch = drawn_map.get(&first_pts).copied().or_else(|| {
+        let anchor_epoch = drawn_map.get(&first_pts).map(|(ep, _)| *ep).or_else(|| {
             // Find closest recorded frame if exact pts wasn't found
             g.drawn
                 .iter()
-                .min_by_key(|(p, _)| p.abs_diff(first_pts))
-                .map(|&(p, ep)| ep + (first_pts as f64 - p as f64))
+                .min_by_key(|(p, _, _)| p.abs_diff(first_pts))
+                .map(|(p, ep, _)| *ep + (first_pts as f64 - *p as f64))
         })?;
         for c in &clusters {
-            let ep = drawn_map
-                .get(&c.pts_ms)
-                .copied()
-                .unwrap_or_else(|| anchor_epoch + (c.pts_ms.saturating_sub(first_pts) as f64));
-            drawn_at.push(ep);
+            if let Some(&(ep, sig)) = drawn_map.get(&c.pts_ms) {
+                drawn_at.push(ep);
+                if !sig.is_empty() {
+                    signatures.push(sig.clone());
+                } else {
+                    all_sigs_present = false;
+                }
+            } else {
+                drawn_at.push(anchor_epoch + (c.pts_ms.saturating_sub(first_pts) as f64));
+                all_sigs_present = false;
+            }
+        }
+        if !all_sigs_present {
+            signatures.clear();
         }
         let win_start = *drawn_at.first()?;
         let win_end = *drawn_at.last()?;
@@ -215,6 +231,7 @@ impl VideoRingBuffer {
             header: g.header.clone(),
             clusters,
             drawn_at,
+            signatures,
             win_start_epoch_ms: win_start,
             win_end_epoch_ms: win_end,
             width: g.width,
@@ -994,6 +1011,7 @@ impl ReplayManager {
             final_path: PathBuf,
             thumb_path: Option<PathBuf>,
             drawn_at: Vec<f64>,
+            signatures: Vec<Vec<u8>>,
             source_frames: Vec<SourceFrame>,
             table: Vec<crate::video::frames::StoredFrame>,
             duration_sec: f64,
@@ -1108,6 +1126,7 @@ impl ReplayManager {
                 final_path,
                 thumb_path: if thumb_ok { Some(thumb_path) } else { None },
                 drawn_at: snap.drawn_at,
+                signatures: snap.signatures,
                 source_frames,
                 table,
                 duration_sec,
@@ -1160,6 +1179,7 @@ impl ReplayManager {
                             &clip.final_path,
                             &clip.table,
                             Some(&clip.drawn_at),
+                            Some(&clip.signatures),
                             &clip.source_frames,
                         );
                         if notify_clip {
@@ -1268,7 +1288,7 @@ mod tests {
         for i in 0..30u64 {
             let pts_ms = i * 500; // 0..14500ms
             let kf = i % 10 == 0; // keyframes at 0ms, 5000ms, 10000ms
-            ring.record_drawn_frame(pts_ms, 1_700_000_000_000.0 + (pts_ms as f64));
+            ring.record_drawn_frame(pts_ms, 1_700_000_000_000.0 + (pts_ms as f64), vec![1u8; 1024]);
             stream.extend_from_slice(&make_cluster_bytes(pts_ms, kf, i as u8));
         }
 
