@@ -31,6 +31,19 @@ pub fn sanitize_timesheet_json(raw: &str) -> String {
     sanitize_timesheet_json_inner(raw, None)
 }
 
+/// Do not open a partially decoded sheet for editing. Saving that view would
+/// permanently overwrite the rows the decoder skipped.
+pub fn validate_marks(raw: &str) -> Result<(), String> {
+    let rows: Vec<Value> = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    let clean: Vec<Value> = serde_json::from_str(&sanitize_timesheet_json(raw)).map_err(|e| e.to_string())?;
+    if rows.len() != clean.len() || rows.iter().any(|row| {
+        row.get(1).is_some_and(|v| v.as_str().is_none_or(|s| normalize_timesheet_value(s) != s))
+    }) {
+        return Err("Timesheet would lose entries during decoding".into());
+    }
+    Ok(())
+}
+
 /// Same as `sanitize_timesheet_json` but drops marks with `frame >= max_frames`
 /// (used by library share import matching `ipc-share.ts:289`).
 pub fn sanitize_timesheet_json_max_frame(raw: &str, max_frames: usize) -> String {
@@ -120,6 +133,15 @@ fn exact_nonneg_int(v: &Value) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn never_treat_damaged_or_partial_sheets_as_empty_edits() {
+        for raw in ["bad", "null", "[[1],false]", "[[1],[1]]", "[[1,\"ABC!\"]]"] {
+            assert!(validate_marks(raw).is_err());
+        }
+        assert!(validate_marks("[]").is_ok());
+        assert!(validate_marks("[[1],[2,\"SYMBOL_TICK_1\",\"\",2]]").is_ok());
+    }
 
     #[test]
     fn encodes_and_sorts_marks_matching_ts_implementation() {

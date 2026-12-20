@@ -117,52 +117,39 @@ impl AudioRingBuffer {
         }
         let file = File::create(pcm_path).ok()?;
         let mut writer = BufWriter::with_capacity(64 * 1024, file);
-        let mut total_bytes: u64 = 0;
-
-        // If audio started slightly after the video window start, pad leading silence so A/V stays aligned.
-        let lead_gap_ms = snapshot[0].start_ms - win_start_ms;
-        if lead_gap_ms > 20.0 && lead_gap_ms < 5000.0 {
-            let pad_frames = ((lead_gap_ms / 1000.0) * f64::from(sample_rate)).round() as usize;
-            let pad_bytes = pad_frames * bytes_per_frame;
-            if pad_bytes > 0 {
-                let zeros = vec![0u8; pad_bytes.min(4 * 1024 * 1024)];
-                if writer.write_all(&zeros).is_ok() {
-                    total_bytes += zeros.len() as u64;
-                }
-            }
-        }
-
+        let rate = f64::from(sample_rate);
+        let frames = ((win_end_ms - win_start_ms) * rate / 1000.0).round() as usize;
+        let mut cursor = 0usize;
+        let silence = [0u8; 16384];
+        // Packet times are sampled when WASAPI is polled. Ignore small scheduling
+        // jitter, but preserve real gaps instead of moving later sounds earlier.
+        let jitter = (sample_rate / 50) as usize;
         for chunk in &snapshot {
-            let total_frames = chunk.pcm_f32.len() / bytes_per_frame;
-            if total_frames == 0 {
-                continue;
-            }
-            let dur_ms = (chunk.end_ms - chunk.start_ms).max(0.001);
-            let start_frame = if win_start_ms > chunk.start_ms {
-                let frac = ((win_start_ms - chunk.start_ms) / dur_ms).clamp(0.0, 1.0);
-                ((frac * (total_frames as f64)).floor() as usize).min(total_frames)
-            } else {
-                0
-            };
-            let end_frame = if win_end_ms < chunk.end_ms {
-                let frac = ((win_end_ms - chunk.start_ms) / dur_ms).clamp(0.0, 1.0);
-                ((frac * (total_frames as f64)).ceil() as usize).min(total_frames)
-            } else {
-                total_frames
-            };
-            if end_frame > start_frame {
-                let slice = &chunk.pcm_f32[start_frame * bytes_per_frame..end_frame * bytes_per_frame];
-                if writer.write_all(slice).is_ok() {
-                    total_bytes += slice.len() as u64;
+            let start = ((chunk.start_ms - win_start_ms) * rate / 1000.0).round() as isize;
+            let target = (start.max(0) as usize).min(frames);
+            let mut skip = (-start.min(0)) as usize;
+            if cursor == 0 || target.abs_diff(cursor) > jitter {
+                if target > cursor {
+                    let mut left = (target - cursor) * bytes_per_frame;
+                    while left > 0 {
+                        let n = left.min(silence.len());
+                        writer.write_all(&silence[..n]).ok()?;
+                        left -= n;
+                    }
+                    cursor = target;
+                } else {
+                    skip += cursor - target;
                 }
             }
+            let n = (chunk.pcm_f32.len() / bytes_per_frame).saturating_sub(skip).min(frames - cursor);
+            if n > 0 {
+                writer.write_all(&chunk.pcm_f32[skip * bytes_per_frame..(skip + n) * bytes_per_frame]).ok()?;
+                cursor += n;
+            }
         }
-
-        let _ = writer.flush();
-        if total_bytes == 0 {
-            let _ = std::fs::remove_file(pcm_path);
-            return None;
-        }
+        writer.flush().ok()?;
+        let total_bytes = (cursor * bytes_per_frame) as u64;
+        if total_bytes == 0 { return None; }
         Some(WasapiRecordingResult {
             pcm_path: pcm_path.to_path_buf(),
             sample_rate,
@@ -218,10 +205,7 @@ impl WasapiHandle {
 /// Starts capturing Windows loopback audio as 32-bit float interleaved PCM into `pcm_path`
 /// until `stop_flag` is set.
 ///
-/// When `target_pid` is `Some(pid)`, attempts Windows 10 (Build 20348+) / Windows 11 WASAPI
-/// process-tree loopback (`PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`) so only the
-/// browser's audio is recorded (excluding Discord, notifications, games, etc.). Automatically
-/// falls back to default system-wide loopback if process loopback is unavailable or fails.
+/// Only capture the selected browser process tree. Never substitute desktop audio.
 #[cfg(windows)]
 pub fn start_wasapi_loopback(
     pcm_path: PathBuf,
@@ -251,30 +235,7 @@ pub fn start_wasapi_loopback(
 }
 
 #[cfg(windows)]
-#[derive(Clone, Copy)]
-enum SampleFmt {
-    Float32,
-    Int16,
-    Int24,
-    Int32,
-}
-
-#[cfg(windows)]
-const WAVE_FORMAT_PCM: u16 = 1;
-#[cfg(windows)]
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
-#[cfg(windows)]
-const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
-// KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = {00000003-0000-0010-8000-00aa00389b71}
-#[cfg(windows)]
-const GUID_IEEE_FLOAT: [u8; 16] = [
-    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
-];
-// KSDATAFORMAT_SUBTYPE_PCM = {00000001-0000-0010-8000-00aa00389b71}
-#[cfg(windows)]
-const GUID_PCM: [u8; 16] = [
-    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
-];
 
 #[cfg(windows)]
 struct ComGuard(bool);
@@ -292,7 +253,7 @@ impl Drop for ComGuard {
 #[cfg(windows)]
 unsafe fn open_process_loopback_client(
     target_pid: u32,
-) -> Result<(windows::Win32::Media::Audio::IAudioClient, u32, u16, SampleFmt), String> {
+) -> Result<(windows::Win32::Media::Audio::IAudioClient, u32, u16), String> {
     use std::mem::{size_of, ManuallyDrop};
     use std::sync::{Condvar, Mutex};
     use windows::Win32::Media::Audio::{
@@ -454,89 +415,13 @@ unsafe fn open_process_loopback_client(
         )
         .map_err(|e| format!("process loopback Initialize failed: {e}"))?;
 
-    Ok((audio_client, sample_rate, channels, SampleFmt::Float32))
+    Ok((audio_client, sample_rate, channels))
 }
 
 #[cfg(windows)]
-unsafe fn open_system_loopback_client(
-) -> Result<(windows::Win32::Media::Audio::IAudioClient, u32, u16, SampleFmt), String> {
-    use windows::Win32::Media::Audio::{
-        eConsole, eRender, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
-        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX,
-    };
-    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
-
-    let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-        .map_err(|e| format!("MMDeviceEnumerator failed: {e}"))?;
-    let device = enumerator
-        .GetDefaultAudioEndpoint(eRender, eConsole)
-        .map_err(|e| format!("GetDefaultAudioEndpoint failed: {e}"))?;
-    let audio_client: IAudioClient = device
-        .Activate(CLSCTX_ALL, None)
-        .map_err(|e| format!("IMMDevice::Activate failed: {e}"))?;
-
-    let mix_ptr: *mut WAVEFORMATEX = audio_client
-        .GetMixFormat()
-        .map_err(|e| format!("GetMixFormat failed: {e}"))?;
-    if mix_ptr.is_null() {
-        return Err("GetMixFormat returned null".to_string());
-    }
-
-    let sample_rate = (*mix_ptr).nSamplesPerSec;
-    let channels = (*mix_ptr).nChannels;
-    let bits = (*mix_ptr).wBitsPerSample;
-    let format_tag = (*mix_ptr).wFormatTag;
-    let cb_size = (*mix_ptr).cbSize;
-
-    // Inspect WAVEFORMATEXTENSIBLE::SubFormat (at byte offset 24, 16 bytes) when extensible
-    let sample_fmt = if format_tag == WAVE_FORMAT_IEEE_FLOAT && bits == 32 {
-        Some(SampleFmt::Float32)
-    } else if format_tag == WAVE_FORMAT_PCM {
-        match bits {
-            16 => Some(SampleFmt::Int16),
-            24 => Some(SampleFmt::Int24),
-            32 => Some(SampleFmt::Int32),
-            _ => None,
-        }
-    } else if format_tag == WAVE_FORMAT_EXTENSIBLE && cb_size >= 22 {
-        let ext_bytes = std::slice::from_raw_parts(mix_ptr as *const u8, 40);
-        let sub_guid = &ext_bytes[24..40];
-        if sub_guid == GUID_IEEE_FLOAT && bits == 32 {
-            Some(SampleFmt::Float32)
-        } else if sub_guid == GUID_PCM {
-            match bits {
-                16 => Some(SampleFmt::Int16),
-                24 => Some(SampleFmt::Int24),
-                32 => Some(SampleFmt::Int32),
-                _ => None,
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let init_res = if sample_fmt.is_some() {
-        audio_client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK,
-            1_000_000, // 100ms buffer
-            0,
-            mix_ptr,
-            None,
-        )
-    } else {
-        Err(windows_core::Error::empty())
-    };
-    CoTaskMemFree(Some(mix_ptr as *const std::ffi::c_void));
-
-    let fmt = sample_fmt.ok_or_else(|| "unsupported audio mix format".to_string())?;
-    init_res.map_err(|e| format!("system loopback Initialize failed: {e}"))?;
-    if sample_rate == 0 || channels == 0 {
-        return Err("invalid system loopback audio parameters".to_string());
-    }
-    Ok((audio_client, sample_rate, channels, fmt))
+unsafe fn open_browser_audio(pid: Option<u32>) -> Result<(windows::Win32::Media::Audio::IAudioClient, u32, u16), String> {
+    let pid = pid.filter(|p| *p != 0).ok_or("No browser process")?;
+    open_process_loopback_client(pid)
 }
 
 #[cfg(windows)]
@@ -554,29 +439,9 @@ fn capture_loopback_thread(
         let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
         let _com = ComGuard(hr.is_ok());
 
-        let opened = match target_pid {
-            Some(pid) => match open_process_loopback_client(pid) {
-                Ok(client) => {
-                    log_info(&format!(
-                        "[wasapi] process loopback active for browser pid={pid} ({}Hz {}ch f32)",
-                        client.1, client.2
-                    ));
-                    Ok(client)
-                }
-                Err(err) => {
-                    log_info(&format!(
-                        "[wasapi] process loopback unavailable for pid={pid} ({err}); falling back to system loopback"
-                    ));
-                    open_system_loopback_client()
-                }
-            },
-            None => {
-                log_info("[wasapi] target browser pid unavailable; using system loopback");
-                open_system_loopback_client()
-            }
-        };
+        let opened = open_browser_audio(target_pid);
 
-        let (audio_client, sample_rate, channels, fmt) = match opened {
+        let (audio_client, sample_rate, channels) = match opened {
             Ok(v) => v,
             Err(err) => {
                 log_info(&format!("[wasapi] loopback init failed: {err}"));
@@ -634,54 +499,9 @@ fn capture_loopback_thread(
                             total_bytes += zeros.len() as u64;
                         }
                     } else {
-                        match fmt {
-                            SampleFmt::Float32 => {
-                                let bytes = std::slice::from_raw_parts(data_ptr, sample_count * 4);
-                                if writer.write_all(bytes).is_ok() {
-                                    total_bytes += bytes.len() as u64;
-                                }
-                            }
-                            SampleFmt::Int16 => {
-                                let pcm16 = std::slice::from_raw_parts(
-                                    data_ptr as *const i16,
-                                    sample_count,
-                                );
-                                let mut out = Vec::with_capacity(sample_count * 4);
-                                for &s in pcm16 {
-                                    let f = f32::from(s) / 32768.0;
-                                    out.extend_from_slice(&f.to_le_bytes());
-                                }
-                                if writer.write_all(&out).is_ok() {
-                                    total_bytes += out.len() as u64;
-                                }
-                            }
-                            SampleFmt::Int24 => {
-                                let raw = std::slice::from_raw_parts(data_ptr, sample_count * 3);
-                                let mut out = Vec::with_capacity(sample_count * 4);
-                                for chunk in raw.chunks_exact(3) {
-                                    let sign = if (chunk[2] & 0x80) != 0 { 0xFF } else { 0x00 };
-                                    let v = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], sign]);
-                                    let f = (v as f32) / 8_388_608.0;
-                                    out.extend_from_slice(&f.to_le_bytes());
-                                }
-                                if writer.write_all(&out).is_ok() {
-                                    total_bytes += out.len() as u64;
-                                }
-                            }
-                            SampleFmt::Int32 => {
-                                let pcm32 = std::slice::from_raw_parts(
-                                    data_ptr as *const i32,
-                                    sample_count,
-                                );
-                                let mut out = Vec::with_capacity(sample_count * 4);
-                                for &s in pcm32 {
-                                    let f = (s as f32) / 2_147_483_648.0;
-                                    out.extend_from_slice(&f.to_le_bytes());
-                                }
-                                if writer.write_all(&out).is_ok() {
-                                    total_bytes += out.len() as u64;
-                                }
-                            }
+                        let bytes = std::slice::from_raw_parts(data_ptr, sample_count * 4);
+                        if writer.write_all(bytes).is_ok() {
+                            total_bytes += bytes.len() as u64;
                         }
                     }
                 }
@@ -709,45 +529,13 @@ unsafe fn convert_packet_to_f32le(
     frames_read: u32,
     channels: u16,
     flags: u32,
-    fmt: SampleFmt,
 ) -> Vec<u8> {
     use windows::Win32::Media::Audio::AUDCLNT_BUFFERFLAGS_SILENT;
     let sample_count = (frames_read as usize) * usize::from(channels);
     if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null() {
         return vec![0u8; sample_count * 4];
     }
-    match fmt {
-        SampleFmt::Float32 => std::slice::from_raw_parts(data_ptr, sample_count * 4).to_vec(),
-        SampleFmt::Int16 => {
-            let pcm16 = std::slice::from_raw_parts(data_ptr as *const i16, sample_count);
-            let mut out = Vec::with_capacity(sample_count * 4);
-            for &s in pcm16 {
-                let f = f32::from(s) / 32768.0;
-                out.extend_from_slice(&f.to_le_bytes());
-            }
-            out
-        }
-        SampleFmt::Int24 => {
-            let raw = std::slice::from_raw_parts(data_ptr, sample_count * 3);
-            let mut out = Vec::with_capacity(sample_count * 4);
-            for chunk in raw.chunks_exact(3) {
-                let sign = if (chunk[2] & 0x80) != 0 { 0xFF } else { 0x00 };
-                let v = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], sign]);
-                let f = (v as f32) / 8_388_608.0;
-                out.extend_from_slice(&f.to_le_bytes());
-            }
-            out
-        }
-        SampleFmt::Int32 => {
-            let pcm32 = std::slice::from_raw_parts(data_ptr as *const i32, sample_count);
-            let mut out = Vec::with_capacity(sample_count * 4);
-            for &s in pcm32 {
-                let f = (s as f32) / 2_147_483_648.0;
-                out.extend_from_slice(&f.to_le_bytes());
-            }
-            out
-        }
-    }
+    std::slice::from_raw_parts(data_ptr, sample_count * 4).to_vec()
 }
 
 #[cfg(windows)]
@@ -763,26 +551,9 @@ fn capture_loopback_ring_thread(
         let co_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         let _com_guard = ComGuard(co_ok);
 
-        let opened = match target_pid {
-            Some(pid) => match open_process_loopback_client(pid) {
-                Ok(v) => {
-                    log_info(&format!(
-                        "[wasapi-replay] process loopback active for browser pid={pid} ({}Hz {}ch)",
-                        v.1, v.2
-                    ));
-                    Ok(v)
-                }
-                Err(err) => {
-                    log_info(&format!(
-                        "[wasapi-replay] process loopback unavailable for pid={pid} ({err}); falling back to system loopback"
-                    ));
-                    open_system_loopback_client()
-                }
-            },
-            None => open_system_loopback_client(),
-        };
+        let opened = open_browser_audio(target_pid);
 
-        let Ok((audio_client, sample_rate, channels, fmt)) = opened else {
+        let Ok((audio_client, sample_rate, channels)) = opened else {
             return;
         };
         let Ok(capture_client) = audio_client.GetService::<IAudioCaptureClient>() else {
@@ -814,7 +585,7 @@ fn capture_loopback_ring_thread(
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_secs_f64() * 1000.0)
                         .unwrap_or(0.0);
-                    let pcm = convert_packet_to_f32le(data_ptr, frames_read, channels, flags, fmt);
+                    let pcm = convert_packet_to_f32le(data_ptr, frames_read, channels, flags);
                     ring.push_chunk(now_ms, frames_read, pcm);
                 }
                 let _ = capture_client.ReleaseBuffer(frames_read);
@@ -829,6 +600,12 @@ fn capture_loopback_ring_thread(
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_browser_never_opens_desktop_audio() {
+        assert!(unsafe { open_browser_audio(None) }.is_err());
+        assert!(unsafe { open_browser_audio(Some(0)) }.is_err());
+    }
 
     #[test]
     fn process_loopback_activates_and_captures_cleanly_on_modern_windows() {
@@ -848,12 +625,31 @@ mod tests {
                 "expected process loopback activation to succeed on Windows 10 20348+/11: {:?}",
                 res.err()
             );
-            let (client, rate, ch, _) = res.unwrap();
+            let (client, rate, ch) = res.unwrap();
             assert_eq!(rate, 48_000);
             assert_eq!(ch, 2);
             let _ = client.Start();
             thread::sleep(Duration::from_millis(30));
             let _ = client.Stop();
+        }
+    }
+
+    #[test]
+    fn replay_preserves_missing_packets_and_long_leading_silence() {
+        let temp = tempfile::tempdir().unwrap();
+        for leading_only in [false, true] {
+            let ring = AudioRingBuffer::new(15);
+            ring.set_format(48000, 2);
+            for i in (0..10000).step_by(10) {
+                if i < 6000 && (leading_only || (2000..4000).contains(&i)) { continue; }
+                let sample = if i == 6000 { 1f32 } else { 0f32 };
+                ring.push_chunk((i + 10) as f64, 480, sample.to_le_bytes().repeat(960));
+            }
+            let out = temp.path().join("test.pcm");
+            let result = ring.write_window_to_file(0., 10000., &out).unwrap();
+            assert_eq!(result.total_bytes, 48000 * 8 * 10);
+            let bytes = std::fs::read(out).unwrap();
+            assert_eq!(bytes.chunks_exact(8).position(|s| s[..4] == 1f32.to_le_bytes()), Some(48000 * 6));
         }
     }
 

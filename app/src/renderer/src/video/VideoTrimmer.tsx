@@ -590,7 +590,8 @@ export default function VideoTrimmer({ image, onClose, onTrimmed }: Props) {
     // 進み具合の購読は、走っている間だけ張る（閉じたあとに届いても捨てる）。
     const offProgress = window.api.onTrimProgress((p) => { if (mountedRef.current) setTrimProgress(p) })
     try {
-      const result = await window.api.trimVideo(image.id, inSec, exportOutSec, removeAudio)
+      // Opus 音声付き WebM は映像の先頭が 0 秒とは限らない。全範囲かは画面上の選択で伝える。
+      const result = await window.api.trimVideo(image.id, inSec, exportOutSec, removeAudio, !boundaryChanged)
       if (result.ok) {
         onTrimmed()
         onClose()
@@ -655,6 +656,14 @@ export default function VideoTrimmer({ image, onClose, onTrimmed }: Props) {
               }
             }}
             onPause={() => setPlaying(false)}
+            onEnded={(e) => {
+              // 最終コマより先には rVFC が来ないため、末尾までの範囲は ended で戻す。
+              const v = e.currentTarget
+              if (trimming || !canTrim || document.hidden || !v.ended) return
+              v.currentTime = inSec
+              updatePos(inSec)
+              void v.play().catch(() => setPlaying(false))
+            }}
             onVolumeChange={() => { setVcVolume(videoRef.current?.volume ?? 1); setVcMuted(videoRef.current?.muted ?? false) }}
           />
           <div style={{ ...vcBarStyle, position: 'absolute', bottom: 0, left: 0, right: 0 }}>

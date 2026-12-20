@@ -104,7 +104,7 @@ pub fn read_clipboard_image_png() -> Option<ClipboardImage> {
                         if let Ok(img) = image::load_from_memory(&bytes) {
                             let width = img.width();
                             let height = img.height();
-                            let rgb = img.to_rgb8();
+                            let rgb = crate::capture::thumb::preview_rgb(img);
                             return Some(ClipboardImage {
                                 png_bytes: bytes,
                                 rgb: Some(rgb),
@@ -325,7 +325,7 @@ fn dib_to_png(dib: &[u8]) -> Option<ClipboardImage> {
                 image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp).ok()?;
             let dw = decoded.width();
             let dh = decoded.height();
-            let rgb = decoded.to_rgb8();
+            let rgb = crate::capture::thumb::preview_rgb(decoded.clone());
             let png_bytes = if decoded.color().has_alpha() {
                 let rgba_img = decoded.to_rgba8();
                 encode_fast_png_rgba(dw, dh, rgba_img.as_raw())?
@@ -341,11 +341,15 @@ fn dib_to_png(dib: &[u8]) -> Option<ClipboardImage> {
         }
     }
 
-    let rgb = image::RgbImage::from_raw(w, h, rgb_raw)?;
-    let png_bytes = if has_alpha {
-        encode_fast_png_rgba(w, h, &rgba)?
+    let (rgb, png_bytes) = if has_alpha {
+        drop(rgb_raw);
+        let png = encode_fast_png_rgba(w, h, &rgba)?;
+        let image = image::RgbaImage::from_raw(w, h, rgba)?;
+        (crate::capture::thumb::preview_rgb(image.into()), png)
     } else {
-        encode_fast_png_rgb(&rgb)?
+        let rgb = image::RgbImage::from_raw(w, h, rgb_raw)?;
+        let png = encode_fast_png_rgb(&rgb)?;
+        (rgb, png)
     };
     Some(ClipboardImage {
         png_bytes,
@@ -358,7 +362,7 @@ fn dib_to_png(dib: &[u8]) -> Option<ClipboardImage> {
 /// Writes an image file to the Windows clipboard in BOTH `CF_DIB` (universal paste compatibility)
 /// and registered `"PNG"` format (lossless + alpha).
 #[cfg(windows)]
-pub fn write_clipboard_image_from_path(path: &Path) -> bool {
+pub fn write_clipboard_image_from_path(path: &Path, owner: Option<isize>) -> bool {
     use windows::Win32::Foundation::{GlobalFree, HANDLE};
     use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
     use windows::Win32::System::DataExchange::{
@@ -369,6 +373,10 @@ pub fn write_clipboard_image_from_path(path: &Path) -> bool {
 
     const CF_DIB: u32 = 8;
 
+    let Some(owner) = owner.filter(|h| *h != 0) else {
+        return false;
+    };
+    let hwnd = windows::Win32::Foundation::HWND(owner as *mut _);
     // Read raw file bytes once: if already PNG, reuse directly for the "PNG" clipboard format
     // instead of decoding and re-encoding 4K PNGs with slow default compression.
     let Ok(file_bytes) = std::fs::read(path) else {
@@ -429,7 +437,7 @@ pub fn write_clipboard_image_from_path(path: &Path) -> bool {
     unsafe {
         let mut opened = false;
         for _ in 0..5 {
-            if OpenClipboard(None).is_ok() {
+            if OpenClipboard(Some(hwnd)).is_ok() {
                 opened = true;
                 break;
             }
@@ -488,7 +496,7 @@ pub fn read_clipboard_image_png() -> Option<ClipboardImage> {
 }
 
 #[cfg(not(windows))]
-pub fn write_clipboard_image_from_path(_path: &Path) -> bool {
+pub fn write_clipboard_image_from_path(_path: &Path, _owner: Option<isize>) -> bool {
     false
 }
 
@@ -496,6 +504,15 @@ pub fn write_clipboard_image_from_path(_path: &Path) -> bool {
 mod tests {
     use super::*;
     use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_BITFIELDS, BI_RGB};
+
+    #[test]
+    fn missing_owner_refuses_copy_before_opening_clipboard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.png");
+        image::RgbImage::new(2, 2).save(&path).unwrap();
+        assert!(!write_clipboard_image_from_path(&path, None));
+        assert!(!write_clipboard_image_from_path(&path, Some(0)));
+    }
 
     #[test]
     fn dib_to_png_handles_bi_bitfields_rgba_masks_and_8bpp_fallback() {

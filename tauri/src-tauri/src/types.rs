@@ -81,7 +81,6 @@ pub enum CaptureResize {
     Source,
     Fhd,
     Hd,
-    Screen,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -351,6 +350,7 @@ pub struct PendingNotice {
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct BootInfo {
+    pub first_run: bool,
     pub app_version: String,
     pub http_port: u16,
     pub data_dir: String,

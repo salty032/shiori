@@ -520,17 +520,9 @@ impl CaptureCoordinator {
                 Some(tc.title.as_str())
             };
 
-            match db_clone.insert_image(
-                &filepath.to_string_lossy(),
-                now_ms,
-                title_opt,
-                tc.current_time,
-                tc.url.as_deref(),
-                Some(final_w as i32),
-                Some(final_h as i32),
-                "image",
-                thumb_str.as_deref(),
-            ) {
+            match super::recovery::register(&app_clone, lang, &db_clone, &filepath, now_ms,
+                title_opt, tc.current_time, tc.url.as_deref(), final_w as i32, final_h as i32,
+                None, None, thumb_str.as_deref(), None) {
                 Ok(id) => {
                     crate::system::diag_log::log_info(&format!(
                         "[capture] saved id={id} {}x{} total={}ms (png={}ms, thumb={}ms)",
@@ -547,13 +539,7 @@ impl CaptureCoordinator {
                     };
                     Ok((id, filepath, tag_target, final_bgra, final_w, final_h))
                 }
-                Err(err) => {
-                    let _ = std::fs::remove_file(&filepath);
-                    if thumb_ok {
-                        let _ = std::fs::remove_file(&thumb_path);
-                    }
-                    Err(err)
-                }
+                Err(err) => Err(err),
             }
         })
         .await;
@@ -638,13 +624,10 @@ impl CaptureCoordinator {
 }
 
 pub fn resolve_capture_height_limit(mode: CaptureResize, source_height: Option<u32>) -> Option<u32> {
-    if mode == CaptureResize::Screen {
-        return None;
-    }
     let by_mode = match mode {
         CaptureResize::Fhd => Some(1080),
         CaptureResize::Hd => Some(720),
-        CaptureResize::Source | CaptureResize::Screen => None,
+        CaptureResize::Source => None,
     };
     match source_height.filter(|&h| h > 0) {
         None => by_mode,
@@ -856,15 +839,16 @@ fn save_rgb_as_png(
 ) -> Result<(), String> {
     use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
     use image::ImageEncoder;
-    use std::io::BufWriter;
+    use std::io::{BufWriter, Write};
 
-    let file = std::fs::File::create(path)
+    let file = std::fs::File::create_new(path)
         .map_err(|e| format!("Failed to create PNG {}: {e}", path.display()))?;
-    let writer = BufWriter::with_capacity(256 * 1024, file);
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
     // Fast lossless RGB8 PNG encoding (25% less data than RGBA8 + ~5x faster than Default+Adaptive)
-    let enc = PngEncoder::new_with_quality(writer, CompressionType::Fast, PngFilter::Sub);
+    let enc = PngEncoder::new_with_quality(&mut writer, CompressionType::Fast, PngFilter::Sub);
     enc.write_image(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgb8)
-        .map_err(|e| format!("Failed to encode PNG {}: {e}", path.display()))
+        .map_err(|e| format!("Failed to encode PNG {}: {e}", path.display()))?;
+    writer.flush().and_then(|_| writer.get_ref().sync_all()).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -874,7 +858,6 @@ mod tests {
 
     #[test]
     fn resolves_capture_height_limits_identically() {
-        assert_eq!(resolve_capture_height_limit(CaptureResize::Screen, Some(1080)), None);
         assert_eq!(resolve_capture_height_limit(CaptureResize::Source, Some(1080)), Some(1080));
         assert_eq!(resolve_capture_height_limit(CaptureResize::Source, None), None);
         assert_eq!(resolve_capture_height_limit(CaptureResize::Fhd, Some(720)), Some(720));

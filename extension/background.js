@@ -294,6 +294,26 @@ function sendWsMessage(msg) {
   if (byteLength(data) <= MAX_WS_MESSAGE_BYTES) ws.send(data)
 }
 
+// フォーカスを失った別モニターのウィンドウも、選択中のタブは録画できる。
+// タブ切替時は、次の5秒ごとの時刻通知を待たずに古い対象を解除する。
+const hiddenTabs = new Set()
+const tabEpoch = new Map()
+function hideTab(tabId) {
+  if (hiddenTabs.has(tabId)) return
+  hiddenTabs.add(tabId)
+  tabEpoch.set(tabId, (tabEpoch.get(tabId) ?? 0) + 1)
+  sendWsMessage({ type: 'tab-hidden', tabId })
+  try { portByTab.get(tabId)?.postMessage({ type: 'post-capture', immediate: true }) } catch {}
+  try { portByTab.get(tabId)?.postMessage({ type: 'replay-frames', active: false }) } catch {}
+}
+
+chrome.tabs?.onActivated?.addListener(({ windowId, tabId }) => {
+  for (const [id, port] of portByTab) {
+    if (port.sender.tab.windowId === windowId && id !== tabId) hideTab(id)
+  }
+  hiddenTabs.delete(tabId)
+})
+
 function notifyAllPorts(msg) {
   for (const port of portSet) {
     try { port.postMessage(msg) } catch {}
@@ -323,7 +343,7 @@ function notifyActiveTab(msg) {
 function sendToLastActive(msg) {
   // フォーカスされていたタブを優先、なければ直近送信タブ
   const tabId = lastFocusedTabId ?? lastActiveTabId
-  if (tabId == null) return
+  if (tabId == null || hiddenTabs.has(tabId)) return
   const port = portByTab.get(tabId)
   if (port) try { port.postMessage(msg) } catch {}
 }
@@ -411,25 +431,42 @@ chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== 'shiori') return
   portSet.add(port)
   const tabId = port.sender?.tab?.id
-  if (tabId != null) portByTab.set(tabId, port)
+  if (tabId != null) {
+    portByTab.set(tabId, port)
+    hiddenTabs.delete(tabId)
+  }
 
   port.onMessage.addListener((msg) => {
+    if (tabId != null && portByTab.get(tabId) !== port) return
+    if (tabId != null && msg?.type === 'tab-hidden') {
+      hideTab(tabId)
+      return
+    }
     const safeMsg = normalizePortMessage(msg)
     if (!safeMsg) return
+    if (hiddenTabs.has(tabId) && safeMsg.type !== 'timecode' && safeMsg.type !== 'ping') return
+    // 同じ動画を複数タブで開いていても、再生時刻とコマの送信元を区別する。
+    if (tabId != null && (safeMsg.type === 'timecode' || safeMsg.type === 'frame')) {
+      safeMsg.tabId = tabId
+    }
     if (safeMsg.type === 'timecode') {
-      if (tabId != null) {
-        lastActiveTabId = tabId
-        if (safeMsg.focused) lastFocusedTabId = tabId
-      }
       // window.screenLeft/Top は popup ウィンドウで不正な値を返すことがある。
       // chrome.windows API 経由で実際の画面座標に上書きする。
       const windowId = port.sender?.tab?.windowId
       if (windowId != null) {
-        chrome.windows.get(windowId, (win) => {
-          if (!chrome.runtime.lastError && win != null) {
-            if (win.left != null) safeMsg.windowLeft = win.left
-            if (win.top != null) safeMsg.windowTop = win.top
+        const epoch = tabEpoch.get(tabId)
+        chrome.windows.get(windowId, { populate: true }, (win) => {
+          const unavailable = chrome.runtime.lastError || !win
+          if (portByTab.get(tabId) !== port || epoch !== tabEpoch.get(tabId)) return
+          if (unavailable || win.state === 'minimized' || !win.tabs?.some(t => t.id === tabId && t.active)) {
+            hideTab(tabId)
+            return
           }
+          hiddenTabs.delete(tabId)
+          lastActiveTabId = tabId
+          if (safeMsg.focused) lastFocusedTabId = tabId
+          if (win.left != null) safeMsg.windowLeft = win.left
+          if (win.top != null) safeMsg.windowTop = win.top
           sendWsMessage(safeMsg)
         })
         return
@@ -440,7 +477,12 @@ chrome.runtime.onConnect.addListener((port) => {
 
   port.onDisconnect.addListener(() => {
     portSet.delete(port)
-    if (tabId != null && portByTab.get(tabId) === port) portByTab.delete(tabId)
+    if (tabId != null && portByTab.get(tabId) === port) {
+      hideTab(tabId)
+      portByTab.delete(tabId)
+      hiddenTabs.delete(tabId)
+      tabEpoch.delete(tabId)
+    }
     if (lastActiveTabId === tabId) lastActiveTabId = null
     if (lastFocusedTabId === tabId) lastFocusedTabId = null
   })

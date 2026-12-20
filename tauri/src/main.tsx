@@ -2,16 +2,19 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import '../../app/src/renderer/global.css'
 import { installTauriApi } from './tauriApi'
+import { commands } from './bindings'
+import { migrateElectronPreferences } from './electronPreferences'
 
 const root = document.getElementById('root')!
 
 async function boot(): Promise<void> {
-  await installTauriApi()
+  const { firstRun } = await installTauriApi()
+  await migrateElectronPreferences(commands.electronPreferences)
   const { default: App } = await import('../../app/src/renderer/src/App')
   root.removeAttribute('data-loading')
   createRoot(root).render(
     <StrictMode>
-      <App />
+      <App firstRun={firstRun} />
     </StrictMode>,
   )
 }

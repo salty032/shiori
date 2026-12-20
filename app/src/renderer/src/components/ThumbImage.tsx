@@ -1,6 +1,7 @@
 import { memo, useState } from 'react'
 import type { ImageRow } from '../types'
 import { thumbSrc } from '../utils'
+import { useThumbnailRevision } from '../stores/thumbnailStore'
 import { s } from '../styles'
 import { useT } from '../i18n'
 
@@ -17,16 +18,18 @@ export const ThumbImage = memo(function ThumbImage({ img, wrapStyle, imgStyle, c
   children?: React.ReactNode
 }) {
   const { t } = useT()
-  const [failed, setFailed] = useState(false)
+  const revision = useThumbnailRevision()
+  const src = thumbSrc(img, revision)
+  const [failedSrc, setFailedSrc] = useState<string | null>(null)
   const [vertical, setVertical] = useState(false)
   return (
     <div style={{ ...wrapStyle, ...(vertical ? s.thumbImgWrapVertical : {}) }}>
-      {failed
+      {failedSrc === src
         ? <div style={s.thumbFallback}><span style={s.thumbFallbackText}>{t('thumb.loadFailed')}</span></div>
-        : <img src={thumbSrc(img)} style={{ ...imgStyle, ...(vertical ? s.thumbImgVertical : {}) }} alt="" draggable={false}
+        : <img src={src} style={{ ...imgStyle, ...(vertical ? s.thumbImgVertical : {}) }} alt="" draggable={false}
             decoding="async" loading="lazy"
             onLoad={(e) => setVertical(e.currentTarget.naturalWidth < e.currentTarget.naturalHeight)}
-            onError={() => setFailed(true)} />}
+            onError={() => setFailedSrc(src)} />}
       {children}
     </div>
   )

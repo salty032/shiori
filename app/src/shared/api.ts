@@ -42,6 +42,7 @@ export interface ShioriApi {
   imagesRepairThumbs: () => Promise<{ repaired: number; failed: number }>
   onExportProgress: (cb: (data: { current: number; total: number }) => void) => () => void
   getImage: (id: number) => Promise<ImageRow | null>
+  onImportOcrIndexed?: (cb: () => void) => () => void
   onCapture: (cb: (data: CaptureData) => void) => () => void
   // 撮り逃したコマの検証（verify-clip.ts）は保存の後にバックグラウンドで走り、終わってから
   // 撮り逃し・ずれ・総数を検証後の値へ置き換えさせる。一覧は保存時点のスナップショットなので、

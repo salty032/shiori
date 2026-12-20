@@ -1,6 +1,8 @@
 pub mod export;
 pub mod import;
+pub(crate) mod import_ocr;
 pub mod pipeline;
+pub(crate) mod recovery;
 pub mod share;
 pub mod sweep;
 pub mod tagger;

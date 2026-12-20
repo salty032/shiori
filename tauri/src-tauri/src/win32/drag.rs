@@ -68,8 +68,25 @@ pub fn is_drag_temp_path(candidate: &Path) -> bool {
     target == base || target.starts_with(&format!("{base}\\"))
 }
 
+// A shared temp root can also contain another running instance's files.
+static STAGED_FILES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn cleanup_files(files: &mut Vec<PathBuf>) {
+    files.retain(|file| {
+        if let Err(e) = std::fs::remove_file(file) {
+            if e.kind() != std::io::ErrorKind::NotFound { return true; }
+        }
+        if let Some(batch) = file.parent() {
+            let _ = std::fs::remove_dir(batch); // empty batches only
+        }
+        false
+    });
+}
+
 pub fn cleanup_drag_temp_dir() {
-    let _ = std::fs::remove_dir_all(drag_temp_dir());
+    if let Ok(mut files) = STAGED_FILES.lock() {
+        cleanup_files(&mut files);
+    }
 }
 
 pub fn sanitize_filename(raw: &str) -> String {
@@ -178,18 +195,7 @@ pub fn stage_drag_files(
         });
     }
 
-    // Best-effort cleanup of older drag batches (unlocked subfolders/files only, never deleting
-    // files still held open by a drop target from the previous drag).
-    if let Ok(entries) = std::fs::read_dir(&root_temp) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                let _ = std::fs::remove_dir_all(&p);
-            } else {
-                let _ = std::fs::remove_file(&p);
-            }
-        }
-    }
+    cleanup_drag_temp_dir();
 
     // Stage each drag in its own subfolder so filenames never collide with locked stale files.
     let temp_dir = root_temp.join(uuid::Uuid::new_v4().simple().to_string());
@@ -239,6 +245,10 @@ pub fn stage_drag_files(
     // Decode and resize preview off the main UI thread so run_win32_file_drag starts instantly.
     let preview_bitmap = preview_path.as_deref().and_then(build_drag_preview_bitmap);
 
+    if let Ok(mut staged) = STAGED_FILES.lock() {
+        staged.extend(files.iter().cloned());
+    }
+    if files.is_empty() { let _ = std::fs::remove_dir(&temp_dir); }
     let copied = files.len().min(i32::MAX as usize) as i32;
     Ok(StagedDrag {
         temp_dir,
@@ -586,6 +596,18 @@ mod tests {
         assert_eq!(unique_name(&mut used, "Clip.mp4"), "Clip.mp4");
         assert_eq!(unique_name(&mut used, "clip.mp4"), "clip (2).mp4");
         assert_eq!(unique_name(&mut used, "CLIP.mp4"), "CLIP (3).mp4");
+    }
+
+    #[test]
+    fn drag_cleanup_only_removes_registered_copies() {
+        let temp = tempfile::tempdir().unwrap();
+        let copy = temp.path().join("copy.png");
+        let original = temp.path().join("original.png");
+        std::fs::write(&copy, b"copy").unwrap();
+        std::fs::write(&original, b"original").unwrap();
+        cleanup_files(&mut vec![copy.clone()]);
+        assert!(!copy.exists());
+        assert_eq!(std::fs::read(original).unwrap(), b"original");
     }
 
     #[test]

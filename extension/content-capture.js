@@ -231,7 +231,7 @@ function hidePlayerUI(holdMs, isVideo) {
   hiddenWatchdogTimer = setTimeout(() => {
     hiddenWatchdogTimer = null
     restorePlayerUI()
-    stopFrameReporting()
+    setFrameReporting('recording', false)
     hideArmingOverlay()
   }, holdMs || HIDDEN_UI_WATCHDOG_MS)
   if (isVideo) hideCursor()

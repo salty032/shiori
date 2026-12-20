@@ -78,6 +78,10 @@ enum ProbeRequest {
         raw_json: Option<String>,
         patch: Option<SettingsPatch>,
     },
+    Upgrade {
+        database: PathBuf,
+        settings: String,
+    },
     DbScenario {
         steps: Vec<DbStep>,
     },
@@ -421,6 +425,51 @@ fn run_probe(req: ProbeRequest) -> Result<Value, String> {
                 "loadProblem": problem,
                 "patched": patched,
             }))
+        }
+        ProbeRequest::Upgrade { database, settings } => {
+            // Work exclusively on a copy. The test closes Electron's WAL connection first.
+            let root = CleanDir(temp_dir("upgrade"));
+            let mut paths = AppPaths::resolve_from(&root.0, false, None, false)?;
+            paths.ensure_initialized()?;
+            std::fs::copy(database, &paths.db_path).map_err(|e| e.to_string())?;
+            std::fs::write(&paths.settings_path, &settings).map_err(|e| e.to_string())?;
+            let mut compared = 0;
+            for pass in 0..2 {
+                let snap = shiori_lib::system::diag_log::backup_pre_v2_if_needed(
+                    &paths.db_path, &paths.settings_path, &paths.backups_dir, "2.0.0",
+                )?;
+                if snap.is_some() != (pass == 0) {
+                    return Err("Unexpected upgrade snapshot count".into());
+                }
+                let backup = paths.backups_dir.join("pre-v2");
+                if std::fs::read_to_string(backup.join("settings.json")).map_err(|e| e.to_string())? != settings {
+                    return Err("Settings snapshot changed".into());
+                }
+                let store = SettingsStore::load(paths.settings_path.clone());
+                let db = ShioriDb::open(paths.clone()).map_err(|e| e.to_string())?;
+                store.record_last_run_version("2.0.0");
+                let bases = paths.allowed_media_bases(&store.get());
+                for id in 1..=3 {
+                    let path = db.resolve_media_path(id, "media", &bases).ok_or("missing original")?;
+                    if std::fs::read_to_string(path).map_err(|e| e.to_string())? != format!("original {id}") {
+                        return Err("Original changed".into());
+                    }
+                }
+                let conn = rusqlite::Connection::open(&paths.db_path).map_err(|e| e.to_string())?;
+                conn.execute("ATTACH DATABASE ? AS old", [backup.join("Shiori.db").to_string_lossy()])
+                    .map_err(|e| e.to_string())?;
+                for table in ["images", "tags", "image_tags", "timesheets", "video_frames", "app_meta"] {
+                    for (a, b) in [("old", "main"), ("main", "old")] {
+                        let sql = format!("SELECT EXISTS(SELECT * FROM {a}.{table} EXCEPT SELECT * FROM {b}.{table})");
+                        let changed: bool = conn.query_row(&sql, [], |r| r.get(0)).map_err(|e| e.to_string())?;
+                        if changed {
+                            return Err(format!("{table} changed on launch {pass}"));
+                        }
+                    }
+                    compared += 1;
+                }
+            }
+            Ok(json!({ "compared": compared, "settings": SettingsStore::load(paths.settings_path).get() }))
         }
         ProbeRequest::DbScenario { steps } => {
             let root = CleanDir(temp_dir("db"));

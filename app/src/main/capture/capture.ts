@@ -192,7 +192,6 @@ export function resolveCaptureHeightLimit(
   mode: CaptureResize,
   sourceHeight: number | null
 ): number | null {
-  if (mode === 'screen') return null
   const byMode = mode === 'fhd' ? 1080 : mode === 'hd' ? 720 : null
   if (sourceHeight == null || sourceHeight <= 0) return byMode
   return byMode == null ? sourceHeight : Math.min(byMode, sourceHeight)

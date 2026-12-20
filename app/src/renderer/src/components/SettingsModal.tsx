@@ -64,9 +64,14 @@ export function ToggleSwitch({ checked, onChange }: { checked: boolean; onChange
 export default function SettingsModal(p: Props) {
   const { t } = useT()
   // ホットキーの欄（キャプチャ・録画・リプレイ）がキーを待っているか。待っている間は Escape で設定画面を閉じない。
-  const [captureKeyWaiting, setCaptureKeyWaiting] = useState(false)
-  const [clipKeyWaiting, setClipKeyWaiting] = useState(false)
-  const [replayKeyWaiting, setReplayKeyWaiting] = useState(false)
+  type HotkeyId = 'capture' | 'clip' | 'replay'
+  const [waiting, setWaiting] = useState<HotkeyId | null>(null)
+  const hotkeyProps = (id: HotkeyId) => ({
+    capturing: waiting === id,
+    onCapturingChange: (active: boolean) => {
+      setWaiting(current => active ? id : current === id ? null : current)
+    },
+  })
   // 受信が途絶えたら「未受信」に戻す判定は初回の案内と共通（useExtensionConnected.ts）。
   const extensionConnected = useExtensionConnected(p.extensionStatus)
   // 自動アップデートが適用されたかをいつでも確認できるよう、情報タブにバージョンを表示する
@@ -91,7 +96,7 @@ export default function SettingsModal(p: Props) {
   const extensionVersionMismatch = extensionConnected && p.extensionStatus?.data.versionMismatch === true
 
   // Escape で閉じるのは、ホットキーの欄がキーを待っていないときだけ（待っている間の Escape は入力の取り消し）。
-  const keyWaitingRef = useLatestRef(captureKeyWaiting || clipKeyWaiting || replayKeyWaiting)
+  const keyWaitingRef = useLatestRef(waiting !== null)
   const modal = useModal(p.onClose, { canClose: () => !keyWaitingRef.current })
   const closeSettings = (): void => modal.close()
 
@@ -133,7 +138,7 @@ export default function SettingsModal(p: Props) {
                 className={activeTab === tab.id ? undefined : 'shiori-menu-item'}
                 data-current={activeTab === tab.id ? 'true' : undefined}
                 style={{ ...s.tabBtn, ...(activeTab === tab.id ? s.tabBtnActive : {}) }}
-                onClick={() => setActiveTab(tab.id)}
+                onClick={() => { setWaiting(null); setActiveTab(tab.id) }}
               >
                 {t(tab.labelKey)}
               </button>
@@ -227,9 +232,9 @@ export default function SettingsModal(p: Props) {
                 <div style={{ ...s.group, ...s.groupFirst }}>
                   <div style={s.section}>{t('settings.hotkey')}</div>
                   <HotkeyField label={t('settings.captureHotkey')} value={p.settings.captureHotkey}
-                    onCommit={p.onUpdateCaptureHotkey} onCapturingChange={setCaptureKeyWaiting} />
+                    onCommit={p.onUpdateCaptureHotkey} {...hotkeyProps('capture')} />
                   <HotkeyField label={t('clip.hotkeyLabel')} value={p.settings.clipHotkey}
-                    onCommit={p.onUpdateClipHotkey} onCapturingChange={setClipKeyWaiting} />
+                    onCommit={p.onUpdateClipHotkey} {...hotkeyProps('clip')} />
                   <div style={s.hint}>{t('clip.hotkeyTroubleshoot')}</div>
                 </div>
                 <div style={s.group}>
@@ -239,7 +244,10 @@ export default function SettingsModal(p: Props) {
                       <span style={s.label}>{t('replay.enable')}</span>
                       <span style={s.hint}>{t('replay.enableHint')}</span>
                     </div>
-                    <ToggleSwitch checked={p.settings.replayEnabled ?? false} onChange={(v) => p.onUpdateSetting('replayEnabled', v)} />
+                    <ToggleSwitch checked={p.settings.replayEnabled ?? false} onChange={(v) => {
+                      if (!v && waiting === 'replay') setWaiting(null)
+                      p.onUpdateSetting('replayEnabled', v)
+                    }} />
                   </div>
                   {(p.settings.replayEnabled ?? false) && (
                     <>
@@ -259,7 +267,7 @@ export default function SettingsModal(p: Props) {
                       </div>
                       {p.onUpdateReplayHotkey && (
                         <HotkeyField label={t('replay.hotkeyLabel')} value={p.settings.replayHotkey ?? 'Alt+R'}
-                          onCommit={p.onUpdateReplayHotkey} onCapturingChange={setReplayKeyWaiting} />
+                          onCommit={p.onUpdateReplayHotkey} {...hotkeyProps('replay')} />
                       )}
                     </>
                   )}

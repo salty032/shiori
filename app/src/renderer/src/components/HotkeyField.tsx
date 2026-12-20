@@ -10,18 +10,16 @@ import { useT } from '../i18n'
 //
 // onCommit は登録できたら true（他のアプリと重なって登録できなければ false で「競合」を出す）。
 // onCapturingChange は、キーを待っている間 Escape で設定画面ごと閉じないよう、設定画面へ知らせる。
-export default function HotkeyField({ label, value, onCommit, onCapturingChange }: {
+export default function HotkeyField({ label, value, onCommit, capturing, onCapturingChange: setCapturing }: {
   label: string
   value: string
   onCommit: (accel: string) => Promise<boolean>
+  capturing: boolean
   onCapturingChange: (capturing: boolean) => void
 }) {
   const { t } = useT()
-  const [capturing, setCapturing] = useState(false)
   const [capturedAccel, setCapturedAccel] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
-
-  useEffect(() => { onCapturingChange(capturing) }, [capturing, onCapturingChange])
 
   useEffect(() => {
     if (!capturing) return
@@ -43,7 +41,7 @@ export default function HotkeyField({ label, value, onCommit, onCapturingChange 
     }
     document.addEventListener('keydown', handler)
     return () => document.removeEventListener('keydown', handler)
-  }, [capturing, t])
+  }, [capturing, setCapturing, t])
 
   const start = (): void => { setCapturing(true); setCapturedAccel(null); setError(null) }
   const cancel = (): void => { setCapturing(false); setCapturedAccel(null); setError(null) }
@@ -72,7 +70,7 @@ export default function HotkeyField({ label, value, onCommit, onCapturingChange 
           </div>
         )}
       </div>
-      {error && <div style={{ fontSize: font.sm, color: color.danger }}>{error}</div>}
+      {capturing && error && <div style={{ fontSize: font.sm, color: color.danger }}>{error}</div>}
     </>
   )
 }

@@ -64,7 +64,7 @@ function bufferedChannel<T>(): {
         const pending = queue.splice(0, queue.length)
         queueMicrotask(() => {
           for (const item of pending) {
-            if (subscribers.has(cb)) cb(item)
+            subscribers.forEach((subscriber) => subscriber(item))
           }
         })
       }
@@ -180,7 +180,7 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
   const [onCapture, onExtensionTimecode, onOpenSettingsRaw, onUpdateDownloaded] = await Promise.all([
     awaitedEventChannel<CaptureData>('shiori://capture'),
     awaitedEventChannel<ExtensionTimecode>('shiori://extension-timecode'),
-    awaitedEventChannel<unknown>('shiori://open-settings'),
+    awaitedEventChannel<unknown>('shiori://open-settings', true),
     awaitedEventChannel<string>('shiori://updater-downloaded', true),
   ])
 
@@ -312,7 +312,7 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
       void commands
         .startImageDrag(ids)
         .then((res) => {
-          if (res.copied > 0 && res.copied < res.requested) {
+          if (res.copied < res.requested) {
             dragTruncated.emit({ requested: res.requested, copied: res.copied })
           }
         })
@@ -402,12 +402,14 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
       inSec: number,
       outSec: number,
       removeAudio: boolean,
+      wholeClip?: boolean,
     ): Promise<TrimVideoResult> => {
       const res = await commands.trimVideo(
         imageId,
         Number.isFinite(inSec) ? inSec : null,
         Number.isFinite(outSec) ? outSec : null,
         removeAudio,
+        wholeClip ?? null,
       )
       if (res.ok && res.newId !== undefined) {
         return { ok: true, newId: res.newId }
@@ -442,6 +444,7 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
     onAppNotice: notice.on,
     onImagesDragTruncated: dragTruncated.on,
     onCapture,
+    onImportOcrIndexed: tauriEventChannel<void>('shiori://import-ocr-indexed'),
     onOpenSettings: (cb) => {
       const unsub = onOpenSettingsRaw(() => cb())
       if (pendingOpenSettings) {

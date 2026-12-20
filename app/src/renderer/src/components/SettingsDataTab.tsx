@@ -7,6 +7,7 @@ import ChoiceDialog from './ChoiceDialog'
 import { space } from '../styles'
 import { formatBytes } from '../utils'
 import { useExportStore } from '../stores/exportStore'
+import { refreshThumbnails } from '../stores/thumbnailStore'
 import { useT } from '../i18n'
 import { s } from './settingsStyles'
 
@@ -84,7 +85,11 @@ export default function SettingsDataTab(p: Props) {
         // count なし = フォルダ選択自体のキャンセル（無言、従来通り）
       } else {
         const errMsg = result.errors && result.errors.length > 0 ? t('settings.importErrorSuffix', { count: result.errors.length }) : ''
-        setShareImportStatus({ text: tp('settings.importedCount', result.count ?? 0) + errMsg })
+        const firstError = result.errors?.[0]
+        setShareImportStatus({
+          text: tp('settings.importedCount', result.count ?? 0) + errMsg + (firstError ? ' ' + firstError : ''),
+          error: !!firstError,
+        })
       }
     } catch (err) {
       console.error('[settings] share import failed', err)
@@ -137,7 +142,7 @@ export default function SettingsDataTab(p: Props) {
               <span style={s.hint}>{t('settings.captureResizeHint')}</span>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: space.x4 }}>
-              {([['source', t('settings.captureResize.source')], ['fhd', t('settings.captureResize.fhd')], ['hd', t('settings.captureResize.hd')], ['screen', t('settings.captureResize.screen')]] as const).map(([value, label]) => {
+              {([['source', t('settings.captureResize.source')], ['fhd', t('settings.captureResize.fhd')], ['hd', t('settings.captureResize.hd')]] as const).map(([value, label]) => {
                 const active = p.settings.captureResize === value
                 return (
                   <button key={value} onClick={() => p.onUpdateSetting('captureResize', value)} data-current={active ? 'true' : undefined}
@@ -266,6 +271,7 @@ export default function SettingsDataTab(p: Props) {
               setRepairStatus(null)
               try {
                 const { repaired, failed } = await window.api.imagesRepairThumbs()
+                if (repaired > 0) refreshThumbnails()
                 const failMsg = failed > 0 ? t('settings.repairFailSuffix', { count: failed }) : ''
                 setRepairStatus({
                   text: repaired > 0 ? tp('settings.repairedCount', repaired) + failMsg : t('settings.repairNoIssues') + failMsg,

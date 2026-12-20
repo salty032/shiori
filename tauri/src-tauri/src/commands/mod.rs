@@ -43,6 +43,7 @@ use crate::win32::drag::{open_external_url, reveal_in_explorer, run_win32_file_d
 const MAX_BULK_IDS: usize = 1000;
 
 pub struct AppState {
+    pub first_run: bool,
     pub db: ShioriDb,
     pub settings: SettingsStore,
     pub http_port: u16,
@@ -77,9 +78,17 @@ fn main_window_hwnd(_app: &AppHandle) -> Option<isize> {
 }
 
 #[tauri::command]
+pub async fn electron_preferences(state: State<'_, AppState>) -> Result<Vec<(String, String)>, String> {
+    let dir = state.db.paths.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || crate::system::electron_storage::read(&dir))
+        .await.map_err(|_| "Electron preferences unavailable".to_string())?
+}
+
+#[tauri::command]
 pub fn boot_info(state: State<'_, AppState>) -> Result<BootInfo, String> {
     let total_images = state.db.count_images(&ImageQuery::default()).unwrap_or(0);
     Ok(BootInfo {
+        first_run: state.first_run,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         http_port: state.http_port,
         data_dir: state.db.paths.data_dir.to_string_lossy().to_string(),
@@ -169,11 +178,16 @@ pub fn get_timesheet(state: State<'_, AppState>, image_id: JsInt) -> Result<Opti
     if image_id.0 <= 0 {
         return Ok(None);
     }
-    state.db.get_timesheet(image_id.0)
+    let sheet = state.db.get_timesheet(image_id.0)?;
+    if let Some(raw) = &sheet {
+        crate::db::timesheet::validate_marks(raw)?;
+    }
+    Ok(sheet)
 }
 
 #[tauri::command]
 pub fn save_timesheet(
+    app: AppHandle,
     state: State<'_, AppState>,
     image_id: JsInt,
     data: String,
@@ -181,7 +195,16 @@ pub fn save_timesheet(
     if image_id.0 <= 0 {
         return Ok(());
     }
-    state.db.save_timesheet(image_id.0, &data)
+    let saved = crate::db::timesheet::validate_marks(&data)
+        .and_then(|_| state.db.save_timesheet(image_id.0, &data));
+    if saved.is_err() {
+        let msg = match state.settings.get().language {
+            Lang::Ja => "タイムシートを保存できませんでした。画面を閉じる前に入力内容をコピーしてください。",
+            Lang::En => "Could not save the timesheet. Copy your entries before closing the viewer.",
+        };
+        emit_or_queue_notice(&app, "error", msg, true);
+    }
+    saved
 }
 
 #[tauri::command]
@@ -219,7 +242,8 @@ pub async fn delete_images_bulk(
 
         for (id, filepath, thumb_path) in deleted {
             remove_owned_media_file(&db, Path::new(&filepath), &allowed_bases);
-            if let Some(tp) = thumb_path {
+            if let Some(tp) = thumb_path.filter(|p| crate::capture::sweep::is_generated_thumbnail(Path::new(p))
+                && !db.has_media_path(p).unwrap_or(true)) {
                 remove_owned_media_file(&db, Path::new(&tp), &allowed_bases);
             }
             results.push(DeleteImageOutcome {
@@ -238,6 +262,7 @@ pub async fn delete_images_bulk(
 /// Removes a media file ONLY if it is inside an allowed base AND, in dev-isolated mode,
 /// strictly owned by `%APPDATA%\Shiori-Dev` (never unlinking production files!).
 fn remove_owned_media_file(db: &ShioriDb, candidate: &Path, allowed_bases: &[PathBuf]) {
+    if candidate.is_symlink() { return; }
     let Some(safe) = db.paths.resolve_safe_media_path(candidate, allowed_bases) else {
         return;
     };
@@ -600,6 +625,7 @@ pub async fn trim_video(
     in_sec: Option<f64>,
     out_sec: Option<f64>,
     remove_audio: bool,
+    whole_clip: Option<bool>,
 ) -> Result<TrimVideoResult, String> {
     let trim = state.trim.clone();
     let db = state.db.clone();
@@ -619,6 +645,7 @@ pub async fn trim_video(
             in_sec.unwrap_or(f64::NAN),
             out_sec.unwrap_or(f64::NAN),
             remove_audio,
+            whole_clip,
         )
         .await)
 }
@@ -735,13 +762,14 @@ pub async fn clipboard_paste(
 
 #[tauri::command]
 pub async fn clipboard_copy_image(
+    app: AppHandle,
     state: State<'_, AppState>,
     image_id: JsInt,
 ) -> Result<bool, String> {
     let db = state.db.clone();
     let settings = state.settings.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        run_clipboard_copy_image(&db, &settings, image_id.0)
+        run_clipboard_copy_image(&db, &settings, image_id.0, main_window_hwnd(&app))
     })
     .await
     .map_err(|e| format!("Clipboard copy failed: {e}"))

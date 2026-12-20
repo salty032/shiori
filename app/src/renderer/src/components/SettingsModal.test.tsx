@@ -22,7 +22,7 @@ function props(): ComponentProps<typeof SettingsModal> {
   }
 }
 
-describe('SettingsModal data tab lifecycle', () => {
+describe('SettingsModal', () => {
   const getStorageInfo = vi.fn(async () => null)
   beforeEach(() => {
     getStorageInfo.mockClear()
@@ -44,6 +44,30 @@ describe('SettingsModal data tab lifecycle', () => {
     await act(async () => { fireEvent.click(ui.getByText('settings.tab.tag')) })
     await act(async () => { fireEvent.click(ui.getByText('settings.tab.data')) })
     expect(getStorageInfo).toHaveBeenCalledTimes(1)
+  })
+
+  it('最後に変更を押した欄だけがキーを受け取る', async () => {
+    const p = props()
+    const ui = render(<SettingsModal {...p} />)
+    await act(async () => { fireEvent.click(ui.getByText('settings.tab.capture')) })
+    const [capture, clip] = ui.getAllByText('action.change')
+    fireEvent.click(capture)
+    fireEvent.click(clip)
+    fireEvent.keyDown(document, { key: 'j', code: 'KeyJ', altKey: true })
+    expect(ui.getAllByText('Alt+J')).toHaveLength(1)
+    await act(async () => { fireEvent.click(ui.getByText('action.confirm')) })
+    expect(p.onUpdateClipHotkey).toHaveBeenCalledWith('Alt+J')
+    expect(p.onUpdateCaptureHotkey).not.toHaveBeenCalled()
+  })
+
+  it('キー入力待ちでタブを移動しても Escape で閉じられる', async () => {
+    const p = props()
+    const ui = render(<SettingsModal {...p} />)
+    await act(async () => { fireEvent.click(ui.getByText('settings.tab.capture')) })
+    fireEvent.click(ui.getAllByText('action.change')[0])
+    fireEvent.click(ui.getByText('settings.tab.general'))
+    fireEvent.keyDown(document, { key: 'Escape' })
+    await vi.waitFor(() => expect(p.onClose).toHaveBeenCalledTimes(1))
   })
 
   // 設定画面へ渡す保存の口は 1 本（onUpdateSetting）。押した選択肢が、そのキーと値で届くこと。

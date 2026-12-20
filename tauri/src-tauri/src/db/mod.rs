@@ -38,6 +38,33 @@ const DEFAULT_IMAGE_LIST_LIMIT: i32 = 50;
 const MAX_TAGS_PER_FILTER: usize = 50;
 const MAX_TAG_LOOKUP_CHARS: usize = 100;
 
+// Keep the eight most recently viewed frame tables. At this size a small
+// ordered vector avoids maintaining a second index for eviction.
+#[derive(Default)]
+struct ClipFramesCache(Vec<(i64, ClipFrames)>);
+
+impl ClipFramesCache {
+    const LIMIT: usize = 8;
+
+    fn remove(&mut self, id: &i64) {
+        self.0.retain(|(key, _)| key != id);
+    }
+
+    fn get(&mut self, id: &i64) -> Option<&ClipFrames> {
+        let index = self.0.iter().position(|(key, _)| key == id)?;
+        self.0[index..].rotate_left(1);
+        self.0.last().map(|(_, frames)| frames)
+    }
+
+    fn insert(&mut self, id: i64, frames: ClipFrames) {
+        self.remove(&id);
+        if self.0.len() == Self::LIMIT {
+            self.0.remove(0);
+        }
+        self.0.push((id, frames));
+    }
+}
+
 pub struct RecheckTarget {
     pub image_id: i64,
     pub filepath: String,
@@ -58,7 +85,7 @@ pub struct ShioriDb {
     /// Dedicated read-only WAL connection for high-frequency media/thumb path lookups so
     /// HTTP gallery scrolling never stalls behind background SQLite writers.
     read_conn: Arc<Mutex<Connection>>,
-    clip_frames_cache: Arc<Mutex<HashMap<i64, ClipFrames>>>,
+    clip_frames_cache: Arc<Mutex<ClipFramesCache>>,
 }
 
 impl ShioriDb {
@@ -94,7 +121,7 @@ impl ShioriDb {
             backup_failed_on_init: Arc::new(AtomicBool::new(report.backup_failed)),
             conn: Arc::new(Mutex::new(conn)),
             read_conn: Arc::new(Mutex::new(read_conn)),
-            clip_frames_cache: Arc::new(Mutex::new(HashMap::new())),
+            clip_frames_cache: Arc::new(Mutex::new(ClipFramesCache::default())),
         })
     }
 
@@ -462,7 +489,31 @@ impl ShioriDb {
         thumb_path: Option<&str>,
         source: ImageSource,
     ) -> Result<i64, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        self.insert_media_with_edits(filepath, captured_at, original_captured_at, title, current_time,
+            url, width, height, memo, media_type, duration, fps, thumb_path, source, MediaEdits::default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_media_with_edits(
+        &self,
+        filepath: &str,
+        captured_at: i64,
+        original_captured_at: Option<i64>,
+        title: Option<&str>,
+        current_time: Option<f64>,
+        url: Option<&str>,
+        width: Option<i32>,
+        height: Option<i32>,
+        memo: Option<&str>,
+        media_type: &str,
+        duration: Option<f64>,
+        fps: Option<f64>,
+        thumb_path: Option<&str>,
+        source: ImageSource,
+        edits: MediaEdits<'_>,
+    ) -> Result<i64, String> {
+        let mut guard = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = guard.transaction().map_err(|e| e.to_string())?;
         let host = url.and_then(url_host);
         let search_text = build_search_text(title, memo);
         let source_str = match source {
@@ -492,7 +543,32 @@ impl ShioriDb {
             ],
         )
         .map_err(|e| e.to_string())?;
-        Ok(conn.last_insert_rowid())
+        let id = conn.last_insert_rowid();
+        tags::insert_tags(&conn, id, edits.tags)?;
+        if let Some(data) = edits.frame_data {
+            if let Some(frames) = decode_frames(data) {
+                Self::write_frames(&conn, id, &frames, edits.ambiguous)?;
+            } else if read_unusable_frames(data).is_some() && read_unusable_reason(data).is_some() {
+                conn.execute("INSERT INTO video_frames (image_id, data) VALUES (?, ?)", params![id, data])
+                    .map_err(|e| e.to_string())?;
+            } else {
+                return Err("Invalid frame table".into());
+            }
+        }
+        if let Some(sheet) = edits.timesheet {
+            conn.execute("INSERT INTO timesheets (image_id, data) VALUES (?, ?)", params![id, sheet])
+                .map_err(|e| e.to_string())?;
+        }
+        conn.commit().map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    pub(crate) fn export_edits(&self, id: i64) -> Result<(Option<String>, Option<String>), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row("SELECT v.data, t.data FROM images i
+            LEFT JOIN video_frames v ON i.id=v.image_id
+            LEFT JOIN timesheets t ON i.id=t.image_id WHERE i.id=?",
+            [id], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())
     }
 
     pub fn get_video_frames(&self, image_id: i64) -> Option<Vec<StoredFrame>> {
@@ -520,6 +596,13 @@ impl ShioriDb {
         if frames.is_empty() {
             return Ok(());
         }
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        Self::write_frames(&tx, image_id, frames, ambiguous_present)?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    fn write_frames(tx: &Connection, image_id: i64, frames: &[StoredFrame], ambiguous_present: Option<i32>) -> Result<(), String> {
         let counts = count_frame_table(frames);
         let recomputed_amb = ambiguous_present.map(|_| {
             frames
@@ -527,8 +610,6 @@ impl ShioriDb {
                 .filter(|f| !f.captured && f.verified != FrameVerify::Same)
                 .count() as i32
         });
-        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
         let encoded = encode_frames(frames);
         tx.execute(
             "INSERT OR REPLACE INTO video_frames (image_id, data) VALUES (?, ?)",
@@ -555,7 +636,6 @@ impl ShioriDb {
             ],
         )
         .map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -586,7 +666,8 @@ impl ShioriDb {
             .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
             .map_err(|e| e.to_string())?;
         let mut tags_map: HashMap<i64, Vec<String>> = HashMap::new();
-        for tr in tag_rows.flatten() {
+        for tr in tag_rows {
+            let tr = tr.map_err(|e| e.to_string())?;
             tags_map.entry(tr.0).or_default().push(tr.1);
         }
         Ok(images
@@ -596,6 +677,12 @@ impl ShioriDb {
                 (img, tags)
             })
             .collect())
+    }
+
+    pub(crate) fn has_media_path(&self, path: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM images WHERE filepath=?)", [path], |r| r.get(0))
+            .map_err(|e| e.to_string())
     }
 
     pub fn list_image_paths(&self) -> Result<Vec<(i64, String)>, String> {
@@ -1101,20 +1188,31 @@ impl ShioriDb {
         Ok(())
     }
 
-    pub fn list_images_without_ocr(&self, limit: usize) -> Result<Vec<(i64, String)>, String> {
+    // Keyset pagination keeps skipped files behind the cursor even as successful
+    // rows disappear from the result set. The caller starts fresh on each launch.
+    pub(crate) fn list_images_without_ocr(
+        &self,
+        limit: usize,
+        before: Option<(i64, i64)>,
+    ) -> Result<Vec<(i64, i64, String)>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT i.id, i.filepath FROM images i
+                "SELECT i.captured_at, i.id, i.filepath FROM images i
                  LEFT JOIN image_ocr o ON o.image_id = i.id
                  WHERE (i.media_type IS NULL OR i.media_type = 'image')
                    AND o.image_id IS NULL
-                 ORDER BY i.captured_at DESC
-                 LIMIT ?",
+                   AND i.captured_at <= ?1
+                   AND (?2 IS NULL OR i.captured_at < ?1 OR i.id < ?2)
+                 ORDER BY i.captured_at DESC, i.id DESC
+                 LIMIT ?3",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_map(
+                params![before.map_or(i64::MAX, |c| c.0), before.map(|c| c.1), limit as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for r in rows {
@@ -1230,6 +1328,10 @@ impl ShioriDb {
 
     pub fn save_timesheet(&self, image_id: i64, raw_data: &str) -> Result<(), String> {
         let clean = sanitize_timesheet_json(raw_data);
+        if clean == "[]" {
+            // Only an explicit empty array may clear an existing sheet.
+            timesheet::validate_marks(raw_data)?;
+        }
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         if clean == "[]" {
             conn.execute("DELETE FROM timesheets WHERE image_id = ?", [image_id])
@@ -1237,10 +1339,10 @@ impl ShioriDb {
             return Ok(());
         }
         let exists: bool = conn
-            .query_row("SELECT 1 FROM images WHERE id = ?", [image_id], |_| Ok(true))
-            .unwrap_or(false);
+            .query_row("SELECT EXISTS(SELECT 1 FROM images WHERE id = ?)", [image_id], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
         if !exists {
-            return Ok(());
+            return Err("Timesheet target is missing".into());
         }
         conn.execute(
             "INSERT OR REPLACE INTO timesheets (image_id, data) VALUES (?, ?)",
@@ -1293,7 +1395,7 @@ impl ShioriDb {
         ffmpeg_path: &Path,
         allowed_bases: &[PathBuf],
     ) -> (ClipFrames, Option<FramesVerifiedEvent>) {
-        if let Ok(cache) = self.clip_frames_cache.lock() {
+        if let Ok(mut cache) = self.clip_frames_cache.lock() {
             if let Some(hit) = cache.get(&image_id) {
                 return (hit.clone(), None);
             }
@@ -1525,6 +1627,26 @@ mod tests {
     }
 
     #[test]
+    fn frame_cache_evicts_least_recently_viewed_and_replaces_updates() {
+        let mut cache = ClipFramesCache::default();
+        for id in 1..=8 {
+            cache.insert(id, build_clip_frames(&[0.0], None));
+        }
+        assert!(cache.get(&1).is_some());
+        for id in 9..=14 {
+            cache.insert(id, build_clip_frames(&[0.0], None));
+        }
+        assert_eq!(cache.0.len(), 8);
+        assert!(cache.get(&1).is_some());
+        assert!((2..=7).all(|id| cache.get(&id).is_none()));
+        cache.insert(1, build_clip_frames(&[0.0, 0.1], None));
+        assert_eq!(cache.get(&1).unwrap().pts.len(), 2);
+        assert!(cache.get(&8).is_some());
+        cache.remove(&1);
+        assert!(cache.get(&1).is_none());
+    }
+
+    #[test]
     fn fts5_and_short_like_search_and_crud_work_end_to_end() {
         let (_tmp, db) = make_test_db();
 
@@ -1572,6 +1694,8 @@ mod tests {
 
         // Timesheet save & clear
         db.save_timesheet(2, r#"[[12,"1A"],[0,""]]"#).unwrap();
+        assert!(db.save_timesheet(2, "broken").is_err());
+        assert!(db.save_timesheet(2, "[[-1]]").is_err());
         assert_eq!(db.get_timesheet(2).unwrap().as_deref(), Some(r#"[[0],[12,"1A"]]"#));
         db.save_timesheet(2, "[]").unwrap();
         assert_eq!(db.get_timesheet(2).unwrap(), None);
@@ -1777,14 +1901,14 @@ mod tests {
             .unwrap();
 
         assert_eq!(db.get_image_ocr(id).unwrap(), None);
-        assert_eq!(db.list_images_without_ocr(10).unwrap().len(), 1);
+        assert_eq!(db.list_images_without_ocr(10, None).unwrap().len(), 1);
 
         db.set_image_ocr(id, "作画監督 山田太郎\n次回予告").unwrap();
         assert_eq!(
             db.get_image_ocr(id).unwrap().as_deref(),
             Some("作画監督 山田太郎\n次回予告")
         );
-        assert!(db.list_images_without_ocr(10).unwrap().is_empty());
+        assert!(db.list_images_without_ocr(10, None).unwrap().is_empty());
 
         // Searchable via both FTS5 (>=3 chars) and short LIKE (2 chars)
         let fts_hits = db
@@ -1816,4 +1940,11 @@ mod tests {
         assert_eq!(after_update.len(), 1);
         assert_eq!(after_update[0].id.0, id);
     }
+}
+#[derive(Default)]
+pub(crate) struct MediaEdits<'a> {
+    pub tags: &'a [ImageTag],
+    pub frame_data: Option<&'a str>,
+    pub ambiguous: Option<i32>,
+    pub timesheet: Option<&'a str>,
 }

@@ -95,9 +95,9 @@ function videoExportFormatValue(value: unknown): Settings['videoExportFormat'] {
   return value === 'h264' ? 'h264' : DEFAULTS.videoExportFormat
 }
 
-// 知らない値・未指定は既定（'source'）へ倒す。'screen'（画面のまま）は明示的に選んだ人だけ。
+// 知らない値・未指定は既定（'source'）へ倒す。旧版の 'screen' も自動へ移行する。
 function captureResizeValue(value: unknown): Settings['captureResize'] {
-  return value === 'fhd' || value === 'hd' || value === 'screen' || value === 'source'
+  return value === 'fhd' || value === 'hd' || value === 'source'
     ? value
     : DEFAULTS.captureResize
 }
@@ -176,6 +176,9 @@ export function normalizeSettings(value: unknown): Settings {
     clipMaxSeconds: boundedNumber(data.clipMaxSeconds, DEFAULTS.clipMaxSeconds, 5, 30),
     clipNotify: data.clipNotify !== false,
     captureNotify: data.captureNotify !== false,
+    replayEnabled: data.replayEnabled === true,
+    replaySeconds: boundedNumber(data.replaySeconds, DEFAULTS.replaySeconds, 5, 30),
+    replayHotkey: hotkeyText(data.replayHotkey, DEFAULTS.replayHotkey),
     lowMemoryMode: data.lowMemoryMode === true,
     allowedExtensionIds: allowedIds.length > 0 ? allowedIds : [EXTENSION_ID],
     showAiTags: data.showAiTags === true,

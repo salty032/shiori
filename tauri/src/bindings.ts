@@ -7,6 +7,7 @@ import * as __TAURI_EVENT from "@tauri-apps/api/event";
 /** Commands */
 export const commands = {
 	bootInfo: (options?: InvokeOptions) => __TAURI_INVOKE<BootInfo_Serialize>("boot_info", undefined, options),
+	electronPreferences: (options?: InvokeOptions) => __TAURI_INVOKE<([string, string])[]>("electron_preferences", undefined, options),
 	listImages: (req: ImageListRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ImageRow_Serialize[]>("list_images", { req }, options),
 	countImages: (query: ImageQuery_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<number>("count_images", { query }, options),
 	listAllImages: (query: ImageQuery_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ImageRow_Serialize[]>("list_all_images", { query }, options),
@@ -40,7 +41,7 @@ export const commands = {
 	openUrl: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_url", { url }, options),
 	startImageDrag: (ids: number[], options?: InvokeOptions) => __TAURI_INVOKE<DragResult>("start_image_drag", { ids }, options),
 	getTimelineStrip: (imageId: number, count: number, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("get_timeline_strip", { imageId, count }, options),
-	trimVideo: (imageId: number, inSec: number | null, outSec: number | null, removeAudio: boolean, options?: InvokeOptions) => __TAURI_INVOKE<TrimVideoResult_Serialize>("trim_video", { imageId, inSec, outSec, removeAudio }, options),
+	trimVideo: (imageId: number, inSec: number | null, outSec: number | null, removeAudio: boolean, wholeClip: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<TrimVideoResult_Serialize>("trim_video", { imageId, inSec, outSec, removeAudio, wholeClip }, options),
 	exportImages: (imageIds: number[], skipMissing: boolean, options?: InvokeOptions) => __TAURI_INVOKE<ExportImagesResult_Serialize>("export_images", { imageIds, skipMissing }, options),
 	imagesExportCancel: (options?: InvokeOptions) => __TAURI_INVOKE<void>("images_export_cancel", undefined, options),
 	shareExport: (options?: InvokeOptions) => __TAURI_INVOKE<ShareExportResult_Serialize>("share_export", undefined, options),
@@ -105,6 +106,7 @@ export const tauriEvents = {
 export type BootInfo = BootInfo_Serialize | BootInfo_Deserialize;
 
 export type BootInfo_Deserialize = {
+	firstRun: boolean,
 	appVersion: string,
 	httpPort: number,
 	dataDir: string,
@@ -122,6 +124,7 @@ export type BootInfo_Deserialize = {
 };
 
 export type BootInfo_Serialize = {
+	firstRun: boolean,
 	appVersion: string,
 	httpPort: number,
 	dataDir: string,
@@ -138,7 +141,7 @@ export type BootInfo_Serialize = {
 	updatedToVersion: string | null,
 };
 
-export type CaptureResize = "source" | "fhd" | "hd" | "screen";
+export type CaptureResize = "source" | "fhd" | "hd";
 
 export type ChooseCaptureRootResult = ChooseCaptureRootResult_Serialize | ChooseCaptureRootResult_Deserialize;
 

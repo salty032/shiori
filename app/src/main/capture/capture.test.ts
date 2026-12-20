@@ -108,10 +108,6 @@ describe('computeVideoCrop', () => {
 // 静止画を保存するときの高さの上限。**「分からないときは縮めない」がこの関数の要**で、
 // そこを崩すと、実寸を知らないまま本物の細かさを削る事故になる。
 describe('resolveCaptureHeightLimit', () => {
-  it("'screen' は実寸が分かっていても縮めない", () => {
-    expect(resolveCaptureHeightLimit('screen', 1080)).toBeNull()
-  })
-
   it("'source' は配信の実寸をそのまま上限にする（4K画面の1080p配信）", () => {
     expect(resolveCaptureHeightLimit('source', 1080)).toBe(1080)
   })

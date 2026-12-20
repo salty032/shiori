@@ -3,7 +3,7 @@
 //
 // Usage: node scripts/generate-latest-yml.mjs [path-to-setup.exe] [out-dir]
 import { createHash } from 'crypto'
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'fs'
+import { readFileSync, writeFileSync } from 'fs'
 import { basename, dirname, join, resolve } from 'path'
 import { fileURLToPath } from 'url'
 
@@ -15,24 +15,18 @@ const tauriConf = JSON.parse(
   readFileSync(join(tauriRoot, 'src-tauri', 'tauri.conf.json'), 'utf8'),
 )
 
-let exePath = process.argv[2]
-if (!exePath) {
-  if (!existsSync(nsisDir)) {
-    console.error(`[latest.yml] NSIS bundle directory not found: ${nsisDir}`)
-    process.exit(1)
-  }
-  const exes = readdirSync(nsisDir).filter((f) => f.toLowerCase().endsWith('-setup.exe'))
-  if (exes.length === 0) {
-    console.error(`[latest.yml] No *-setup.exe found in ${nsisDir}`)
-    process.exit(1)
-  }
-  exePath = join(nsisDir, exes[0])
+// A build directory can still contain an older installer or a prerelease.
+const expected = `Shiori_${tauriConf.version}_x64-setup.exe`
+const exePath = process.argv[2] ?? join(nsisDir, expected)
+if (basename(exePath) !== expected) {
+  throw new Error(`Expected ${expected}, got ${basename(exePath)}`)
 }
 
 const outDir = process.argv[3] ? resolve(process.argv[3]) : dirname(exePath)
 const data = readFileSync(exePath)
 const sha512 = createHash('sha512').update(data).digest('base64')
-const size = statSync(exePath).size
+const size = data.length
+if (size === 0) throw new Error('Empty installer')
 const fileName = basename(exePath)
 const releaseDate = new Date().toISOString()
 

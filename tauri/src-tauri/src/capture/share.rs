@@ -11,23 +11,21 @@ use crate::db::tags::normalize_new_tag_name;
 use crate::db::timesheet::sanitize_timesheet_json_max_frame;
 use crate::db::ShioriDb;
 use crate::system::busy::{BusyTaskKind, BusyTasks};
-use crate::system::paths::{
-    capture_file_name, is_image_ext, is_video_ext, MAX_MEDIA_FILE_BYTES,
-};
+use crate::system::paths::{capture_file_name, is_image_ext, is_video_ext, MAX_MEDIA_FILE_BYTES};
 use crate::system::settings::SettingsStore;
 use crate::system::tasks::{
     format_date_for_filename, import_duration_error, unique_export_filename, ExclusiveTask,
     ProgressThrottle,
 };
-use crate::system::window::emit_or_queue_notice;
 use crate::types::{
     ImageRow, ImageSource, ImageTag, ImageTagSource, Lang, LibraryImportMode, MediaType,
     ProgressEvent, ShareExportResult, ShareImportResult,
 };
 use crate::video::ffmpeg::get_video_meta;
-use crate::video::frames::{decode_frames, encode_frames};
+use crate::video::frames::{decode_frames, read_unusable_frames, read_unusable_reason};
 use crate::win32::dialog::pick_folder_dialog;
 use crate::win32::drag::safe_external_url;
+use sha2::{Digest, Sha256};
 
 const MAX_SHARE_METADATA_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SHARE_FRAME_TABLE_BYTES: usize = 2 * 1024 * 1024;
@@ -412,6 +410,149 @@ fn create_unique_export_dir(parent: &Path, timestamp: i64) -> Result<PathBuf, St
     unreachable!()
 }
 
+fn digest(data: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(data))
+}
+
+// Publish only after the copy has been flushed and read back. This also
+// catches same-size damage when restoring a bundle from removable storage.
+fn copy_checked(src: &Path, dst: &Path, expected: Option<&str>) -> Result<String, String> {
+    let run = || -> std::io::Result<String> {
+        use std::io::{Read, Write};
+        let mut input = std::fs::File::open(src)?;
+        let size = input.metadata()?.len();
+        if size == 0 || size > MAX_MEDIA_FILE_BYTES {
+            return Err(std::io::Error::other("invalid media size"));
+        }
+        let mut tmp = tempfile::NamedTempFile::new_in(dst.parent().unwrap())?;
+        let mut hash = Sha256::new();
+        let mut buf = vec![0; 256 * 1024];
+        loop {
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            tmp.write_all(&buf[..n])?;
+            hash.update(&buf[..n]);
+        }
+        tmp.as_file().sync_all()?;
+        let actual = format!("{:x}", hash.finalize());
+        if tmp.as_file().metadata()?.len() != size
+            || expected.is_some_and(|e| e != actual)
+            || !crate::system::updater::verify_file_sha256(tmp.path(), &actual)
+        {
+            return Err(std::io::Error::other("media verification failed"));
+        }
+        tmp.persist_noclobber(dst).map_err(|e| e.error)?;
+        Ok(actual)
+    };
+    run().map_err(|e| format!("{}: {e}", src.display()))
+}
+
+fn publish_text(path: &Path, data: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut tmp =
+        tempfile::NamedTempFile::new_in(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    tmp.write_all(data.as_bytes())
+        .and_then(|_| tmp.as_file().sync_all())
+        .map_err(|e| e.to_string())?;
+    if std::fs::read(tmp.path()).map_err(|e| e.to_string())? != data.as_bytes() {
+        return Err(format!("verification failed: {}", path.display()));
+    }
+    tmp.persist_noclobber(path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn checked_edits(frames: Option<&str>, sheet: Option<&str>) -> Result<Option<String>, String> {
+    let Some(data) = frames else {
+        return if sheet.is_some() {
+            Err("missing frame table".into())
+        } else {
+            Ok(None)
+        };
+    };
+    if data.len() > MAX_SHARE_FRAME_TABLE_BYTES {
+        return Err("frame table too large".into());
+    }
+    let table = decode_frames(data)
+        .or_else(|| read_unusable_reason(data).and_then(|_| read_unusable_frames(data)))
+        .filter(|t| t.len() <= MAX_SHARE_FRAME_ROWS)
+        .ok_or("invalid frame table")?;
+    let Some(raw) = sheet else { return Ok(None) };
+    if raw.len() > MAX_SHARE_TIMESHEET_BYTES {
+        return Err("timesheet too large".into());
+    }
+    crate::db::timesheet::validate_marks(raw)?;
+    let clean = sanitize_timesheet_json_max_frame(raw, table.len());
+    let original: Vec<Value> = serde_json::from_str(raw).map_err(|_| "invalid timesheet")?;
+    let saved: Vec<Value> = serde_json::from_str(&clean).map_err(|_| "invalid timesheet")?;
+    if original.len() != saved.len() {
+        return Err("timesheet marks out of range or invalid".into());
+    }
+    Ok(Some(clean))
+}
+
+fn load_edits(
+    src_dir: &Path,
+    parsed: &ParsedShareEntry,
+    json: &Value,
+) -> Result<(Option<String>, Option<String>), String> {
+    for (key, valid) in [
+        ("frame_table", parsed.frame_table_data.is_some()),
+        ("frame_table_file", parsed.frame_table_file.is_some()),
+        ("timesheet", parsed.timesheet_data.is_some()),
+    ] {
+        if !valid && json.get(key).is_some_and(|v| !v.is_null()) {
+            return Err(format!("invalid {key}"));
+        }
+    }
+    let data = if let Some(name) = &parsed.frame_table_file {
+        let path = src_dir.join("frames").join(name);
+        let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+        if !meta.is_file() || meta.len() > MAX_SHARE_FRAME_TABLE_BYTES as u64 {
+            return Err("invalid frame table file".into());
+        }
+        Some(std::fs::read_to_string(path).map_err(|e| e.to_string())?)
+    } else {
+        parsed.frame_table_data.clone()
+    };
+    if let Some(hash) = json.get("frames_sha256").and_then(Value::as_str) {
+        if data.as_ref().is_none_or(|d| digest(d.as_bytes()) != hash) {
+            return Err("frame table verification failed".into());
+        }
+    }
+    let sheet = checked_edits(data.as_deref(), parsed.timesheet_data.as_deref())?;
+    Ok((data, sheet))
+}
+
+fn bundle_duration_error(duration: Option<f64>, name: &str, json: &Value) -> Option<String> {
+    // Older replays included the previous keyframe. Only accept the extra
+    // buffer margin for a captured clip matching its recorded duration.
+    if let (Some(actual), Some(recorded)) = (duration, json["duration"].as_f64()) {
+        if json["origin"] == "capture"
+            && actual > 30.5
+            && actual <= 34.5
+            && (actual - recorded).abs() <= 0.5
+        {
+            return None;
+        }
+    }
+    import_duration_error(duration, name)
+}
+
+fn verify_metadata(dir: &Path, content: &str) -> Result<(), String> {
+    let path = dir.join("metadata.sha256");
+    if path.try_exists().map_err(|e| e.to_string())?
+        && std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())?
+            .trim()
+            != digest(content.as_bytes())
+    {
+        return Err("metadata.jsonl verification failed".into());
+    }
+    Ok(())
+}
+
 /// Exports the entire library as a portable `shiori_export_<date>/` bundle (`images/`, `frames/`,
 /// `metadata.jsonl`). Direct port of `CH.shareExport` in `app/src/main/ipc/ipc-share.ts`.
 pub fn run_share_export(
@@ -444,23 +585,32 @@ pub fn run_share_export(
     };
     run.clear_cancel();
 
-    let dest_dir = create_unique_export_dir(&parent_dir, now_ms())?;
+    export_to(&parent_dir, db, &settings, &run, |event| {
+        let _ = app.emit("shiori://export-progress", event);
+    })
+}
+
+fn export_to(
+    parent_dir: &Path,
+    db: &ShioriDb,
+    settings: &crate::types::Settings,
+    run: &crate::system::tasks::ExclusiveTaskRun,
+    progress: impl Fn(ProgressEvent),
+) -> Result<ShareExportResult, String> {
+    let dest_dir = create_unique_export_dir(parent_dir, now_ms())?;
     let images_dir = dest_dir.join("images");
     let frames_dir = dest_dir.join("frames");
     std::fs::create_dir_all(&images_dir).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&frames_dir).map_err(|e| e.to_string())?;
 
     let items = db.list_images_for_export()?;
-    let allowed_bases = db.paths.allowed_media_bases(&settings);
+    let allowed_bases = db.paths.allowed_media_bases(settings);
     let total = items.len();
 
-    let _ = app.emit(
-        "shiori://export-progress",
-        ProgressEvent {
-            current: 0,
-            total: total as i32,
-        },
-    );
+    progress(ProgressEvent {
+        current: 0,
+        total: total as i32,
+    });
     let mut throttle = ProgressThrottle::new(total);
 
     let mut lines: Vec<String> = Vec::new();
@@ -470,37 +620,15 @@ pub fn run_share_export(
         if run.is_canceled() {
             break;
         }
-        let emit_progress = |done: usize, thr: &mut ProgressThrottle| {
-            if thr.should_send(done) {
-                let _ = app.emit(
-                    "shiori://export-progress",
-                    ProgressEvent {
-                        current: done as i32,
-                        total: total as i32,
-                    },
-                );
-            }
-        };
-
-        let Some(src) = db.resolve_media_path(item.id.0, "media", &allowed_bases) else {
-            emit_progress(i + 1, &mut throttle);
-            continue;
-        };
-        if !src.is_file() {
-            emit_progress(i + 1, &mut throttle);
-            continue;
-        }
-
+        let src = db
+            .resolve_media_path(item.id.0, "media", &allowed_bases)
+            .ok_or_else(|| format!("Original unavailable (id {})", item.id.0))?;
         let base_name = src
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("file.png");
         let filename = unique_export_filename(&images_dir, base_name);
-        if let Err(err) = std::fs::copy(&src, images_dir.join(&filename)) {
-            crate::system::diag_log::log_error(&format!("[share:export] copy failed {}: {err}", src.display()));
-            emit_progress(i + 1, &mut throttle);
-            continue;
-        }
+        let media_hash = copy_checked(&src, &images_dir.join(&filename), None)?;
 
         let mut thumb_filename: Option<String> = None;
         if let Some(ref tp) = item.thumb_path {
@@ -518,22 +646,17 @@ pub fn run_share_export(
             }
         }
 
-        let mut frame_table_file: Option<String> = None;
-        if item.media_type == Some(MediaType::Video) {
-            if let Some(frames) = db.get_video_frames(item.id.0) {
-                let ftf = format!("{filename}.frames.json");
-                if std::fs::write(frames_dir.join(&ftf), encode_frames(&frames)).is_ok() {
-                    frame_table_file = Some(ftf);
-                }
+        let (data, timesheet) = db.export_edits(item.id.0)?;
+        let timesheet = checked_edits(data.as_deref(), timesheet.as_deref())?;
+        let mut frame_table_file = None;
+        if let Some(raw) = &data {
+            if item.media_type != Some(MediaType::Video) {
+                return Err("unexpected frame data".into());
             }
+            let name = format!("{filename}.frames.json");
+            publish_text(&frames_dir.join(&name), raw)?;
+            frame_table_file = Some(name);
         }
-
-        let timesheet = if frame_table_file.is_some() {
-            db.get_timesheet(item.id.0).ok().flatten()
-        } else {
-            None
-        };
-
         let entry = build_share_entry(
             &item,
             manual_tags,
@@ -542,28 +665,41 @@ pub fn run_share_export(
             frame_table_file,
             timesheet,
         );
-        if let Ok(line) = serde_json::to_string(&entry) {
-            lines.push(line);
-            count += 1;
+        let mut json = serde_json::to_value(entry).map_err(|e| e.to_string())?;
+        json["media_sha256"] = Value::String(media_hash);
+        if let Some(raw) = data {
+            json["frames_sha256"] = Value::String(digest(raw.as_bytes()));
         }
+        lines.push(serde_json::to_string(&json).map_err(|e| e.to_string())?);
+        count += 1;
 
         if throttle.should_send(i + 1) {
-            let _ = app.emit(
-                "shiori://export-progress",
-                ProgressEvent {
-                    current: (i + 1) as i32,
-                    total: total as i32,
-                },
-            );
+            progress(ProgressEvent {
+                current: (i + 1) as i32,
+                total: total as i32,
+            });
         }
     }
 
-    // Always write valid metadata.jsonl for everything copied so far (even if canceled mid-way)
-    std::fs::write(dest_dir.join("metadata.jsonl"), lines.join("\n"))
-        .map_err(|e| format!("Failed to write metadata.jsonl: {e}"))?;
+    // The manifest is the last file published. An interrupted export cannot
+    // appear as a complete backup, even if the app exits during this write.
+    let content = lines.join("\n");
+    if content.len() > MAX_SHARE_METADATA_BYTES as usize {
+        return Err("metadata.jsonl too large".into());
+    }
+    let canceled = run.is_canceled();
+    if canceled {
+        publish_text(&dest_dir.join("metadata.partial.jsonl"), &content)?;
+    } else {
+        publish_text(
+            &dest_dir.join("metadata.sha256"),
+            &digest(content.as_bytes()),
+        )?;
+        publish_text(&dest_dir.join("metadata.jsonl"), &content)?;
+    }
 
     Ok(ShareExportResult {
-        canceled: run.is_canceled(),
+        canceled,
         count: Some(count),
         path: Some(dest_dir.to_string_lossy().to_string()),
     })
@@ -605,6 +741,32 @@ pub fn run_share_import(
     };
     run.clear_cancel();
 
+    import_from(
+        &src_dir,
+        db,
+        &settings,
+        ffmpeg_path,
+        &run,
+        mode,
+        |event| {
+            let _ = app.emit("shiori://share-import-progress", event);
+        },
+        |id| super::import_ocr::enqueue(app, id),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_from(
+    src_dir: &Path,
+    db: &ShioriDb,
+    settings: &crate::types::Settings,
+    ffmpeg_path: &Path,
+    run: &crate::system::tasks::ExclusiveTaskRun,
+    mode: LibraryImportMode,
+    progress: impl Fn(ProgressEvent),
+    index_image: impl Fn(i64),
+) -> ShareImportResult {
+    let lang = settings.language;
     let metadata_path = src_dir.join("metadata.jsonl");
     let content = match std::fs::metadata(&metadata_path) {
         Ok(meta) => {
@@ -648,6 +810,13 @@ pub fn run_share_import(
         }
     };
 
+    if let Err(err) = verify_metadata(src_dir, &content) {
+        return ShareImportResult {
+            canceled: false,
+            count: Some(0),
+            errors: Some(vec![err]),
+        };
+    }
     let lines: Vec<&str> = content
         .lines()
         .map(str::trim)
@@ -655,13 +824,10 @@ pub fn run_share_import(
         .collect();
     let total = lines.len();
 
-    let _ = app.emit(
-        "shiori://share-import-progress",
-        ProgressEvent {
-            current: 0,
-            total: total as i32,
-        },
-    );
+    progress(ProgressEvent {
+        current: 0,
+        total: total as i32,
+    });
     let mut throttle = ProgressThrottle::new(total);
 
     let mut count: i32 = 0;
@@ -673,72 +839,75 @@ pub fn run_share_import(
         }
         let parsed = match parse_share_entry(line, now_ms(), mode) {
             ShareEntryParse::Skip => {
+                errors.push(format!("invalid entry at line {}", i + 1));
                 if throttle.should_send(i + 1) {
-                    let _ = app.emit(
-                        "shiori://share-import-progress",
-                        ProgressEvent {
-                            current: (i + 1) as i32,
-                            total: total as i32,
-                        },
-                    );
+                    progress(ProgressEvent {
+                        current: (i + 1) as i32,
+                        total: total as i32,
+                    });
                 }
                 continue;
             }
             ShareEntryParse::Error(err) => {
                 errors.push(err);
                 if throttle.should_send(i + 1) {
-                    let _ = app.emit(
-                        "shiori://share-import-progress",
-                        ProgressEvent {
-                            current: (i + 1) as i32,
-                            total: total as i32,
-                        },
-                    );
+                    progress(ProgressEvent {
+                        current: (i + 1) as i32,
+                        total: total as i32,
+                    });
                 }
                 continue;
             }
             ShareEntryParse::Ok(entry) => entry,
         };
 
+        let json: Value = serde_json::from_str(line).expect("already parsed by parse_share_entry");
+        let (frame_data, timesheet) = match load_edits(src_dir, &parsed, &json) {
+            Ok(edits) => edits,
+            Err(err) => {
+                errors.push(format!("{}: {err}", parsed.file));
+                if throttle.should_send(i + 1) {
+                    progress(ProgressEvent {
+                        current: (i + 1) as i32,
+                        total: total as i32,
+                    });
+                }
+                continue;
+            }
+        };
         let src_file = src_dir.join("images").join(&parsed.file);
         let Ok(src_meta) = std::fs::metadata(&src_file) else {
             errors.push(format!("file not found: {}", parsed.file));
             if throttle.should_send(i + 1) {
-                let _ = app.emit(
-                    "shiori://share-import-progress",
-                    ProgressEvent {
-                        current: (i + 1) as i32,
-                        total: total as i32,
-                    },
-                );
+                progress(ProgressEvent {
+                    current: (i + 1) as i32,
+                    total: total as i32,
+                });
             }
             continue;
         };
         if src_meta.len() > MAX_MEDIA_FILE_BYTES {
             errors.push(format!("file too large: {}", parsed.file));
             if throttle.should_send(i + 1) {
-                let _ = app.emit(
-                    "shiori://share-import-progress",
-                    ProgressEvent {
-                        current: (i + 1) as i32,
-                        total: total as i32,
-                    },
-                );
+                progress(ProgressEvent {
+                    current: (i + 1) as i32,
+                    total: total as i32,
+                });
             }
             continue;
         }
 
         let ts = now_ms();
-        let Ok(dir) = db.paths.ensure_capture_sub_dir(&settings, parsed.captured_at) else {
+        let Ok(dir) = db
+            .paths
+            .ensure_capture_sub_dir(settings, parsed.captured_at)
+        else {
             errors.push(format!("import failed: {}", parsed.file));
             if throttle.should_send(i + 1) {
-                let _ = app.emit(
-                    "shiori://share-import-progress",
-                    ProgressEvent {
-                        current: (i + 1) as i32,
-                        total: total as i32,
-                    },
-                );
+                progress(ProgressEvent {
+                    current: (i + 1) as i32,
+                    total: total as i32,
+                });
             }
             continue;
         };
@@ -757,19 +926,20 @@ pub fn run_share_import(
             }
         }
 
-        if std::fs::copy(&src_file, &dest_file).is_err() {
-            errors.push(format!("copy failed: {}", parsed.file));
+        if let Err(err) = copy_checked(
+            &src_file,
+            &dest_file,
+            json.get("media_sha256").and_then(Value::as_str),
+        ) {
+            errors.push(format!("{}: {err}", parsed.file));
             if let Some(ref td) = thumb_dest {
                 let _ = std::fs::remove_file(td);
             }
             if throttle.should_send(i + 1) {
-                let _ = app.emit(
-                    "shiori://share-import-progress",
-                    ProgressEvent {
-                        current: (i + 1) as i32,
-                        total: total as i32,
-                    },
-                );
+                progress(ProgressEvent {
+                    current: (i + 1) as i32,
+                    total: total as i32,
+                });
             }
             continue;
         }
@@ -789,20 +959,17 @@ pub fn run_share_import(
                     fps = meta.fps;
                 }
             }
-            if let Some(err) = import_duration_error(duration, &parsed.file) {
+            if let Some(err) = bundle_duration_error(duration, &parsed.file, &json) {
                 errors.push(err);
                 let _ = std::fs::remove_file(&dest_file);
                 if let Some(ref td) = thumb_dest {
                     let _ = std::fs::remove_file(td);
                 }
                 if throttle.should_send(i + 1) {
-                    let _ = app.emit(
-                        "shiori://share-import-progress",
-                        ProgressEvent {
-                            current: (i + 1) as i32,
-                            total: total as i32,
-                        },
-                    );
+                    progress(ProgressEvent {
+                        current: (i + 1) as i32,
+                        total: total as i32,
+                    });
                 }
                 continue;
             }
@@ -815,7 +982,15 @@ pub fn run_share_import(
             MediaType::Image => "image",
         };
 
-        let new_id = match db.insert_media_full(
+        let tags: Vec<_> = parsed
+            .tags
+            .iter()
+            .map(|name| ImageTag {
+                name: name.clone(),
+                source: ImageTagSource::Manual,
+            })
+            .collect();
+        let new_id = match db.insert_media_with_edits(
             &dest_file.to_string_lossy(),
             parsed.captured_at,
             parsed.original_captured_at,
@@ -830,6 +1005,12 @@ pub fn run_share_import(
             fps,
             thumb_str.as_deref(),
             parsed.source,
+            crate::db::MediaEdits {
+                tags: &tags,
+                frame_data: frame_data.as_deref(),
+                ambiguous: parsed.ambiguous_frames,
+                timesheet: timesheet.as_deref(),
+            },
         ) {
             Ok(id) => id,
             Err(_) => {
@@ -839,76 +1020,26 @@ pub fn run_share_import(
                 }
                 errors.push(format!("insert failed: {}", parsed.file));
                 if throttle.should_send(i + 1) {
-                    let _ = app.emit(
-                        "shiori://share-import-progress",
-                        ProgressEvent {
-                            current: (i + 1) as i32,
-                            total: total as i32,
-                        },
-                    );
+                    progress(ProgressEvent {
+                        current: (i + 1) as i32,
+                        total: total as i32,
+                    });
                 }
                 continue;
             }
         };
 
-        if !parsed.tags.is_empty() {
-            let tag_items: Vec<ImageTag> = parsed
-                .tags
-                .iter()
-                .map(|name| ImageTag {
-                    name: name.clone(),
-                    source: ImageTagSource::Manual,
-                })
-                .collect();
-            if db.add_tags_for_image(new_id, &tag_items).is_err() {
-                let msg = match lang {
-                    Lang::Ja => "タグを保存できませんでした。撮ったものは保存されています。",
-                    Lang::En => "Could not save the tags. The capture itself was saved.",
-                };
-                emit_or_queue_notice(app, "warning", msg, false);
-            }
-        }
-
-        // Restore v2 frame table & timesheet (best-effort)
-        let mut frame_table_data = parsed.frame_table_data;
-        if frame_table_data.is_none() {
-            if let Some(ref ftf) = parsed.frame_table_file {
-                let ft_path = src_dir.join("frames").join(ftf);
-                if let Ok(st) = std::fs::metadata(&ft_path) {
-                    if st.is_file() && st.len() <= MAX_SHARE_FRAME_TABLE_BYTES as u64 {
-                        frame_table_data = std::fs::read_to_string(&ft_path).ok();
-                    }
-                }
-            }
-        }
-        if let Some(ref data) = frame_table_data {
-            if let Some(frames) = decode_frames(data) {
-                if frames.len() <= MAX_SHARE_FRAME_ROWS {
-                    if db
-                        .restore_video_frames(new_id, &frames, parsed.ambiguous_frames)
-                        .is_ok()
-                    {
-                        if let Some(ref ts_raw) = parsed.timesheet_data {
-                            let clean_ts = sanitize_timesheet_json_max_frame(ts_raw, frames.len());
-                            if clean_ts != "[]" {
-                                let _ = db.save_timesheet(new_id, &clean_ts);
-                            }
-                        }
-                    }
-                }
-            }
+        if parsed.media_type == MediaType::Image {
+            index_image(new_id);
         }
 
         count += 1;
 
         if throttle.should_send(i + 1) {
-            let _ = app.emit(
-                "shiori://share-import-progress",
-                ProgressEvent {
-                    current: (i + 1) as i32,
-                    total: total as i32,
-                },
-            );
+            progress(ProgressEvent {
+                current: (i + 1) as i32,
+                total: total as i32,
+            });
         }
     }
 
@@ -925,6 +1056,150 @@ mod tests {
     use crate::types::{FiniteF64, JsInt};
 
     const NOW: i64 = 1_700_000_000_000;
+
+    #[test]
+    fn restore_is_atomic_per_clip_and_export_rejects_missing_originals() {
+        let root = tempfile::tempdir().unwrap();
+        let open = |name: &str| {
+            let mut paths = crate::system::paths::AppPaths::resolve_from(
+                &root.path().join(name),
+                false,
+                None,
+                false,
+            )
+            .unwrap();
+            paths.ensure_initialized().unwrap();
+            std::fs::create_dir_all(&paths.captures_dir).unwrap();
+            ShioriDb::open(paths).unwrap()
+        };
+        let src = open("src");
+        let dst = open("dst");
+        let file = src.paths.captures_dir.join("clip.webm");
+        let ff = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/resources/ffmpeg.exe");
+        if !ff.is_file() {
+            return;
+        }
+        assert!(std::process::Command::new(&ff)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=128x96:rate=24:duration=1",
+                "-c:v",
+                "libvpx",
+                "-an"
+            ])
+            .arg(&file)
+            .status()
+            .unwrap()
+            .success());
+        let id = src
+            .insert_video_clip(
+                &file.to_string_lossy(),
+                NOW,
+                Some("テスト"),
+                None,
+                None,
+                None,
+                None,
+                Some(1.),
+                Some(24.),
+                None,
+            )
+            .unwrap();
+        src.update_image_memo(id, "メモ").unwrap();
+        src.add_tag(id, "手動", ImageTagSource::Manual).unwrap();
+        let table = decode_frames("[[0,0,1],[0.04,1,1]]").unwrap();
+        src.restore_video_frames(id, &table, Some(0)).unwrap();
+        src.save_timesheet(id, r#"[[1,"A"]]"#).unwrap();
+        let settings = crate::types::Settings::default();
+        let run = ExclusiveTask::default().try_begin(None).unwrap();
+        let export = || export_to(root.path(), &src, &settings, &run, |_| {});
+        let bundle = PathBuf::from(export().unwrap().path.unwrap());
+        let import = || {
+            import_from(
+                &bundle,
+                &dst,
+                &settings,
+                &ff,
+                &run,
+                LibraryImportMode::Restore,
+                |_| {},
+                |_| {},
+            )
+        };
+        let sql = rusqlite::Connection::open(&dst.paths.db_path).unwrap();
+        sql.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON timesheets BEGIN SELECT RAISE(ABORT, 'full'); END;").unwrap();
+        let failed = import();
+        assert_eq!(failed.count, Some(0));
+        assert_eq!(failed.errors.unwrap().len(), 1);
+        assert!(dst.list_image_paths().unwrap().is_empty());
+        assert!(dst.list_all_tags(false).unwrap().is_empty());
+        sql.execute_batch("DROP TRIGGER fail").unwrap();
+        let restored = import();
+        assert_eq!(restored.count, Some(1), "{:?}", restored.errors);
+        let (new_id, path) = dst.list_image_paths().unwrap().pop().unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), std::fs::read(&file).unwrap());
+        assert_eq!(
+            dst.export_edits(new_id).unwrap(),
+            src.export_edits(id).unwrap()
+        );
+        assert_eq!(dst.get_image_tags(new_id).unwrap()[0].name, "手動");
+        assert_eq!(
+            dst.get_image(new_id).unwrap().unwrap().memo.as_deref(),
+            Some("メモ")
+        );
+        std::fs::remove_file(file).unwrap();
+        assert!(export().is_err());
+    }
+
+    #[test]
+    fn only_matching_legacy_captures_can_exceed_the_import_limit() {
+        let json = serde_json::json!({"origin":"capture","duration":30.667});
+        assert!(bundle_duration_error(Some(30.75), "a.webm", &json).is_none());
+        assert!(bundle_duration_error(Some(33.), "a.webm", &json).is_some());
+        assert!(bundle_duration_error(Some(30.75), "a.webm", &Value::Null).is_some());
+        assert!(bundle_duration_error(None, "a.webm", &json).is_some());
+    }
+
+    #[test]
+    fn rejects_missing_original_and_corrupt_media_frames_or_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let src = root.join("src");
+        let out = root.join("out");
+        assert!(copy_checked(&src, &out, None).is_err());
+        std::fs::write(&src, b"abc").unwrap();
+        let hash = copy_checked(&src, &out, None).unwrap();
+        std::fs::write(&src, b"xyz").unwrap();
+        let damaged = root.join("damaged");
+        assert!(copy_checked(&src, &damaged, Some(&hash)).is_err());
+        assert!(!damaged.exists());
+        let frames = "[[0,0,1]]";
+        let json = serde_json::json!({"file":"clip.webm","frame_table_file":"a.frames.json",
+            "frames_sha256":digest(frames.as_bytes()),"timesheet":"[[0,\"A\"]]"});
+        let line = json.to_string();
+        let ShareEntryParse::Ok(parsed) = parse_share_entry(&line, NOW, LibraryImportMode::Restore)
+        else {
+            panic!()
+        };
+        assert!(load_edits(root, &parsed, &json).is_err());
+        std::fs::create_dir(root.join("frames")).unwrap();
+        let frame_path = root.join("frames/a.frames.json");
+        publish_text(&frame_path, frames).unwrap();
+        assert_eq!(
+            load_edits(root, &parsed, &json).unwrap().1,
+            parsed.timesheet_data
+        );
+        std::fs::write(frame_path, "[[0,1,1]]").unwrap();
+        assert!(load_edits(root, &parsed, &json).is_err());
+        assert!(checked_edits(Some(frames), Some("[[5]]")).is_err());
+        publish_text(&root.join("metadata.sha256"), &digest(line.as_bytes())).unwrap();
+        assert!(verify_metadata(root, &line).is_ok());
+        assert!(verify_metadata(root, "").is_err());
+    }
 
     #[test]
     fn parse_share_entry_matches_share_entry_test_ts() {
@@ -987,17 +1262,24 @@ mod tests {
         );
         let json_line = serde_json::to_string(&entry).unwrap();
 
-        let ShareEntryParse::Ok(recv) = parse_share_entry(&json_line, NOW, LibraryImportMode::Receive) else {
+        let ShareEntryParse::Ok(recv) =
+            parse_share_entry(&json_line, NOW, LibraryImportMode::Receive)
+        else {
             panic!("expected Ok");
         };
         assert_eq!(recv.captured_at, NOW);
         assert_eq!(recv.original_captured_at, Some(1_500_000_000_000));
         assert_eq!(recv.source, ImageSource::Import);
         assert_eq!(recv.tags, vec!["tag_one"]);
-        assert_eq!(recv.frame_table_file.as_deref(), Some("clip.webm.frames.json"));
+        assert_eq!(
+            recv.frame_table_file.as_deref(),
+            Some("clip.webm.frames.json")
+        );
         assert_eq!(recv.timesheet_data.as_deref(), Some(r#"[[0,"1"],[3]]"#));
 
-        let ShareEntryParse::Ok(restored) = parse_share_entry(&json_line, NOW, LibraryImportMode::Restore) else {
+        let ShareEntryParse::Ok(restored) =
+            parse_share_entry(&json_line, NOW, LibraryImportMode::Restore)
+        else {
             panic!("expected Ok");
         };
         assert_eq!(restored.captured_at, 1_600_000_000_000);
@@ -1005,7 +1287,14 @@ mod tests {
         assert_eq!(restored.source, ImageSource::Import);
 
         // No timesheet emitted when frame_table_file is absent
-        let no_ft = build_share_entry(&item, vec![], "clip.webm".to_string(), None, None, Some("[[0]]".to_string()));
+        let no_ft = build_share_entry(
+            &item,
+            vec![],
+            "clip.webm".to_string(),
+            None,
+            None,
+            Some("[[0]]".to_string()),
+        );
         assert!(no_ft.timesheet.is_none());
 
         // Path traversal thumb ignored silently

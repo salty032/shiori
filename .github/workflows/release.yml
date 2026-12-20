@@ -59,6 +59,16 @@ jobs:
         working-directory: tauri
         run: npm run tauri:build
 
+      - name: Verify NSIS data protection and legacy process handling in a temporary folder
+        shell: pwsh
+        run: |
+          $compiler = Get-ChildItem "$env:LOCALAPPDATA\tauri\NSIS-*\makensis.exe" | Select-Object -First 1
+          if (-not $compiler) { throw "Tauri NSIS compiler missing" }
+          & $compiler.FullName /V2 /INPUTCHARSET UTF8 tauri\src-tauri\nsis\test-scan.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $scan = Start-Process -FilePath (Resolve-Path tauri\src-tauri\target\scan-test.exe) -WindowStyle Hidden -Wait -PassThru
+          if ($scan.ExitCode -ne 0) { throw "Scan regression $($scan.ExitCode)" }
+
       # 既存 Electron v1.9.x ユーザーにも自動更新で v2 を届けるための latest.yml を生成する。
       - name: Generate electron-updater compatible latest.yml
         shell: pwsh
@@ -70,6 +80,8 @@ jobs:
             exit 1
           }
           node tauri/scripts/generate-latest-yml.mjs $exe "tauri/src-tauri/target/release/bundle/nsis"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tauri/scripts/test-electron-update.mjs $exe "tauri/src-tauri/target/release/bundle/nsis/latest.yml"
 
       # 同梱する ffmpeg は LGPL v3 なので、バイナリを配るなら対応するソースも渡せる
       # 状態にしておく必要がある。NOTICE.md に「各リリースに添付しています」とあるため
@@ -95,22 +107,16 @@ jobs:
             exit 1
           }
 
+          # Never overwrite a release (including a published tag on workflow rerun).
           gh release view "$tag" --repo "$env:GITHUB_REPOSITORY" *> $null
-          if ($LASTEXITCODE -ne 0) {
-            $createArgs = @("release", "create", $tag, "--repo", $env:GITHUB_REPOSITORY, "--draft", "--title", $tag, "--notes", "Shiori $tag")
-            if ($isPrerelease) { $createArgs += "--prerelease" }
-            & gh @createArgs
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-
-          gh release upload "$tag" $exe $yml $srcArchive.FullName --repo "$env:GITHUB_REPOSITORY" --clobber
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      # **ここまで来て初めて公開する。** すべてのアセット（インストーラ・latest.yml・FFmpeg ソース）が
-      # 揃った後に draft を外す。プレリリース時は --prerelease フラグがそのまま維持される。
-      - name: Publish release
-        shell: pwsh
-        run: gh release edit "$env:GITHUB_REF_NAME" --repo "$env:GITHUB_REPOSITORY" --draft=false
+          if ($LASTEXITCODE -eq 0) { throw "Release $tag already exists" }
+          $createArgs = @("release", "create", $tag, $exe, $yml, $srcArchive.FullName,
+            "--repo", $env:GITHUB_REPOSITORY, "--verify-tag", "--draft", "--title", $tag, "--notes", "Shiori $tag")
+          if ($isPrerelease) { $createArgs += "--prerelease" }
+          & gh @createArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          "Draft only. Review the upgrade tests before publishing $tag ($env:GITHUB_SHA). Installer SHA-256 $hash" |
+            Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

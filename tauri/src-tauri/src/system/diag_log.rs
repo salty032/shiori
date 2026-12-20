@@ -119,9 +119,7 @@ fn install_panic_hook() {
         } else {
             "non-string panic payload".to_string()
         };
-        log_error(&format!(
-            "[panic] thread={thread_name} at {loc}: {payload}"
-        ));
+        log_error(&format!("[panic] thread={thread_name} at {loc}: {payload}"));
         prev(info);
     }));
 }
@@ -162,81 +160,77 @@ pub fn log_error(msg: &str) {
     }
 }
 
-/// Saves a one-time pre-v2 safety snapshot of `Shiori.db` (via read-only SQLite online backup so
-/// WAL transactions are consolidated into a clean standalone file) and `settings.json` into
-/// `<backups_dir>/pre-v2/` before v2 opens the database for the first time.
-///
-/// Triggers when:
-/// - `current_version` is v2 (`2.*`), AND
-/// - `db_path` already exists, AND
-/// - `<backups_dir>/pre-v2/Shiori.db` does NOT already exist, AND
-/// - `previous_run_version` is either a non-v2 version (`1.*`) or `None` (pre-v1.x DB).
-///
-/// Never blocks startup on failure; returns `Some(backup_dir)` if a new snapshot was created.
+/// Runs before loading settings (which may quarantine a corrupt file) or opening
+/// the writable database. Publish the complete snapshot with a directory rename.
 pub fn backup_pre_v2_if_needed(
     db_path: &Path,
     settings_path: &Path,
     backups_dir: &Path,
-    previous_run_version: Option<&str>,
     current_version: &str,
-) -> Option<PathBuf> {
-    if !current_version.starts_with("2.") {
-        return None;
+) -> Result<Option<PathBuf>, String> {
+    use std::fs;
+    let err = |e: std::io::Error| e.to_string();
+    if !current_version.starts_with("2.") || !db_path.try_exists().map_err(err)? {
+        return Ok(None);
     }
-    if !db_path.is_file() {
-        return None;
+    let settings = match super::settings::read_bytes_with_retry(settings_path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("settings.json: {e}")),
+    };
+    let json = settings
+        .as_deref()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok());
+    let previous = json
+        .as_ref()
+        .and_then(|j| j.get("lastRunVersion"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    if previous.starts_with("2.") {
+        return Ok(None);
     }
-    if let Some(prev) = previous_run_version {
-        if prev.starts_with("2.") {
-            return None;
+
+    fs::create_dir_all(backups_dir).map_err(err)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".pre-v2-")
+        .tempdir_in(backups_dir)
+        .map_err(err)?;
+    let db = staging.path().join("Shiori.db");
+    snapshot_sqlite_readonly(db_path, &db)?;
+    {
+        let conn =
+            rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|e| e.to_string())?;
+        let check: String = conn
+            .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if check != "ok" {
+            return Err(format!("SQLite quick_check: {check}"));
         }
     }
-
-    let snap_dir = backups_dir.join("pre-v2");
-    let snap_db = snap_dir.join("Shiori.db");
-    if snap_db.is_file() {
-        return None;
-    }
-
-    if let Err(err) = std::fs::create_dir_all(&snap_dir) {
-        log_warn(&format!(
-            "[upgrade-backup] failed to create {}: {err}",
-            snap_dir.display()
-        ));
-        return None;
-    }
-
-    // Snapshot Shiori.db via SQLite online backup (read-only source, atomic temp destination)
-    let tmp_db = snap_dir.join("Shiori.db.tmp");
-    let _ = std::fs::remove_file(&tmp_db);
-    let db_ok = snapshot_sqlite_readonly(db_path, &tmp_db)
-        .and_then(|_| std::fs::rename(&tmp_db, &snap_db).map_err(|e| e.to_string()));
-    if let Err(err) = db_ok {
-        let _ = std::fs::remove_file(&tmp_db);
-        // Fallback: plain file copy if DB was unreadable to SQLite (e.g. corrupt v1 DB)
-        if let Err(copy_err) = std::fs::copy(db_path, &snap_db) {
-            log_warn(&format!(
-                "[upgrade-backup] failed to snapshot Shiori.db ({err}; copy fallback: {copy_err})"
-            ));
-            return None;
+    if let Some(bytes) = &settings {
+        let dest = staging.path().join("settings.json");
+        fs::write(&dest, bytes).map_err(err)?;
+        if fs::read(&dest).map_err(err)? != *bytes {
+            return Err("settings.json verification failed".into());
         }
-    }
-
-    if settings_path.is_file() {
-        let _ = std::fs::copy(settings_path, snap_dir.join("settings.json"));
     }
     let meta = format!(
-        "previous_version={}\ncurrent_version={current_version}\ntimestamp={}\n",
-        previous_run_version.unwrap_or("unknown"),
+        "previous_version={previous}\ncurrent_version={current_version}\ntimestamp={}\n",
         Local::now().to_rfc3339()
     );
-    let _ = std::fs::write(snap_dir.join("upgrade-info.txt"), meta);
-
+    fs::write(staging.path().join("upgrade-info.txt"), meta).map_err(err)?;
+    let mut dest = backups_dir.join("pre-v2");
+    // Preserve earlier snapshots (including partial backups from older builds).
+    if dest.try_exists().map_err(err)? {
+        dest = backups_dir.join(format!("pre-v2-{}", uuid::Uuid::new_v4()));
+    }
+    fs::rename(staging.path(), &dest).map_err(err)?;
     log_lifecycle(&format!(
-        "[upgrade-backup] saved pre-v2 safety snapshot to {}",
-        snap_dir.display()
+        "[upgrade-backup] saved verified snapshot to {}",
+        dest.display()
     ));
-    Some(snap_dir)
+    Ok(Some(dest))
 }
 
 fn snapshot_sqlite_readonly(src_path: &Path, dst_path: &Path) -> Result<(), String> {
@@ -251,10 +245,20 @@ fn snapshot_sqlite_readonly(src_path: &Path, dst_path: &Path) -> Result<(), Stri
     .map_err(|e| format!("open src readonly: {e}"))?;
     let mut dst = Connection::open(dst_path).map_err(|e| format!("open dst: {e}"))?;
     let backup = Backup::new(&src, &mut dst).map_err(|e| format!("init backup: {e}"))?;
-    backup
-        .run_to_completion(200, Duration::from_millis(5), None)
-        .map_err(|e| format!("run backup: {e}"))?;
-    Ok(())
+    // Bound lock contention without limiting the size of a healthy library.
+    let mut stalls = 0;
+    loop {
+        use rusqlite::backup::StepResult;
+        match backup.step(200).map_err(|e| format!("run backup: {e}"))? {
+            StepResult::Done => return Ok(()),
+            StepResult::More => stalls = 0,
+            StepResult::Busy | StepResult::Locked if stalls < 100 => {
+                stalls += 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => return Err("Shiori.db is busy. Close other instances of Shiori.".into()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -300,56 +304,53 @@ mod tests {
     }
 
     #[test]
-    fn backup_pre_v2_snapshots_once_for_v1_upgrade_and_skips_v2() {
+    fn upgrade_preserves_wal_and_original_settings_and_retries_after_failure() {
         let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("Shiori.db");
-        let settings_path = dir.path().join("settings.json");
-        let backups_dir = dir.path().join("backups");
-
-        let conn = Connection::open(&db_path).unwrap();
-        conn.execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (42);")
+        let db = dir.path().join("Shiori.db");
+        let settings = dir.path().join("settings.json");
+        let backups = dir.path().join("backups");
+        let run = || backup_pre_v2_if_needed(&db, &settings, &backups, "2.0.0");
+        assert!(run().unwrap().is_none());
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES(42);")
             .unwrap();
-        drop(conn);
-        std::fs::write(&settings_path, r#"{"lastRunVersion":"1.9.3"}"#).unwrap();
+        let raw = br#"{"lastRunVersion":"1.9.3", "custom":true}"#;
+        std::fs::write(&settings, raw).unwrap();
+        std::fs::write(&backups, b"blocked").unwrap();
+        assert!(run().is_err());
+        assert_eq!(std::fs::read(&settings).unwrap(), raw);
+        std::fs::remove_file(&backups).unwrap();
+        let snap = run().unwrap().unwrap();
+        assert_eq!(std::fs::read(snap.join("settings.json")).unwrap(), raw);
+        assert!(snap.join("upgrade-info.txt").is_file());
+        let saved = Connection::open(snap.join("Shiori.db")).unwrap();
+        assert_eq!(
+            saved
+                .query_row("SELECT x FROM t", [], |r| r.get::<_, i32>(0))
+                .unwrap(),
+            42
+        );
+        std::fs::write(&settings, r#"{"lastRunVersion":"2.0.0-alpha.0"}"#).unwrap();
+        assert!(run().unwrap().is_none());
+    }
 
-        // v2 -> v2 must NOT create a snapshot
-        assert!(backup_pre_v2_if_needed(
-            &db_path,
-            &settings_path,
-            &backups_dir,
-            Some("2.0.0-alpha.0"),
-            "2.0.0"
-        )
-        .is_none());
-
-        // v1.9.3 -> v2.0.0-alpha.0 MUST create snapshot
-        let created = backup_pre_v2_if_needed(
-            &db_path,
-            &settings_path,
-            &backups_dir,
-            Some("1.9.3"),
-            "2.0.0-alpha.0",
-        )
-        .expect("should create pre-v2 snapshot");
-        assert!(created.join("Shiori.db").is_file());
-        assert!(created.join("settings.json").is_file());
-        assert!(created.join("upgrade-info.txt").is_file());
-
-        // Verify copied DB is valid and contains the data
-        let snap_conn = Connection::open(created.join("Shiori.db")).unwrap();
-        let val: i64 = snap_conn
-            .query_row("SELECT x FROM t", [], |r| r.get(0))
+    #[test]
+    fn invalid_source_or_unreadable_settings_never_publish_a_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("Shiori.db");
+        let settings = dir.path().join("settings.json");
+        let backups = dir.path().join("backups");
+        let run = || backup_pre_v2_if_needed(&db, &settings, &backups, "2.0.0");
+        std::fs::write(&db, b"not sqlite").unwrap();
+        assert!(run().is_err());
+        assert!(!backups.join("pre-v2").exists());
+        std::fs::remove_file(&db).unwrap();
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch("CREATE TABLE t(x)")
             .unwrap();
-        assert_eq!(val, 42);
-
-        // Second call is idempotent (already exists -> None)
-        assert!(backup_pre_v2_if_needed(
-            &db_path,
-            &settings_path,
-            &backups_dir,
-            Some("1.9.3"),
-            "2.0.0-alpha.0",
-        )
-        .is_none());
+        std::fs::create_dir(&settings).unwrap();
+        assert!(run().is_err());
+        assert!(!backups.join("pre-v2").exists());
     }
 }

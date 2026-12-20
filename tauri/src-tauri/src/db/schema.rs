@@ -97,7 +97,7 @@ pub fn init_database(conn: &mut Connection, db_path: &Path) -> Result<InitDbRepo
 
     let stored_version: i32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .unwrap_or(0);
+        .map_err(|e| map_rusqlite_err("Failed to read schema version", e))?;
     if stored_version > SCHEMA_VERSION {
         return Err(DbInitError::VersionTooNew {
             stored: stored_version,
@@ -107,11 +107,11 @@ pub fn init_database(conn: &mut Connection, db_path: &Path) -> Result<InitDbRepo
 
     let has_images_table: bool = conn
         .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'images'",
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'images')",
             [],
-            |_| Ok(true),
+            |row| row.get(0),
         )
-        .unwrap_or(false);
+        .map_err(|e| map_rusqlite_err("Failed to check images table", e))?;
     let schema_will_change = stored_version < SCHEMA_VERSION;
 
     if has_images_table && schema_will_change {
@@ -349,26 +349,8 @@ fn apply_schema_and_backfill(conn: &Connection, schema_will_change: bool) -> Res
         }
     }
 
-    // One-time packaged migration from pre-v5 DBs (matching Electron db-schema.ts:417-423)
-    #[cfg(not(debug_assertions))]
-    {
-        let cleared: Option<String> = conn
-            .query_row(
-                "SELECT value FROM app_meta WHERE key = 'timesheets_cleared'",
-                [],
-                |r| r.get(0),
-            )
-            .ok();
-        if cleared.is_none() {
-            conn.execute("DELETE FROM timesheets", [])
-                .map_err(|e| format!("Failed to clear legacy timesheets: {e}"))?;
-            conn.execute(
-                "INSERT INTO app_meta (key, value) VALUES ('timesheets_cleared', '1')
-                 ON CONFLICT(key) DO UPDATE SET value = '1'",
-                [],
-            )
-            .map_err(|e| format!("Failed to mark timesheets_cleared: {e}"))?;
-        }
+    if !cfg!(debug_assertions) {
+        migrate_legacy_timesheets(conn).map_err(|e| format!("Timesheet migration failed: {e}"))?;
     }
 
     if schema_will_change {
@@ -376,6 +358,29 @@ fn apply_schema_and_backfill(conn: &Connection, schema_will_change: bool) -> Res
             .map_err(|e| format!("Failed to update PRAGMA user_version: {e}"))?;
     }
 
+    Ok(())
+}
+
+// Old frame numbers were unreliable before v5. A missing marker alone is
+// insufficient evidence that a user's current timesheets belong to that era.
+fn migrate_legacy_timesheets(conn: &Connection) -> rusqlite::Result<()> {
+    let marked: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM app_meta WHERE key = 'timesheets_cleared')",
+        [],
+        |row| row.get(0),
+    )?;
+    if marked {
+        return Ok(());
+    }
+    let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version < 5 && conn.query_row("SELECT EXISTS(SELECT 1 FROM timesheets)", [], |r| r.get(0))? {
+        // Keep a recoverable copy in the same transaction, outside the active frame table.
+        conn.execute_batch(
+            "CREATE TABLE legacy_timesheets_pre_v5 AS SELECT * FROM timesheets;
+             DELETE FROM timesheets;",
+        )?;
+    }
+    conn.execute("INSERT INTO app_meta (key, value) VALUES ('timesheets_cleared', '1')", [])?;
     Ok(())
 }
 
@@ -508,47 +513,40 @@ pub fn prune_backups(db_path: &Path, keep: usize) -> Vec<PathBuf> {
     removed
 }
 
-/// Moves a broken database (plus `-wal` and `-shm` sidecars) into `backups/` under a `-broken-`
-/// filename so the original file is preserved for inspection and never picked up as a clean backup.
-pub fn set_aside_broken_database(db_path: &Path) -> Result<PathBuf, String> {
-    let dir = backup_dir_for(db_path);
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("Failed to create backup dir {}: {e}", dir.display()))?;
-    let stem = db_stem(db_path);
-    let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
-    let mut dest = dir.join(format!("{stem}-{BROKEN_MARK}-{stamp}.db"));
-    let mut serial = 2u32;
-    while dest.exists() {
-        dest = dir.join(format!("{stem}-{BROKEN_MARK}-{stamp}-{serial}.db"));
-        serial += 1;
-    }
-    std::fs::rename(db_path, &dest)
-        .map_err(|e| format!("Failed to move broken DB {}: {e}", db_path.display()))?;
-    let base_src = db_path.to_string_lossy();
-    let base_dst = dest.to_string_lossy();
-    for suffix in ["-wal", "-shm"] {
-        let s = PathBuf::from(format!("{base_src}{suffix}"));
-        if s.exists() {
-            let d = PathBuf::from(format!("{base_dst}{suffix}"));
-            let _ = std::fs::rename(&s, &d);
+/// Stage the restore before touching the broken DB. Avoid a missing Shiori.db
+/// on restart if the disk fills up during recovery.
+pub fn replace_damaged_database(db_path: &Path, backup: &Path) -> Result<PathBuf, String> {
+    fn replace(db_path: &Path, backup: &Path) -> std::io::Result<PathBuf> {
+        let dir = backup_dir_for(db_path);
+        std::fs::create_dir_all(&dir)?;
+        let broken = dir.join(format!("{}-{BROKEN_MARK}-{}.db", db_stem(db_path), uuid::Uuid::new_v4()));
+        let mut staged = tempfile::NamedTempFile::new_in(&dir)?;
+        std::io::copy(&mut std::fs::File::open(backup)?, &mut staged)?;
+        staged.as_file().sync_all()?;
+        let mut saved = std::fs::OpenOptions::new().create_new(true).write(true).open(&broken)?;
+        std::io::copy(&mut std::fs::File::open(db_path)?, &mut saved)?;
+        saved.sync_all()?;
+        let mut moved = Vec::new();
+        let result = (|| {
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let src = PathBuf::from(format!("{}{suffix}", db_path.display()));
+                if src.try_exists()? {
+                    let dst = PathBuf::from(format!("{}{suffix}", broken.display()));
+                    std::fs::rename(&src, &dst)?;
+                    moved.push((src, dst));
+                }
+            }
+            staged.persist(db_path).map_err(|e| e.error)?;
+            Ok(broken)
+        })();
+        if result.is_err() {
+            for (src, dst) in moved {
+                std::fs::rename(dst, src)?;
+            }
         }
+        result
     }
-    Ok(dest)
-}
-
-/// Restores `backup_path` onto `db_path`, removing any stale `-wal`/`-shm` sidecars first so
-/// SQLite never replays an old WAL onto the restored database.
-pub fn restore_database(db_path: &Path, backup_path: &Path) -> Result<(), String> {
-    let base = db_path.to_string_lossy();
-    for suffix in ["-wal", "-shm"] {
-        let sidecar = PathBuf::from(format!("{base}{suffix}"));
-        if sidecar.exists() {
-            let _ = std::fs::remove_file(&sidecar);
-        }
-    }
-    std::fs::copy(backup_path, db_path)
-        .map_err(|e| format!("Failed to restore DB from {}: {e}", backup_path.display()))?;
-    Ok(())
+    replace(db_path, backup).map_err(|err| format!("{}: {err}", backup.display()))
 }
 
 fn restore_marker_path(db_path: &Path) -> PathBuf {
@@ -599,6 +597,26 @@ mod tests {
     }
 
     #[test]
+    fn packaged_migration_keeps_edits_even_if_marker_is_missing() {
+        for version in [4, 5, 9] {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(&format!(
+                "PRAGMA user_version={version};
+                 CREATE TABLE app_meta(key TEXT PRIMARY KEY, value TEXT);
+                 CREATE TABLE timesheets(image_id INTEGER PRIMARY KEY, data TEXT);
+                 INSERT INTO timesheets VALUES (1,'edits');"
+            )).unwrap();
+            migrate_legacy_timesheets(&conn).unwrap();
+            let table = if version < 5 { "legacy_timesheets_pre_v5" } else { "timesheets" };
+            let text: String = conn.query_row(&format!("SELECT data FROM {table}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(text, "edits");
+            conn.execute("INSERT INTO timesheets VALUES(2,'new')", []).unwrap();
+            migrate_legacy_timesheets(&conn).unwrap();
+            assert_eq!(conn.query_row("SELECT data FROM timesheets WHERE image_id=2", [], |r| r.get::<_, String>(0)).unwrap(), "new");
+        }
+    }
+
+    #[test]
     fn refuses_newer_schema_version() {
         let tmp = tempdir().unwrap();
         let db_path = tmp.path().join("Shiori.db");
@@ -621,21 +639,18 @@ mod tests {
         // Simulate stale sidecars & broken DB
         let wal = PathBuf::from(format!("{}-wal", db_path.display()));
         std::fs::write(&wal, b"stale-wal").unwrap();
-        let moved = set_aside_broken_database(&db_path).unwrap();
+        assert!(replace_damaged_database(&db_path, &tmp.path().join("missing")).is_err());
+        assert!(db_path.exists() && wal.exists());
+        let moved = replace_damaged_database(&db_path, &backup).unwrap();
         assert!(moved.is_file());
-        assert!(!db_path.exists());
+        assert!(db_path.exists());
         assert!(!wal.exists());
+        assert_eq!(std::fs::read(format!("{}-wal", moved.display())).unwrap(), b"stale-wal");
 
         // Clean backups list must exclude `-broken-` file
         let clean = list_backups(&db_path);
         assert_eq!(clean.len(), 1);
         assert_eq!(clean[0], backup);
-
-        // Restore removes leftover sidecars & marker is one-shot
-        std::fs::write(&wal, b"leftover").unwrap();
-        restore_database(&db_path, &backup).unwrap();
-        assert!(db_path.is_file());
-        assert!(!wal.exists());
 
         write_restore_marker(&db_path, "2026-12-10");
         assert_eq!(consume_restore_marker(&db_path).as_deref(), Some("2026-12-10"));

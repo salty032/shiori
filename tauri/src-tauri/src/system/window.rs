@@ -171,7 +171,11 @@ pub fn show_or_create_main_window(app: &AppHandle, open_settings_after: bool) {
         let _ = win.show();
         let _ = win.set_focus();
         if open_settings_after {
-            let _ = app.emit("shiori://open-settings", ());
+            // boot_info consumes the request if the webview is still loading.
+            PENDING_OPEN_SETTINGS.store(true, Ordering::SeqCst);
+            if RENDERER_READY.load(Ordering::SeqCst) && take_pending_open_settings() {
+                let _ = app.emit("shiori://open-settings", ());
+            }
         }
         return;
     }

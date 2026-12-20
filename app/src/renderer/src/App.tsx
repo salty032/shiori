@@ -47,7 +47,7 @@ import { toastAnimation } from './motion'
 const COL_GAP = space.x4
 const ROW_GAP = space.x4
 
-export default function App() {
+export default function App({ firstRun = true }: { firstRun?: boolean }) {
   const { t, tp } = useT()
   const toast = useToast()
   // 閉じるまで残す知らせの × の説明（下の一覧では t がトーストを指すので、先に引いておく）。
@@ -113,7 +113,8 @@ export default function App() {
   // 一度閉じた後は自動再表示せず、サイドバーの「セットアップ」からいつでも確認できる。
   useEffect(() => {
     if (
-      !isDemoMode()
+      firstRun
+      && !isDemoMode()
       && !imageList.loading
       && !imageList.reloading
       && !imageList.loadFailed
@@ -125,7 +126,7 @@ export default function App() {
     ) {
       setShowSetupGuide(true)
     }
-  }, [imageList.loading, imageList.reloading, imageList.loadFailed, imageList.totalCount,
+  }, [firstRun, imageList.loading, imageList.reloading, imageList.loadFailed, imageList.totalCount,
     imageList.images.length, filters.search, filters.committedSearch,
     setupGuide.tutorialSeen])
 
@@ -373,9 +374,13 @@ export default function App() {
   // 一部しか渡らなかったとき通知する（UX-6）。OSドラッグ中は表示できないため、
   // ドロップ完了後にまとめて届く。
   // t は言語ごとに作り直される。依存に入れないと、言語を切り替えた後もこれだけ前の言語で出る。
-  useEffect(() => window.api.onImagesDragTruncated(({ requested, copied }) =>
+  useEffect(() => window.api.onImagesDragTruncated(({ requested, copied }) => {
+    if (copied === 0) {
+      showToast(t('toast.dragFailed'), 'error')
+      return
+    }
     showToast(t('toast.dragTruncated', { requested, copied }), 'warning')
-  ), [t, showToast])
+  }), [t, showToast])
 
   // ResizeObserver: measure grid wrapper width + offsetTop for virtualizer
   // useLayoutEffect + 初回同期測定で、起動直後に ResizeObserver の初回発火を
@@ -761,7 +766,8 @@ export default function App() {
               // shareImport は capture:done を送らないため、成功しても取り込み内容が
               // グリッド/タイムライン/サイドバー集計のどれにも反映されない（B3/U-1）。
               // importFiles と同様、完了後にここで明示的に再取得する。
-              if (!result.canceled && (result.count ?? 0) > 0) {
+              // 中止までに登録済みの分も一覧に反映する。
+              if ((result.count ?? 0) > 0) {
                 const store = useImageStore.getState()
                 store.reloadGrid(toast.showToast)
                 store.reloadTimeline(toast.showToast)

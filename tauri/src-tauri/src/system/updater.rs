@@ -204,7 +204,6 @@ fn is_numeric_version(v: &str) -> bool {
             .all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_digit()))
 }
 
-#[cfg(any(test, not(debug_assertions)))]
 pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> bool {
     use sha2::{Digest, Sha256};
     use std::io::Read;

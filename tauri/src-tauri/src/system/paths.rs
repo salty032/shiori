@@ -216,6 +216,15 @@ impl AppPaths {
     }
 
     pub fn active_capture_dir(&self, settings: &Settings) -> PathBuf {
+        // A cloned profile may point at production media outside Shiori-Dev.
+        // Keep those roots readable, but never use them for new captures.
+        if self.is_dev_isolated {
+            if let Some(root) = settings.capture_root.as_deref() {
+                if !self.is_owned_path(Path::new(root)) {
+                    return self.captures_dir.clone();
+                }
+            }
+        }
         settings
             .capture_root
             .as_deref()
@@ -267,6 +276,13 @@ impl AppPaths {
             || user_data_key.starts_with(&format!("{target_key}\\"))
         {
             return Some("contains-app-data");
+        }
+        // Never mix originals with replaceable application files.
+        for name in ["extension", "thumbnails", "backups", "models", "logs", "pending-captures"] {
+            let reserved = normalized_path_key(&self.data_dir.join(name));
+            if target_key == reserved || target_key.starts_with(&format!("{reserved}\\")) {
+                return Some("contains-app-data");
+            }
         }
         // In release builds, reject capture root inside install directory (NSIS overwrites install tree)
         #[cfg(not(debug_assertions))]
@@ -458,6 +474,17 @@ mod tests {
     }
 
     #[test]
+    fn capture_root_rejects_managed_subdirectories() {
+        let tmp = tempdir().unwrap();
+        let paths = AppPaths::resolve_from(tmp.path(), false, None, false).unwrap();
+        for name in ["extension", "thumbnails", "backups", "models", "logs", "pending-captures"] {
+            let nested = paths.data_dir.join(name).join("画像");
+            assert_eq!(paths.capture_root_problem(&nested.to_string_lossy()), Some("contains-app-data"));
+        }
+        assert_eq!(paths.capture_root_problem(&paths.captures_dir.to_string_lossy()), None);
+    }
+
+    #[test]
     fn release_build_defaults_to_shiori_prod() {
         let tmp = tempdir().unwrap();
         let paths = AppPaths::resolve_from(tmp.path(), false, None, false).unwrap();
@@ -523,6 +550,25 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM images", [], |r| r.get(0))
             .unwrap();
         assert_eq!(dev_count, 2);
+    }
+
+    #[test]
+    fn cloned_custom_root_is_readable_but_not_a_write_destination() {
+        let tmp = tempdir().unwrap();
+        let mut paths = AppPaths::resolve_from(tmp.path(), true, None, false).unwrap();
+        paths.ensure_initialized().unwrap();
+        let root = tmp.path().join("custom");
+        std::fs::create_dir(&root).unwrap();
+        let settings = Settings {
+            capture_root: Some(root.to_string_lossy().into_owned()),
+            ..Settings::default()
+        };
+        assert!(paths.allowed_media_bases(&settings).contains(&root));
+        assert_eq!(paths.active_capture_dir(&settings), paths.captures_dir);
+        assert!(paths.ensure_capture_sub_dir(&settings, 0).unwrap().starts_with(&paths.captures_dir));
+        assert_eq!(root.read_dir().unwrap().count(), 0);
+        paths.is_dev_isolated = false;
+        assert_eq!(paths.active_capture_dir(&settings), root);
     }
 
     #[test]

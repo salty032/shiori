@@ -14,7 +14,6 @@ use crate::types::{
 const DEFAULT_EXTENSION_ID: &str = "cgoodmpndbpjjlhpeimjjjjccioebdpn";
 const MAX_SETTING_TEXT_LEN: usize = 200;
 const MAX_PATH_LEN: usize = 400;
-const MAX_PREVIOUS_ROOTS: usize = 10;
 const MAX_EXTENSION_IDS: usize = 100;
 
 #[derive(Clone)]
@@ -60,15 +59,15 @@ impl SettingsStore {
         self.inner.lock().ok().and_then(|mut g| g.load_problem.take())
     }
 
-    /// Persists `snapshot` without holding `self.inner`, and applies the dedup latch matching
+    /// Persists the latest state under the I/O lock without holding `self.inner`, and applies the dedup latch matching
     /// Electron `settings.ts:287-302,358-363`: returns `true` ONLY on the first failure (or when
     /// `write_blocked` is active) until a subsequent write succeeds.
-    fn persist_snapshot(&self, snapshot: &Settings, write_blocked: bool) -> bool {
+    fn persist_latest(&self, write_blocked: bool) -> bool {
         let failed = if write_blocked {
             true
         } else {
             let _io = self.io_lock.lock();
-            persist_to_disk(&self.path, snapshot).is_err()
+            persist_to_disk(&self.path, &self.get()).is_err()
         };
         if let Ok(mut guard) = self.inner.lock() {
             if failed {
@@ -146,7 +145,7 @@ impl SettingsStore {
             }
             (s.clone(), guard.write_blocked)
         };
-        let should_notify = self.persist_snapshot(&clone, write_blocked);
+        let should_notify = self.persist_latest(write_blocked);
         Ok((clone, should_notify))
     }
 
@@ -154,12 +153,12 @@ impl SettingsStore {
         let Some(clean) = normalize_hotkey(raw) else {
             return Ok((false, false));
         };
-        let (clone, write_blocked) = {
+        let write_blocked = {
             let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
             guard.settings.capture_hotkey = clean;
-            (guard.settings.clone(), guard.write_blocked)
+            guard.write_blocked
         };
-        let should_notify = self.persist_snapshot(&clone, write_blocked);
+        let should_notify = self.persist_latest(write_blocked);
         Ok((true, should_notify))
     }
 
@@ -167,12 +166,12 @@ impl SettingsStore {
         let Some(clean) = normalize_hotkey(raw) else {
             return Ok((false, false));
         };
-        let (clone, write_blocked) = {
+        let write_blocked = {
             let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
             guard.settings.clip_hotkey = clean;
-            (guard.settings.clone(), guard.write_blocked)
+            guard.write_blocked
         };
-        let should_notify = self.persist_snapshot(&clone, write_blocked);
+        let should_notify = self.persist_latest(write_blocked);
         Ok((true, should_notify))
     }
 
@@ -180,29 +179,43 @@ impl SettingsStore {
         let Some(clean) = normalize_hotkey(raw) else {
             return Ok((false, false));
         };
-        let (clone, write_blocked) = {
+        let write_blocked = {
             let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
             guard.settings.replay_hotkey = clean;
-            (guard.settings.clone(), guard.write_blocked)
+            guard.write_blocked
         };
-        let should_notify = self.persist_snapshot(&clone, write_blocked);
+        let should_notify = self.persist_latest(write_blocked);
         Ok((true, should_notify))
     }
 
-    /// Updates `capture_root` and `previous_capture_roots` atomically (matching `ipc-shell.ts`).
-    pub fn set_capture_root(
+    /// The persisted settings authorize both paths before SQLite switches to the new
+    /// one. A crash on either side of commit leaves all referenced files readable.
+    pub fn commit_capture_root(
         &self,
         new_root: String,
         previous_roots: Vec<String>,
-    ) -> Result<bool, String> {
-        let (clone, write_blocked) = {
-            let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
-            guard.settings.capture_root = Some(new_root);
-            guard.settings.previous_capture_roots = previous_roots;
-            (guard.settings.clone(), guard.write_blocked)
-        };
-        let should_notify = self.persist_snapshot(&clone, write_blocked);
-        Ok(should_notify)
+        commit: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let _io = self.io_lock.lock().map_err(|e| e.to_string())?;
+        let mut guard = self.inner.lock().map_err(|e| e.to_string())?;
+        if guard.write_blocked || clean_absolute_path(&new_root).as_ref() != Some(&new_root) {
+            return Err("Cannot persist capture root".into());
+        }
+        let mut next = guard.settings.clone();
+        next.capture_root = Some(new_root);
+        next.previous_capture_roots = previous_roots;
+        persist_to_disk(&self.path, &next)?;
+        if let Err(err) = commit() {
+            if let Err(rollback) = persist_to_disk(&self.path, &guard.settings) {
+                // Both locations remain authorized even if the settings rollback failed.
+                guard.settings = next;
+                return Err(format!("{err}; settings rollback: {rollback}"));
+            }
+            return Err(err);
+        }
+        guard.settings = next;
+        guard.persist_failed_notified = false;
+        Ok(())
     }
 }
 
@@ -288,7 +301,7 @@ fn os_default_lang() -> Lang {
     }
 }
 
-fn read_bytes_with_retry(path: &Path) -> std::io::Result<Vec<u8>> {
+pub(super) fn read_bytes_with_retry(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut last_err = None;
     for attempt in 1..=4u64 {
         match std::fs::read(path) {
@@ -318,7 +331,9 @@ fn persist_to_disk(path: &Path, settings: &Settings) -> Result<(), String> {
 
     let mut last_err: Option<std::io::Error> = None;
     for attempt in 1..=5u64 {
-        match std::fs::write(&tmp, &json).and_then(|()| std::fs::rename(&tmp, path)) {
+        match std::fs::write(&tmp, &json)
+            .and_then(|()| std::fs::OpenOptions::new().write(true).open(&tmp)?.sync_all())
+            .and_then(|()| std::fs::rename(&tmp, path)) {
             Ok(()) => return Ok(()),
             Err(err) => {
                 let _ = std::fs::remove_file(&tmp);
@@ -334,11 +349,7 @@ fn persist_to_disk(path: &Path, settings: &Settings) -> Result<(), String> {
         }
     }
 
-    // Only attempt direct-write fallback when the atomic rename itself was blocked by a transient
-    // lock (e.g. antivirus holding the destination path), never on ENOSPC/non-transient errors.
-    if last_err.as_ref().is_some_and(is_transient_io_err) && std::fs::write(path, &json).is_ok() {
-        return Ok(());
-    }
+    // A failed rename must never result in truncating the last good settings.
     Err(format!(
         "Failed to persist settings to {}: {}",
         path.display(),
@@ -442,7 +453,6 @@ pub fn normalize_settings_value(value: &Value) -> Settings {
     let capture_resize = match obj.get("captureResize").and_then(Value::as_str) {
         Some("fhd") => CaptureResize::Fhd,
         Some("hd") => CaptureResize::Hd,
-        Some("screen") => CaptureResize::Screen,
         _ => CaptureResize::Source,
     };
 
@@ -519,9 +529,6 @@ fn parse_previous_roots(val: Option<&Value>) -> Vec<String> {
         if let Some(p) = item.as_str().and_then(clean_absolute_path) {
             if seen.insert(p.clone()) {
                 out.push(p);
-                if out.len() >= MAX_PREVIOUS_ROOTS {
-                    break;
-                }
             }
         }
     }
@@ -552,6 +559,12 @@ fn normalize_hotkey(raw: &str) -> Option<String> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn migrates_unlimited_capture_resolution_to_auto() {
+        let settings = normalize_settings_value(&serde_json::json!({"captureResize": "screen"}));
+        assert_eq!(settings.capture_resize, CaptureResize::Source);
+    }
 
     #[test]
     fn migrates_legacy_thumbnail_sizes_and_clamps_clip_seconds() {

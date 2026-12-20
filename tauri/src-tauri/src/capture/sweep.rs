@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::db::ShioriDb;
-use crate::system::paths::{is_supported_media_ext, normalized_path_key, AppPaths};
+use crate::system::paths::{normalized_path_key, AppPaths};
 use crate::types::ImageQuery;
 
 pub const MIN_AGE: Duration = Duration::from_secs(60 * 60);
@@ -24,6 +24,24 @@ pub fn is_orphan_sweep_due(last_ms: Option<u64>, now_ms: u64, interval_ms: u64) 
     now_ms - prev >= interval_ms
 }
 
+// Only Shiori-generated cache names are disposable. An old Electron
+// profile may have used a folder below thumbnails for its originals.
+pub(crate) fn is_generated_thumbnail(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(stem) = name
+        .strip_suffix("_t.jpg")
+        .or_else(|| name.strip_suffix("_t.png"))
+    else {
+        return false;
+    };
+    let Some((stamp, id)) = stem.strip_prefix("cap_").and_then(|s| s.split_once('_')) else {
+        return false;
+    };
+    stamp.parse::<u64>().is_ok() && uuid::Uuid::parse_str(id).is_ok()
+}
+
 /// Pure selection of orphan thumbnails matching `app/src/main/capture/sweep-orphans.ts` (`selectOrphans`).
 /// Uses `normalized_path_key` so `\\?\` verbatim and standard paths always compare identically.
 pub fn select_orphans(
@@ -39,7 +57,7 @@ pub fn select_orphans(
 
     let mut out = Vec::new();
     for (path, mtime) in candidates {
-        if !is_supported_media_ext(path) {
+        if !is_generated_thumbnail(path) {
             continue;
         }
         if now.duration_since(*mtime).unwrap_or(Duration::ZERO) < min_age {
@@ -52,7 +70,7 @@ pub fn select_orphans(
     out
 }
 
-fn collect_files_recursive(dir: &Path, out: &mut Vec<(PathBuf, SystemTime)>) {
+fn collect_cache_files(dir: &Path, out: &mut Vec<(PathBuf, SystemTime)>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -61,9 +79,7 @@ fn collect_files_recursive(dir: &Path, out: &mut Vec<(PathBuf, SystemTime)>) {
         let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if ft.is_dir() {
-            collect_files_recursive(&path, out);
-        } else if ft.is_file() {
+        if ft.is_file() {
             if let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) {
                 out.push((path, mtime));
             }
@@ -103,8 +119,11 @@ pub fn sweep_orphan_thumbs_if_due(db: &ShioriDb) {
         }
     }
 
+    if db.paths.thumbnails_dir.is_symlink() {
+        return;
+    }
     let mut candidates = Vec::new();
-    collect_files_recursive(&db.paths.thumbnails_dir, &mut candidates);
+    collect_cache_files(&db.paths.thumbnails_dir, &mut candidates);
 
     let orphans = select_orphans(&candidates, &referenced_paths, SystemTime::now(), MIN_AGE);
     let mut removed = 0usize;
@@ -114,7 +133,9 @@ pub fn sweep_orphan_thumbs_if_due(db: &ShioriDb) {
         }
     }
     if removed > 0 {
-        crate::system::diag_log::log_info(&format!("[sweep] removed {removed} orphan thumbnail(s)"));
+        crate::system::diag_log::log_info(&format!(
+            "[sweep] removed {removed} orphan thumbnail(s)"
+        ));
     }
     let _ = std::fs::write(&marker, now_ms.to_string());
 }
@@ -122,6 +143,21 @@ pub fn sweep_orphan_thumbs_if_due(db: &ShioriDb) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_scan_never_descends_into_legacy_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("library");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(
+            nested.join("cap_101_00000000-0000-4000-8000-000000000002_t.jpg"),
+            b"keep",
+        )
+        .unwrap();
+        let mut files = vec![];
+        collect_cache_files(dir.path(), &mut files);
+        assert!(files.is_empty());
+    }
 
     #[test]
     fn sweep_interval_checks_match_electron() {
@@ -140,13 +176,41 @@ mod tests {
         let fresh = now - Duration::from_secs(60);
 
         let candidates = vec![
-            (PathBuf::from(r"\\?\C:\Shiori\thumbs\kept_t.jpg"), old),
-            (PathBuf::from(r"C:\Shiori\thumbs\orphan_t.jpg"), old),
-            (PathBuf::from(r"C:\Shiori\thumbs\fresh_t.jpg"), fresh),
+            (
+                PathBuf::from("cap_101_00000000-0000-4000-8000-000000000002.png"),
+                old,
+            ),
+            (PathBuf::from("cap_new.mp4"), old),
+            (PathBuf::from("holiday_t.jpg"), old),
+            (
+                PathBuf::from(
+                    r"\\?\C:\Shiori\thumbs\cap_100_00000000-0000-4000-8000-000000000001_t.jpg",
+                ),
+                old,
+            ),
+            (
+                PathBuf::from(
+                    r"C:\Shiori\thumbs\cap_101_00000000-0000-4000-8000-000000000002_t.jpg",
+                ),
+                old,
+            ),
+            (
+                PathBuf::from(
+                    r"C:\Shiori\thumbs\cap_102_00000000-0000-4000-8000-000000000003_t.jpg",
+                ),
+                fresh,
+            ),
             (PathBuf::from(r"C:\Shiori\thumbs\memo.txt"), old),
         ];
-        let referenced = vec![PathBuf::from(r"c:/Shiori/thumbs/./kept_t.jpg")];
+        let referenced = vec![PathBuf::from(
+            r"c:/Shiori/thumbs/./cap_100_00000000-0000-4000-8000-000000000001_t.jpg",
+        )];
         let picked = select_orphans(&candidates, &referenced, now, MIN_AGE);
-        assert_eq!(picked, vec![PathBuf::from(r"C:\Shiori\thumbs\orphan_t.jpg")]);
+        assert_eq!(
+            picked,
+            vec![PathBuf::from(
+                r"C:\Shiori\thumbs\cap_101_00000000-0000-4000-8000-000000000002_t.jpg"
+            )]
+        );
     }
 }

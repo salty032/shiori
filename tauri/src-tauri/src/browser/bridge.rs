@@ -7,7 +7,8 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::browser::extension_updater::compare_versions;
 use crate::browser::ws_server::{
-    AppToExtensionMessage, ExtensionMessage, TimecodeMessage, VideoRect, VideoSize, WsHub,
+    AppToExtensionMessage, ExtensionMessage, TabSource, TimecodeMessage, VideoRect, VideoSize,
+    WsHub,
 };
 use crate::commands::AppState;
 use crate::system::window::emit_or_queue_notice;
@@ -31,6 +32,7 @@ pub struct BrowserWindowRect {
 
 #[derive(Debug, Clone)]
 pub struct CaptureTimecode {
+    pub source: TabSource,
     pub title: String,
     pub current_time: Option<f64>,
     pub url: Option<String>,
@@ -50,7 +52,8 @@ pub struct ExtensionTimecodeEvent {
 struct ExtensionStateInner {
     last_timecode: Option<CaptureTimecode>,
     last_timecode_at: Option<Instant>,
-    last_focused_at: Option<Instant>,
+    last_status: Option<ExtensionTimecodeEvent>,
+    last_indicator_at: Option<Instant>,
     browser_window: Option<BrowserWindowRect>,
     video_rect: Option<VideoRect>,
     browser_fullscreen: bool,
@@ -61,6 +64,92 @@ struct ExtensionStateInner {
     reload_requested_at: Option<Instant>,
     reload_notified: bool,
     last_extension_version: Option<String>,
+}
+
+impl ExtensionStateInner {
+    fn hide_target(&mut self, hidden: TabSource) -> bool {
+        if !self.last_timecode.as_ref().is_some_and(|tc| hidden.covers(tc.source)) {
+            return false;
+        }
+        self.last_timecode = None;
+        self.last_timecode_at = None;
+        self.browser_window = None;
+        self.video_rect = None;
+        self.last_playing = None;
+        self.last_frame_dur_ms = None;
+        true
+    }
+
+    fn accepts(&self, msg: &TimecodeMessage, now: Instant) -> bool {
+        if msg.focused
+            || self.last_timecode_at.is_none_or(|t| {
+                now.saturating_duration_since(t)
+                    > Duration::from_millis(FOCUSED_PREFERENCE_WINDOW_MS)
+            })
+        {
+            return true;
+        }
+        // Keep the selected player fresh even while a different app has focus.
+        // Older extensions only identify a page by its URL and browser window.
+        self.last_timecode.as_ref().is_some_and(|prev| {
+            prev.source == msg.source
+                && (msg.source.tab.is_some()
+                    || (prev.url == msg.url
+                        && self
+                            .browser_window
+                            .is_some_and(|w| w.left == msg.window_left && w.top == msg.window_top)))
+        })
+    }
+
+    fn update_target(&mut self, msg: &TimecodeMessage, now: Instant, disconnected: bool) -> bool {
+        if self.suppress_target_updates {
+            return false;
+        }
+        if !disconnected && !self.accepts(msg, now) {
+            return false;
+        }
+        self.last_timecode = Some(CaptureTimecode {
+            source: msg.source,
+            title: msg.title.clone(),
+            current_time: msg.current_time,
+            url: msg.url.clone(),
+            video_size: msg.video_size,
+        });
+        self.last_timecode_at = Some(now);
+
+        self.browser_window = Some(BrowserWindowRect {
+            left: msg.window_left,
+            top: msg.window_top,
+            width: msg.window_width,
+            height: msg.window_height,
+            inner_width: msg.inner_width,
+            inner_height: msg.inner_height,
+        });
+        self.video_rect = msg.video_rect;
+        self.browser_fullscreen = msg.fullscreen;
+        self.last_playing = msg.playing;
+        self.last_frame_dur_ms = msg.frame_dur_ms;
+        true
+    }
+
+    // A heartbeat updates the connection indicator only. It must never revive
+    // a stale capture target or change the playback timeline.
+    fn heartbeat(&mut self, now: Instant) -> Option<ExtensionTimecodeEvent> {
+        // Many open tabs can all ping at once. Limit renderer updates.
+        if self
+            .last_indicator_at
+            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(4))
+        {
+            return None;
+        }
+        self.last_indicator_at = Some(now);
+        Some(self.last_status.clone().unwrap_or(ExtensionTimecodeEvent {
+            title: String::new(),
+            current_time: None,
+            url: None,
+            version_mismatch: false,
+        }))
+    }
 }
 
 #[derive(Clone)]
@@ -93,8 +182,29 @@ impl ExtensionBridge {
                     Ok(ExtensionMessage::Timecode(tc)) => {
                         bridge.handle_timecode(&app, tc);
                     }
+                    Ok(ExtensionMessage::TabHidden(source)) => {
+                        let removed = bridge.inner.lock().is_ok_and(|mut g| g.hide_target(source));
+                        if removed {
+                            if let Some(state) = app.try_state::<AppState>() {
+                                state.recorder.stop_if_active();
+                                state.replay.stop_active(&bridge);
+                            }
+                        }
+                    }
+                    Ok(ExtensionMessage::Ping) => {
+                        let status = bridge
+                            .inner
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.heartbeat(Instant::now()));
+                        if let Some(status) = status {
+                            let _ = app.emit("shiori://extension-timecode", status);
+                        }
+                    }
                     Ok(ExtensionMessage::PlayerUiMissing { host }) => {
-                        crate::system::diag_log::log_info(&format!("[ext-diag] player UI missing on host: {host}"));
+                        crate::system::diag_log::log_info(&format!(
+                            "[ext-diag] player UI missing on host: {host}"
+                        ));
                     }
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -106,6 +216,7 @@ impl ExtensionBridge {
 
     fn handle_timecode(&self, app: &AppHandle, msg: TimecodeMessage) {
         let now = Instant::now();
+        let mut selected = false;
         let mut should_reload = false;
         let mut fallback_notify: Option<(String, String)> = None;
         let version_mismatch = match (self.bundled_version.as_deref(), msg.version.as_deref()) {
@@ -123,39 +234,10 @@ impl ExtensionBridge {
             if let Some(ref ver) = msg.version {
                 guard.last_extension_version = Some(ver.clone());
             }
-            if msg.focused {
-                guard.last_focused_at = Some(now);
-            }
-            let accept = msg.focused
-                || guard
-                    .last_focused_at
-                    .map(|t| now.duration_since(t) > Duration::from_millis(FOCUSED_PREFERENCE_WINDOW_MS))
-                    .unwrap_or(true);
-
-            if accept {
-                guard.last_timecode = Some(CaptureTimecode {
-                    title: msg.title.clone(),
-                    current_time: msg.current_time,
-                    url: msg.url.clone(),
-                    video_size: msg.video_size,
-                });
-                guard.last_timecode_at = Some(now);
-
-                if !guard.suppress_target_updates {
-                    guard.browser_window = Some(BrowserWindowRect {
-                        left: msg.window_left,
-                        top: msg.window_top,
-                        width: msg.window_width,
-                        height: msg.window_height,
-                        inner_width: msg.inner_width,
-                        inner_height: msg.inner_height,
-                    });
-                    guard.video_rect = msg.video_rect;
-                    guard.browser_fullscreen = msg.fullscreen;
-                    guard.last_playing = msg.playing;
-                    guard.last_frame_dur_ms = msg.frame_dur_ms;
-                }
-            }
+            let disconnected = guard.last_timecode.as_ref().is_some_and(|prev| {
+                prev.source.client != msg.source.client && !self.hub.has_client(prev.source.client)
+            });
+            selected = guard.update_target(&msg, now, disconnected);
 
             if version_mismatch && !is_busy && !guard.suppress_target_updates {
                 if let (Some(running), Some(bundled)) =
@@ -178,6 +260,11 @@ impl ExtensionBridge {
             }
         }
 
+        if selected {
+            if let Some(state) = app.try_state::<AppState>() {
+                state.replay.on_target_timecode(&msg);
+            }
+        }
         if should_reload {
             self.hub.broadcast(&AppToExtensionMessage::ReloadExtension);
         } else if let Some((from_v, to_v)) = fallback_notify {
@@ -202,6 +289,10 @@ impl ExtensionBridge {
             url: msg.url,
             version_mismatch,
         };
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.last_status = Some(payload.clone());
+            guard.last_indicator_at = Some(now);
+        }
         let _ = app.emit("shiori://extension-timecode", payload);
     }
 
@@ -252,6 +343,7 @@ impl ExtensionBridge {
                 return;
             }
             guard.last_timecode = Some(CaptureTimecode {
+                source: msg.source,
                 title: msg.title.clone(),
                 current_time: msg.current_time,
                 url: msg.url.clone(),
@@ -350,7 +442,8 @@ impl ExtensionBridge {
         let app_clone = app.clone();
         let lvl = level.to_string();
         tauri::async_runtime::spawn(async move {
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(NOTICE_SHOWN_TIMEOUT_MS);
+            let deadline =
+                tokio::time::Instant::now() + Duration::from_millis(NOTICE_SHOWN_TIMEOUT_MS);
             loop {
                 match tokio::time::timeout_at(deadline, rx.recv()).await {
                     Ok(Ok(ExtensionMessage::NoticeShown { request_id }))
@@ -420,6 +513,12 @@ impl ExtensionBridge {
             };
 
             match tokio::time::timeout_at(next_deadline, rx.recv()).await {
+                Ok(Ok(ExtensionMessage::TabHidden(hidden))) => {
+                    if fallback.as_ref().is_some_and(|tc| hidden.covers(tc.source)) {
+                        fallback = None;
+                        grace_deadline = None;
+                    }
+                }
                 Ok(Ok(ExtensionMessage::Timecode(tc))) => {
                     if tc.request_id.as_deref() != Some(request_id.as_str()) {
                         continue;
@@ -440,5 +539,120 @@ impl ExtensionBridge {
                 Err(_) => return fallback,
             }
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::browser::ws_server::parse_extension_message;
+
+    fn message(tab: u64) -> TimecodeMessage {
+        let raw = serde_json::json!({
+            "type":"timecode", "tabId":tab, "title":"Video", "currentTime":1.0,
+            "url":"https://example.com/a", "playing":true,
+            "windowLeft":0, "windowTop":0, "windowWidth":1280, "windowHeight":800,
+            "innerWidth":1280, "innerHeight":720, "devicePixelRatio":1,
+            "videoRect":{"left":0,"top":0,"width":1280,"height":720}
+        });
+        let Some(ExtensionMessage::Timecode(tc)) = parse_extension_message(&raw.to_string()) else {
+            panic!("invalid test timecode")
+        };
+        tc
+    }
+
+    pub(crate) fn alternating_tabs() -> Vec<(u64, TimecodeMessage)> {
+        let mut state = ExtensionStateInner::default();
+        let now = Instant::now();
+        let mut accepted = Vec::new();
+        for (t, tab) in [(0, 1), (4, 2), (5, 1), (9, 2), (10, 1), (14, 2)] {
+            let mut msg = message(tab);
+            msg.focused = t == 0;
+            if tab == 2 {
+                msg.url = Some("https://example.com/b".into());
+            }
+            if state.update_target(&msg, now + Duration::from_secs(t), false) {
+                accepted.push((t, msg));
+            }
+        }
+        accepted
+    }
+
+    #[test]
+    fn switching_apps_keeps_the_selected_tab_fresh_and_focus_can_move() {
+        let mut state = ExtensionStateInner::default();
+        let now = Instant::now();
+        let mut a = message(1);
+        let mut b = message(2);
+        a.focused = true;
+        assert!(state.update_target(&a, now, false));
+        a.focused = false;
+        for i in 1..=8 {
+            let at = now + Duration::from_secs(i * 5);
+            assert!(!state.update_target(&b, at, false));
+            assert!(state.update_target(&a, at, false));
+            assert_eq!(state.last_timecode_at, Some(at));
+        }
+        let at = now + Duration::from_secs(41);
+        b.focused = true;
+        assert!(state.update_target(&b, at, false));
+        assert!(!state.update_target(&a, at, false));
+        b.focused = false;
+        b.source.client += 1;
+        assert!(!state.update_target(&b, at, false));
+        assert!(state.update_target(&b, at, true));
+    }
+
+    #[test]
+    fn hidden_target_cannot_be_reused_by_replay_or_manual_recording() {
+        let mut state = ExtensionStateInner::default();
+        let tc = message(4);
+        state.update_target(&tc, Instant::now(), false);
+        state.suppress_target_updates = true;
+        let mut other = message(5);
+        other.focused = true;
+        assert!(!state.update_target(&other, Instant::now(), false));
+        assert!(!state.hide_target(other.source));
+        assert!(state.hide_target(tc.source));
+        assert!(state.last_timecode.is_none() && state.video_rect.is_none());
+        assert!(state.browser_window.is_none() && state.last_timecode_at.is_none());
+    }
+
+    #[test]
+    fn legacy_tabs_use_url_and_window_and_expire() {
+        let now = Instant::now();
+        let mut state = ExtensionStateInner::default();
+        let mut tc = message(1);
+        tc.source.tab = None;
+        assert!(state.update_target(&tc, now, false));
+        assert!(state.update_target(&tc, now + Duration::from_secs(5), false));
+        tc.window_left += 100.0;
+        assert!(!state.update_target(&tc, now + Duration::from_secs(10), false));
+        tc.window_left = 0.0;
+        tc.url = Some("https://example.com/b".into());
+        assert!(!state.update_target(&tc, now + Duration::from_secs(10), false));
+        assert!(state.update_target(&tc, now + Duration::from_secs(36), false));
+    }
+
+    #[test]
+    fn paused_heartbeat_preserves_reload_warning_without_refreshing_target() {
+        let mut state = ExtensionStateInner::default();
+        let now = Instant::now();
+        let mut tc = message(1);
+        tc.playing = Some(false);
+        state.update_target(&tc, now, false);
+        state.last_status = Some(ExtensionTimecodeEvent {
+            title: tc.title,
+            current_time: tc.current_time,
+            url: tc.url,
+            version_mismatch: true,
+        });
+        for t in [5, 10, 15, 20, 25, 30] {
+            let at = now + Duration::from_secs(t);
+            assert!(state.heartbeat(at).unwrap().version_mismatch);
+            assert!(state.heartbeat(at).is_none());
+        }
+        assert_eq!(state.last_timecode_at, Some(now));
+        assert_eq!(state.last_playing, Some(false));
     }
 }

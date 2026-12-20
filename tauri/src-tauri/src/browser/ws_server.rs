@@ -53,8 +53,22 @@ pub struct VideoSize {
     pub height: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TabSource {
+    pub client: u64,
+    pub tab: Option<u64>,
+}
+
+impl TabSource {
+    // A disconnected browser invalidates all its tabs.
+    pub fn covers(self, other: Self) -> bool {
+        self.client == other.client && (self.tab.is_none() || self.tab == other.tab)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TimecodeMessage {
+    pub source: TabSource,
     pub current_time: Option<f64>,
     pub title: String,
     pub url: Option<String>,
@@ -78,8 +92,10 @@ pub struct TimecodeMessage {
 #[derive(Debug, Clone)]
 pub enum ExtensionMessage {
     Timecode(TimecodeMessage),
+    TabHidden(TabSource),
     Ping,
     Frame {
+        source: TabSource,
         media_time: f64,
         display_at: f64,
         presented_frames: Option<f64>,
@@ -221,6 +237,10 @@ impl WsHub {
         } else {
             Some(p)
         }
+    }
+
+    pub fn has_client(&self, id: u64) -> bool {
+        self.clients.lock().is_ok_and(|clients| clients.contains_key(&id))
     }
 
     pub fn has_clients(&self) -> bool {
@@ -399,7 +419,7 @@ async fn handle_connection(mut stream: TcpStream, hub: WsHub) {
     while let Some(Ok(msg)) = ws_source.next().await {
         match msg {
             Message::Text(text) => {
-                if let Some(parsed) = parse_extension_message(text.as_str()) {
+                if let Some(parsed) = parse_client_message(text.as_str(), client_id) {
                     let _ = hub.incoming_tx.send(parsed);
                 }
             }
@@ -411,6 +431,7 @@ async fn handle_connection(mut stream: TcpStream, hub: WsHub) {
     if let Ok(mut map) = hub.clients.lock() {
         map.remove(&client_id);
     }
+    let _ = hub.incoming_tx.send(ExtensionMessage::TabHidden(TabSource { client: client_id, tab: None }));
     writer.abort();
 }
 
@@ -524,15 +545,22 @@ fn safe_video_size(val: Option<&Value>) -> Option<VideoSize> {
     Some(VideoSize { width, height })
 }
 
+#[cfg(test)]
 pub fn parse_extension_message(raw: &str) -> Option<ExtensionMessage> {
+    parse_client_message(raw, 0)
+}
+
+fn parse_client_message(raw: &str, client: u64) -> Option<ExtensionMessage> {
     if raw.len() > MAX_WS_PAYLOAD_BYTES {
         return None;
     }
     let val: Value = serde_json::from_str(raw).ok()?;
     let obj = val.as_object()?;
     let kind = obj.get("type")?.as_str()?;
+    let source = TabSource { client, tab: obj.get("tabId").and_then(Value::as_u64) };
 
     match kind {
+        "tab-hidden" if source.tab.is_some() => Some(ExtensionMessage::TabHidden(source)),
         "ping" => Some(ExtensionMessage::Ping),
         "frame-gap" => Some(ExtensionMessage::FrameGap),
         "player-ui-missing" => {
@@ -591,6 +619,7 @@ pub fn parse_extension_message(raw: &str) -> Option<ExtensionMessage> {
                 .filter(|s| is_valid_base64_thumb(s))
                 .map(str::to_string);
             Some(ExtensionMessage::Frame {
+                source,
                 media_time,
                 display_at,
                 presented_frames,
@@ -636,6 +665,7 @@ pub fn parse_extension_message(raw: &str) -> Option<ExtensionMessage> {
                 .map(|s| s.chars().take(MAX_VERSION_LENGTH).collect::<String>());
 
             Some(ExtensionMessage::Timecode(TimecodeMessage {
+                source,
                 current_time,
                 title,
                 url: safe_url(obj.get("url")),
@@ -687,6 +717,16 @@ mod tests {
             Some("https://evil.example"),
             &allow
         ));
+    }
+
+    #[test]
+    fn frames_are_scoped_to_browser_connection_and_tab() {
+        let raw = r#"{"type":"frame","tabId":42,"displayAt":123456,"mediaTime":1}"#;
+        for client in [1, 2] {
+            let Some(ExtensionMessage::Frame { source, .. }) = parse_client_message(raw, client)
+                else { panic!("invalid frame") };
+            assert_eq!(source, TabSource { client, tab: Some(42) });
+        }
     }
 
     #[test]

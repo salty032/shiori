@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
-import { cleanup, render, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { installMockApi } from './demo/mockApi'
 import { useImageStore } from './stores/imageStore'
 import { useFilterStore } from './stores/filterStore'
 import App from './App'
+import { t } from './i18n'
 
 vi.mock('./demoMode', () => ({ isDemoMode: () => false, markDemoMode: () => {} }))
 vi.mock('./components/SetupGuideModal', () => ({ default: () => <div data-testid="setup-guide" /> }))
@@ -25,6 +26,15 @@ describe('初回案内の表示条件', () => {
   it('取得が成功してライブラリが空と確定したときだけ開く', async () => {
     const ui = render(<App />)
     await waitFor(() => expect(ui.queryByTestId('setup-guide')).not.toBeNull())
+  })
+
+  it('更新後は保存された案内履歴がなく一覧が空でも手動で開くまで表示しない', async () => {
+    const ui = render(<App firstRun={false} />)
+    const start = await ui.findByText(t('onboarding.startSetup'))
+    expect(useImageStore.getState().gridTotalCount).toBe(0)
+    expect(ui.queryByTestId('setup-guide')).toBeNull()
+    fireEvent.click(start)
+    expect(ui.getByTestId('setup-guide')).toBeTruthy()
   })
 
   it('一覧取得が失敗した場合は、件数が0でも開かない', async () => {

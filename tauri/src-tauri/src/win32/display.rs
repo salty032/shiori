@@ -339,7 +339,7 @@ pub fn video_coverage(
                 height: rect.bottom - rect.top,
             },
         );
-        if !same_rect(root_dip, browser, MATCH_TOLERANCE_DIP) {
+        if !same_rect(root_dip, browser, MATCH_TOLERANCE_DIP) || browser_pid(root).is_none() {
             covered_count += 1;
         }
     }
@@ -371,6 +371,34 @@ pub fn is_video_covered(
     video_coverage(displays, video, browser).map(|c| c != VideoCoverage::Clear)
 }
 
+fn browser_executable(name: &str) -> bool {
+    matches!(name.to_ascii_lowercase().as_str(),
+        "chrome.exe" | "msedge.exe" | "firefox.exe" | "brave.exe" | "vivaldi.exe"
+        | "opera.exe" | "chromium.exe" | "waterfox.exe" | "librewolf.exe" | "zen.exe")
+}
+
+#[cfg(windows)]
+fn browser_pid(hwnd: windows::Win32::Foundation::HWND) -> Option<u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut path = [0u16; 1024];
+        let mut len = path.len() as u32;
+        let result = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32,
+            windows_core::PWSTR(path.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(process);
+        result.ok()?;
+        let path = String::from_utf16_lossy(&path[..len as usize]);
+        browser_executable(std::path::Path::new(&path).file_name()?.to_str()?).then_some(pid)
+    }
+}
+
 #[cfg(windows)]
 fn inspect_browser_hwnd(
     hwnd: windows::Win32::Foundation::HWND,
@@ -381,20 +409,13 @@ fn inspect_browser_hwnd(
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        GetWindowRect, IsIconic, IsWindowVisible,
     };
 
     if hwnd.0.is_null() {
         return None;
     }
     if !unsafe { IsWindowVisible(hwnd).as_bool() } || unsafe { IsIconic(hwnd).as_bool() } {
-        return None;
-    }
-    let mut pid: u32 = 0;
-    unsafe {
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    }
-    if pid == 0 || pid == self_pid {
         return None;
     }
     let mut rect = RECT::default();
@@ -414,6 +435,7 @@ fn inspect_browser_hwnd(
     if !same_rect(root_dip, browser, MATCH_TOLERANCE_DIP) {
         return None;
     }
+    let pid = browser_pid(hwnd).filter(|pid| *pid != self_pid)?;
 
     let mut ext = RECT::default();
     let extended_bounds = if unsafe {
@@ -626,6 +648,16 @@ pub fn capture_display_gdi(_rect: PhysicalRect) -> Result<CapturedBitmap, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_size_desktop_apps_are_not_browser_targets() {
+        for name in ["chrome.exe", "msedge.exe", "Firefox.EXE", "brave.exe", "vivaldi.exe"] {
+            assert!(browser_executable(name));
+        }
+        for name in ["CLIPStudioPaint.exe", "msedgewebview2.exe", "Discord.exe", "notchrome.exe"] {
+            assert!(!browser_executable(name));
+        }
+    }
 
     #[test]
     fn occlusion_points_cover_center_and_inset_corners() {

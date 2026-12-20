@@ -14,7 +14,7 @@ const { FakePrefetcher, created } = vi.hoisted(() => {
     gets: number[] = []
     pending = new Map<number, Pending>()
     constructor(public src: string, public targetOf: (row: number) => number) { created.push(this) }
-    want(): void {}
+    want = vi.fn((_rows: number[]) => {})
     get(row: number): Promise<unknown> {
       this.gets.push(row)
       let p = this.pending.get(row)
@@ -39,11 +39,15 @@ import { useFramePlay } from './useFramePlay'
 
 const flush = (ms = 0): Promise<void> => new Promise((r) => setTimeout(r, ms))
 
-function setup(opts: { frames: ClipFrames | null; start: number; peek?: (cur: number) => number; duration?: number; loop?: boolean }) {
+function setup(opts: { frames: ClipFrames | null; start: number; peek?: (cur: number) => number; duration?: number; loop?: boolean; size?: [number, number] }) {
   let cur = opts.start
   const video = document.createElement('video')
   Object.defineProperty(video, 'duration', { get: () => opts.duration ?? 10 })
   Object.defineProperty(video, 'seeking', { get: () => false })
+  if (opts.size) {
+    Object.defineProperty(video, 'videoWidth', { value: opts.size[0] })
+    Object.defineProperty(video, 'videoHeight', { value: opts.size[1] })
+  }
   video.pause = () => {}
   const canvas = document.createElement('canvas')
   const moveFrames = vi.fn(() => { cur = (opts.peek ?? ((c: number) => c + 1))(cur) })
@@ -78,6 +82,12 @@ afterEach(() => {
 })
 
 describe('useFramePlay（コマ再生の先読み）', () => {
+  it('8K のコマ再生は次の 1 枚だけを先読みする', async () => {
+    setup({ frames: frames4, start: 0, size: [7680, 4320] })
+    await flush()
+    expect(created[0].want).toHaveBeenCalledWith([1])
+  })
+
   it('次に出す行は peekNextRow で決め、その行の絵ができるまで番号を進めない', async () => {
     const { moveFrames, canvas } = setup({ frames: frames4, start: 0 })
     await flush()

@@ -80,7 +80,7 @@ export type VideoExportFormat = 'original' | 'h264'
 // ので、これを既定にできる。4K 配信なら 2160 のまま残る。
 // 代償：映像に焼かれていない字幕（ページ側が描く字幕）は画面の細かさで写っているため、
 // そこだけは甘くなる。画面からは気づけない。
-export type CaptureResize = 'source' | 'fhd' | 'hd' | 'screen'
+export type CaptureResize = 'source' | 'fhd' | 'hd'
 
 export type Settings = {
   thumbnailSize: number
@@ -109,7 +109,7 @@ export type Settings = {
   // あちらは別の PC の Shiori へ読み込ませるためのもので、変換すると元と一致しなくなる。
   videoExportFormat: VideoExportFormat
   // 静止画を保存するときの大きさの上限。既定は 'source'（引き伸ばしぶんを保存しない）。
-  // 'fhd'/'hd' を選んだときだけ本物の細かさが落ちる。'screen' は画面のまま（従来の動き）。
+  // 'fhd'/'hd' を選んだときだけ本物の細かさが落ちる。
   // 録画クリップには効かない——あちらはコマ送りで数える元なので絵を作り直さない。
   captureResize: CaptureResize
   // 撮ったものを置く場所。null は既定（userData/captures）。静止画も録画も同じ場所に入る。

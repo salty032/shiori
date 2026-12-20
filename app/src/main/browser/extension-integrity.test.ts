@@ -112,11 +112,12 @@ describe('manifest.json が指す先が実在するか', () => {
 // 一度その版で配ると、同じ版で中身だけ直しても届かない（版を1つ捨てるしかない）。
 // アプリ側は画面もインストーラ名も新しくなるので、取り違えに気づく手がかりが無い。
 describe('拡張とアプリの版', () => {
-  it('extension/manifest.json の version が package.json と一致する', () => {
+  it('extension/manifest.json の version が Tauri のリリース版番号と一致する', () => {
+    // check-release-version.mjs と同様、拡張ではプレリリース接尾辞を除く。
     const appVersion = (JSON.parse(
-      readFileSync(join(__dirname, '../../../package.json'), 'utf-8')
+      readFileSync(join(__dirname, '../../../../tauri/src-tauri/tauri.conf.json'), 'utf-8')
     ) as { version: string }).version
     const extVersion = (JSON.parse(manifestJson) as { version?: string }).version
-    expect(extVersion).toBe(appVersion)
+    expect(extVersion).toBe(appVersion.split('-')[0])
   })
 })

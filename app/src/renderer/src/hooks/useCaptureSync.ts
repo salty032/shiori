@@ -91,7 +91,22 @@ export function useCaptureSync(opts: CaptureSyncOptions): void {
       }
       scheduleFlush()
     })
+    // OCR may finish after the import refresh. Coalesce bursts without delaying that refresh.
+    let ocrTimer: ReturnType<typeof setTimeout> | null = null
+    const stopOcr = window.api.onImportOcrIndexed?.(() => {
+      if (ocrTimer || !useFilterStore.getState().committedSearch.trim()) return
+      ocrTimer = setTimeout(() => {
+        ocrTimer = null
+        if (!useFilterStore.getState().committedSearch.trim()) return
+        const { showToast, timelineActive } = ref.current
+        const store = useImageStore.getState()
+        store.reloadGrid(showToast)
+        if (timelineActive) store.reloadTimeline(showToast)
+      }, CAPTURE_SYNC_DEBOUNCE_MS)
+    })
     return () => {
+      stopOcr?.()
+      if (ocrTimer) clearTimeout(ocrTimer)
       unsubscribe()
       if (flushTimer) clearTimeout(flushTimer)
     }

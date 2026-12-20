@@ -27,6 +27,13 @@ use crate::video::recorder::verify_clip_frames;
 /// Matches `app/src/shared/constants.ts` (`MIN_TRIM_SECONDS = 0.1`).
 const MIN_TRIM_SECONDS: f64 = 0.1;
 
+fn copy_without_audio(remove_audio: bool, whole_clip: Option<bool>, start: f64, end: f64, duration: Option<f64>) -> bool {
+    // Only older callers need timestamp-based inference.
+    remove_audio && whole_clip.unwrap_or_else(|| {
+        start == 0.0 && duration.is_some_and(|d| end >= d - 0.01)
+    })
+}
+
 #[derive(Clone, Default)]
 pub struct TrimCoordinator {
     trimming_ids: Arc<Mutex<HashSet<i64>>>,
@@ -87,6 +94,7 @@ impl TrimCoordinator {
         in_sec: f64,
         out_sec: f64,
         remove_audio: bool,
+        whole_clip: Option<bool>,
     ) -> TrimVideoResult {
         if image_id <= 0 {
             return trim_failed("invalid_id");
@@ -150,6 +158,12 @@ impl TrimCoordinator {
             .ok()
             .flatten(),
         };
+        let copy_video = copy_without_audio(remove_audio, whole_clip, in_sec, out_sec, duration);
+        let (in_sec, out_sec) = if copy_video {
+            (0.0, duration.unwrap_or(out_sec))
+        } else {
+            (in_sec, out_sec)
+        };
         if let Some(d) = duration {
             if out_sec > d + 0.1 {
                 return trim_failed("invalid_out");
@@ -164,16 +178,12 @@ impl TrimCoordinator {
             Ok(d) => d,
             Err(err) => return trim_failed(&err.chars().take(200).collect::<String>()),
         };
-        let whole_clip = in_sec <= 0.0
-            && duration
-                .map(|d| out_sec >= d - 0.01)
-                .unwrap_or(false);
         let src_is_mp4 = real_path
             .extension()
             .and_then(|s| s.to_str())
             .map(|s| s.eq_ignore_ascii_case("mp4"))
             .unwrap_or(false);
-        let out_ext = if remove_audio && whole_clip {
+        let out_ext = if copy_video {
             if src_is_mp4 { ".mp4" } else { ".webm" }
         } else if detect_recording_encoder(&ffmpeg_path).is_mp4() {
             ".mp4"
@@ -196,6 +206,7 @@ impl TrimCoordinator {
                 in_sec,
                 out_sec,
                 remove_audio,
+                copy_video,
                 move |ratio| {
                     let pct = (ratio * 100.0).floor() as i32;
                     if pct == last_percent {
@@ -309,6 +320,11 @@ impl TrimCoordinator {
                 let rp_pts = real_path.clone();
                 let out_pts = webm_out.clone();
                 let sliced = tauri::async_runtime::spawn_blocking(move || {
+                    // Stream copy preserves the frame indices even when removing
+                    // Opus changes the first packet timestamp.
+                    if copy_video {
+                        return table;
+                    }
                     let orig_pts = get_video_frame_pts(&ff_pts, &rp_pts);
                     let trimmed_pts = get_video_frame_pts(&ff_pts, &out_pts);
                     slice_frame_table(&table, &orig_pts, &trimmed_pts, in_sec)
@@ -341,5 +357,51 @@ impl TrimCoordinator {
             new_id: Some(JsInt(new_id)),
             error: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::video::ffmpeg::{ffmpeg_command, get_video_meta};
+
+    #[test]
+    fn explicit_range_wins_over_timestamp_rounding() {
+        assert!(!copy_without_audio(true, Some(false), 0.0, 1.995, Some(2.0)));
+        assert!(!copy_without_audio(false, Some(true), 0.0, 2.0, Some(2.0)));
+        assert!(copy_without_audio(true, None, 0.0, 2.0, Some(2.0)));
+    }
+
+    #[test]
+    fn mute_whole_vp8_opus_preserves_all_video_packets() {
+        let ff = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/resources/ffmpeg.exe");
+        if !ff.is_file() { return; }
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("clip.webm");
+        let dst = tmp.path().join("muted.webm");
+        assert!(ffmpeg_command(&ff).args([
+            "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=24:duration=2",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:v", "libvpx", "-c:a", "libopus",
+        ]).arg(&src).status().unwrap().success());
+        let pts = get_video_frame_pts(&ff, &src);
+        assert!(pts[0] > 0.0);
+        let end = pts.last().unwrap() + 1.0 / 24.0;
+        let copy = copy_without_audio(true, Some(true), pts[0], end, get_video_duration(&ff, &src));
+        trim_webm(&ff, &src, &dst, pts[0], end, true, copy, |_| {}).unwrap();
+        assert_eq!(get_video_meta(&ff, &dst).unwrap().codec.as_deref(), Some("vp8"));
+        let packets = |path: &std::path::Path| {
+            let result = ffmpeg_command(&ff).args(["-v", "error", "-i"]).arg(path)
+                .args(["-map", "0", "-c", "copy", "-f", "framecrc", "-"]).output().unwrap();
+            assert!(result.status.success());
+            String::from_utf8(result.stdout).unwrap().lines()
+                .filter(|l| !l.starts_with('#'))
+                .map(|l| (l.starts_with("0,"), l.split(',').nth(5).unwrap().to_owned()))
+                .collect::<Vec<_>>()
+        };
+        let mut input = packets(&src);
+        assert!(input.iter().any(|(video, _)| !video));
+        input.retain(|(video, _)| *video);
+        assert_eq!(input.len(), 48);
+        assert_eq!(packets(&dst), input);
     }
 }

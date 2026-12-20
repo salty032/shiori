@@ -194,6 +194,9 @@ function makeRow(overrides: Partial<ImageRow>): ImageRow {
 }
 
 describe('thumbSrc', () => {
+  it('修復後は以前サムネがなかった画像も新しい URL で取得する', () => {
+    expect(thumbSrc(makeRow({ thumb_path: null }), 1)).toBe('capfile://img?id=1&kind=thumb&rev=1')
+  })
   it('thumb_path があれば kind=thumb', () => {
     expect(thumbSrc(makeRow({ thumb_path: '/t.jpg' }))).toBe('capfile://img?id=1&kind=thumb')
   })

@@ -207,7 +207,11 @@ export function mediaUrl(id: number, kind: 'media' | 'thumb' = 'media'): string 
 
 // サムネ表示用 URL。thumb_path があれば軽量サムネ、なければ原本を指す
 // （capfile プロトコル側で kind=thumb は thumb_path ?? filepath にフォールバックする）。
-export function thumbSrc(img: ImageRow): string {
+export function thumbSrc(img: ImageRow, revision = 0): string {
+  if (revision > 0) {
+    const url = mediaUrl(img.id, 'thumb')
+    return url + (url.includes('?') ? '&' : '?') + 'rev=' + revision
+  }
   return mediaUrl(img.id, img.thumb_path ? 'thumb' : 'media')
 }
 

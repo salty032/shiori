@@ -27,7 +27,7 @@ beforeEach(() => {
     return el
   }) as typeof document.createElement)
   vi.stubGlobal('createImageBitmap', vi.fn(async (v: HTMLVideoElement) => {
-    const b: FakeBitmap = { at: v.currentTime, closed: false, close() { this.closed = true } }
+    const b = { width: 1920, height: 1080, at: v.currentTime, closed: false, close() { this.closed = true } }
     bitmaps.push(b)
     return b
   }))
@@ -91,6 +91,20 @@ describe('FramePrefetcher', () => {
     expect(made.closed).toBe(true)
   })
 
+  it('実寸が想定を超えたら上限を超える絵を解放し、通常の再生へ戻す', async () => {
+    const pre = new FramePrefetcher('clip.webm', targetOf)
+    const close = vi.fn()
+    vi.mocked(createImageBitmap).mockImplementation(async () =>
+      ({ width: 7680, height: 4320, close }) as unknown as ImageBitmap)
+    expect(await pre.get(0)).not.toBeNull()
+    expect(await pre.get(1)).toBeNull()
+    expect(close).toHaveBeenCalledTimes(1)
+    expect(pre.peek(1)).toBeNull()
+    pre.want([1])
+    expect(await pre.get(1)).not.toBeNull()
+    pre.dispose()
+  })
+
   it('peek はキャッシュ済みの絵を同期で返し、未作成なら null', async () => {
     const pre = new FramePrefetcher('clip.webm', targetOf)
     expect(pre.peek(2)).toBeNull()
@@ -110,6 +124,43 @@ describe('FramePrefetcher', () => {
     const cached = pre.peek(5) as unknown as FakeBitmap | null
     expect(cached).not.toBeNull()
     expect(cached!.at).toBeCloseTo(0.55, 9)
+    pre.dispose()
+  })
+
+  it('表示中の絵の取り込みが失敗したら全員の待ちを解除し、同じ行を再取得できる', async () => {
+    const pre = new FramePrefetcher('clip.webm', targetOf, { concurrency: 2 })
+    const visible = document.createElement('video')
+    Object.defineProperty(visible, 'readyState', { get: () => 4 })
+    vi.mocked(createImageBitmap).mockRejectedValueOnce(new Error('decode failed'))
+    pre.seed(2, visible)
+    pre.want([2])
+    const pending = Promise.all([pre.get(2), pre.get(2)])
+    expect(await pending).toEqual([null, null])
+    expect(await pre.get(2)).not.toBeNull()
+    pre.dispose()
+  })
+
+  it('画像生成が応答しなくても待ちを打ち切り、遅れて届いた絵は破棄できる', async () => {
+    vi.useFakeTimers()
+    const pre = new FramePrefetcher('clip.webm', targetOf)
+    let finish!: (bitmap: ImageBitmap) => void
+    vi.mocked(createImageBitmap).mockImplementationOnce(() => new Promise<ImageBitmap>(resolve => { finish = resolve }))
+    const pending = pre.get(1)
+    await vi.advanceTimersByTimeAsync(1600)
+    expect(await pending).toBeNull()
+    pre.dispose()
+    const close = vi.fn()
+    finish({ close } as unknown as ImageBitmap)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(close).toHaveBeenCalledOnce()
+  })
+
+  it('先読み範囲から外れた未処理の行を待ち続けない', async () => {
+    const pre = new FramePrefetcher('clip.webm', targetOf)
+    const pending = pre.get(2)
+    pre.want([8])
+    expect(await pending).toBeNull()
+    expect(await pre.get(8)).not.toBeNull()
     pre.dispose()
   })
 
@@ -171,9 +222,11 @@ describe('rowsAround（手動コマ送りの双方向キャッシュ窓）', () 
 })
 
 describe('frameCacheBudget（解像度に応じたメモリ上限）', () => {
-  it('1080p は約 24 コマ、720p は上限 32 コマ、4K は下限 8 コマに収まる', () => {
+  it('4K・8K でも画素メモリ上限に収まる', () => {
     expect(frameCacheBudget(1920, 1080)).toBe(25)
     expect(frameCacheBudget(1280, 720)).toBe(32)
-    expect(frameCacheBudget(3840, 2160)).toBe(8)
+    expect(frameCacheBudget(3840, 2160)).toBe(6)
+    expect(frameCacheBudget(7680, 4320)).toBe(1)
+    expect(frameCacheBudget(15360, 8640)).toBe(0)
   })
 })

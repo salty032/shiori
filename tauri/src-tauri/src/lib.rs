@@ -25,7 +25,7 @@ use crate::capture::tagger::TaggerService;
 use crate::capture::thumb::{backfill_missing_thumbnails, migrate_thumbnails_to_own_dir};
 use crate::commands::AppState;
 use crate::db::schema::{
-    consume_restore_marker, list_backups, restore_database, set_aside_broken_database,
+    consume_restore_marker, list_backups, replace_damaged_database,
     write_restore_marker, DbInitError,
 };
 use crate::db::ShioriDb;
@@ -54,6 +54,7 @@ use crate::video::trim::TrimCoordinator;
 pub fn specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new().commands(collect_commands![
         commands::boot_info,
+        commands::electron_preferences,
         commands::list_images,
         commands::count_images,
         commands::list_all_images,
@@ -123,6 +124,103 @@ fn backup_date_label(path: &Path) -> String {
         .unwrap_or_else(|_| path.to_string_lossy().to_string())
 }
 
+fn check_readonly(path: &Path) -> rusqlite::Result<bool> {
+    let conn = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let result: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+    Ok(result == "ok")
+}
+
+fn confirmed_corruption(path: &Path) -> bool {
+    match check_readonly(path) {
+        Ok(ok) => !ok,
+        Err(err) => db::schema::is_sqlite_corrupt_error(&err),
+    }
+}
+
+fn valid_recovery_backup(path: &Path) -> bool {
+    matches!(check_readonly(path), Ok(true)) &&
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .and_then(|db| db.prepare("SELECT id, filepath FROM images LIMIT 0").map(|_| ()))
+            .is_ok()
+}
+
+fn recover_damaged_database(paths: &AppPaths, lang: Lang) -> Option<()> {
+    let db_path_str = paths.db_path.to_string_lossy();
+    let backups = list_backups(&paths.db_path);
+    let Some(newest) = backups.iter().find(|p| valid_recovery_backup(p)) else {
+        let msg = match lang {
+            Lang::Ja => format!(
+                "データベースが壊れており、戻せるバックアップがありませんでした。\n\n\
+                 画像と動画そのものは別のファイルなので消えていません。タグ・メモ・タイムシートは\n\
+                 失われます。次のファイルを別の場所へ移してから、Shiori をもう一度起動してください。\n\n\
+                 {db_path_str}"
+            ),
+            Lang::En => format!(
+                "Your database is damaged and there is no backup to restore.\n\n\
+                 Your images and videos are separate files and are still there. Tags, memos and timesheet\n\
+                 entries will be lost. Move the file below somewhere safe, then start Shiori again.\n\n\
+                 {db_path_str}"
+            ),
+        };
+        show_error_dialog("Shiori", &msg);
+        return None;
+    };
+    let date_label = backup_date_label(newest);
+    let (title, body) = match lang {
+        Lang::Ja => (
+            "データベースの復元",
+            format!(
+                "データベースが壊れています\n\n\
+                 {date_label} のバックアップから復元できます。\n\n\
+                 {date_label} より後に付けたタグ・メモ・タイムシートは失われます。壊れたファイルは消さずに\n\
+                 backups フォルダへ残すので、後から中身を取り出すこともできます。\n\n\
+                 画像と動画そのものは別のファイルなので、どちらを選んでも消えません。\n\n\
+                 バックアップから復元しますか？"
+            ),
+        ),
+        Lang::En => (
+            "Restore the database",
+            format!(
+                "Your database is damaged\n\n\
+                 Shiori can restore the backup taken on {date_label}.\n\n\
+                 Tags, memos and timesheet entries added after that will be lost. The damaged file is kept\n\
+                 in the backups folder, so it can still be examined later.\n\n\
+                 Your images and videos are separate files and are not affected either way.\n\n\
+                 Restore from backup?"
+            ),
+        ),
+    };
+    if !show_confirm_dialog_default_no(title, &body) {
+        return None;
+    }
+    let restore_res = replace_damaged_database(&paths.db_path, newest)
+        .map(|broken| {
+            write_restore_marker(&paths.db_path, &date_label);
+            eprintln!(
+                "[startup] restored database from {} (broken file kept at {})",
+                newest.display(),
+                broken.display()
+            );
+        });
+    if let Err(detail) = restore_res {
+        let msg = match lang {
+            Lang::Ja => format!(
+                "データベースをバックアップから戻せませんでした。\n\n\
+                 ディスクの空きとウイルス対策ソフトを確認してから、もう一度起動してください。\n\n\
+                 {detail}"
+            ),
+            Lang::En => format!(
+                "Shiori could not restore the database from a backup.\n\n\
+                 Check free disk space and your antivirus software, then start Shiori again.\n\n\
+                 {detail}"
+            ),
+        };
+        show_error_dialog("Shiori", &msg);
+        return None;
+    }
+    Some(())
+}
+
 /// Opens the database or guides the user through backup recovery matching `app/src/main/db/db-startup.ts`.
 fn open_database_or_recover(paths: &AppPaths, lang: Lang) -> Option<ShioriDb> {
     match ShioriDb::open(paths.clone()) {
@@ -178,80 +276,7 @@ fn open_database_or_recover(paths: &AppPaths, lang: Lang) -> Option<ShioriDb> {
                     None
                 }
                 DbInitError::Corrupt { .. } => {
-                    let backups = list_backups(&paths.db_path);
-                    let Some(newest) = backups.first() else {
-                        let msg = match lang {
-                            Lang::Ja => format!(
-                                "データベースが壊れており、戻せるバックアップがありませんでした。\n\n\
-                                 画像と動画そのものは別のファイルなので消えていません。タグ・メモ・タイムシートは\n\
-                                 失われます。次のファイルを別の場所へ移してから、Shiori をもう一度起動してください。\n\n\
-                                 {db_path_str}"
-                            ),
-                            Lang::En => format!(
-                                "Your database is damaged and there is no backup to restore.\n\n\
-                                 Your images and videos are separate files and are still there. Tags, memos and timesheet\n\
-                                 entries will be lost. Move the file below somewhere safe, then start Shiori again.\n\n\
-                                 {db_path_str}"
-                            ),
-                        };
-                        show_error_dialog("Shiori", &msg);
-                        return None;
-                    };
-                    let date_label = backup_date_label(newest);
-                    let (title, body) = match lang {
-                        Lang::Ja => (
-                            "データベースの復元",
-                            format!(
-                                "データベースが壊れています\n\n\
-                                 {date_label} のバックアップから復元できます。\n\n\
-                                 {date_label} より後に付けたタグ・メモ・タイムシートは失われます。壊れたファイルは消さずに\n\
-                                 backups フォルダへ残すので、後から中身を取り出すこともできます。\n\n\
-                                 画像と動画そのものは別のファイルなので、どちらを選んでも消えません。\n\n\
-                                 バックアップから復元しますか？"
-                            ),
-                        ),
-                        Lang::En => (
-                            "Restore the database",
-                            format!(
-                                "Your database is damaged\n\n\
-                                 Shiori can restore the backup taken on {date_label}.\n\n\
-                                 Tags, memos and timesheet entries added after that will be lost. The damaged file is kept\n\
-                                 in the backups folder, so it can still be examined later.\n\n\
-                                 Your images and videos are separate files and are not affected either way.\n\n\
-                                 Restore from backup?"
-                            ),
-                        ),
-                    };
-                    if !show_confirm_dialog_default_no(title, &body) {
-                        return None;
-                    }
-                    let restore_res = set_aside_broken_database(&paths.db_path)
-                        .and_then(|broken| {
-                            restore_database(&paths.db_path, newest)?;
-                            write_restore_marker(&paths.db_path, &date_label);
-                            eprintln!(
-                                "[startup] restored database from {} (broken file kept at {})",
-                                newest.display(),
-                                broken.display()
-                            );
-                            Ok(())
-                        });
-                    if let Err(detail) = restore_res {
-                        let msg = match lang {
-                            Lang::Ja => format!(
-                                "データベースをバックアップから戻せませんでした。\n\n\
-                                 ディスクの空きとウイルス対策ソフトを確認してから、もう一度起動してください。\n\n\
-                                 {detail}"
-                            ),
-                            Lang::En => format!(
-                                "Shiori could not restore the database from a backup.\n\n\
-                                 Check free disk space and your antivirus software, then start Shiori again.\n\n\
-                                 {detail}"
-                            ),
-                        };
-                        show_error_dialog("Shiori", &msg);
-                        return None;
-                    }
+                    recover_damaged_database(paths, lang)?;
                     match ShioriDb::open(paths.clone()) {
                         Ok(db) => Some(db),
                         Err(reopen_err) => {
@@ -310,18 +335,35 @@ pub fn run() {
     let current_version = env!("CARGO_PKG_VERSION").to_string();
     init_diag_log(&paths.data_dir, &current_version, is_startup_launch());
 
-    let bundled_ext_ver = check_extension_update(&paths);
+    let snapshot = || backup_pre_v2_if_needed(
+        &paths.db_path, &paths.settings_path, &paths.backups_dir, &current_version,
+    );
+    let mut result = snapshot();
+    if result.is_err() && confirmed_corruption(&paths.db_path) {
+        // Read the language without loading/quarantining settings before the snapshot.
+        let lang = std::fs::read(&paths.settings_path).ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .map(|json| system::settings::normalize_settings_value(&json).language)
+            .unwrap_or(Lang::Ja);
+        if recover_damaged_database(&paths, lang).is_none() {
+            return;
+        }
+        result = snapshot();
+    }
+    if let Err(err) = result {
+        log_error(&format!("[upgrade-backup] {err}"));
+        show_error_dialog("Shiori", &format!(
+            "移行前のバックアップを作成できないため、更新処理を停止しました。空き容量とアクセス権を確認し、再起動してください。\n\nShiori stopped before migration. Check free space and permissions, then restart.\n\n{}\n{err}",
+            paths.backups_dir.display()
+        ));
+        return;
+    }
     let settings = SettingsStore::load(paths.settings_path.clone());
     let initial_settings = settings.get();
-
-    // One-time safety snapshot of Shiori.db + settings.json before v2 ever opens a v1.9.x DB
-    backup_pre_v2_if_needed(
-        &paths.db_path,
-        &paths.settings_path,
-        &paths.backups_dir,
-        initial_settings.last_run_version.as_deref(),
-        &current_version,
-    );
+    // Capture this before opening SQLite or persisting the current version.
+    // Electron users have no WebView2 localStorage, even with an empty library.
+    let first_run = initial_settings.last_run_version.is_none() && !paths.db_path.exists();
+    let bundled_ext_ver = check_extension_update(&paths);
 
     // Migrate legacy Windows Run entries (missing --hidden or Electron key) in release builds only
     migrate_startup_args();
@@ -331,6 +373,7 @@ pub fn run() {
         return;
     };
     let restored_from_date = consume_restore_marker(&paths.db_path);
+    let (recovered, pending) = capture::recovery::recover(&db, &initial_settings);
 
     let http_port = match media_server::spawn_local_media_server(db.clone(), settings.clone()) {
         Ok(port) => port,
@@ -370,6 +413,7 @@ pub fn run() {
     let updater = AutoUpdater::default();
 
     let state = AppState {
+        first_run,
         db: db.clone(),
         settings: settings.clone(),
         http_port,
@@ -397,6 +441,13 @@ pub fn run() {
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
             builder.mount_events(app)?;
+            if recovered + pending > 0 {
+                let msg = match initial_settings.language {
+                    Lang::Ja => format!("前回未登録の原本を{recovered}件復旧しました。再試行待ち {pending}件。"),
+                    Lang::En => format!("Recovered {recovered} captures. Still pending: {pending}."),
+                };
+                emit_or_queue_notice(app.handle(), if pending > 0 { "warning" } else { "info" }, &msg, true);
+            }
 
             if let Some(date) = restored_from_date {
                 let msg = match initial_settings.language {
@@ -476,6 +527,8 @@ pub fn run() {
                 ffmpeg_path.clone(),
             );
 
+            capture::import_ocr::start(app.handle());
+
             // Background thumbnail migration + missing thumbnail backfill (matches bootstrap.ts:150-152)
             let db_thumb = db.clone();
             let settings_thumb = settings.clone();
@@ -533,68 +586,7 @@ pub fn run() {
                 let db_ocr = db_bg.clone();
                 let recorder_ocr = recorder_bg;
                 let _ = tauri::async_runtime::spawn_blocking(move || {
-                    let mut total_done = 0usize;
-                    let mut with_text = 0usize;
-                    loop {
-                        if is_quitting() {
-                            break;
-                        }
-                        if recorder_ocr.is_in_progress() {
-                            std::thread::sleep(Duration::from_secs(2));
-                            continue;
-                        }
-                        let batch = match db_ocr.list_images_without_ocr(50) {
-                            Ok(list) if !list.is_empty() => list,
-                            _ => break,
-                        };
-                        let mut progressed = false;
-                        for (id, filepath) in batch {
-                            if is_quitting() {
-                                break;
-                            }
-                            while recorder_ocr.is_in_progress() && !is_quitting() {
-                                std::thread::sleep(Duration::from_secs(2));
-                            }
-                            if is_quitting() {
-                                break;
-                            }
-                            let path = Path::new(&filepath);
-                            if !path.is_file() {
-                                continue;
-                            }
-                            match crate::win32::ocr::recognize_image_file(path) {
-                                Ok(text) => {
-                                    if db_ocr.set_image_ocr(id, &text).is_ok() {
-                                        total_done += 1;
-                                        progressed = true;
-                                        if !text.is_empty() {
-                                            with_text += 1;
-                                        }
-                                    }
-                                }
-                                Err(err) if err.contains("unavailable") => {
-                                    crate::system::diag_log::log_warn(&format!(
-                                        "[ocr] backfill stopped: {err}"
-                                    ));
-                                    return;
-                                }
-                                Err(_) => {
-                                    // Unreadable/corrupt image file: mark empty so we don't retry forever
-                                    let _ = db_ocr.set_image_ocr(id, "");
-                                    progressed = true;
-                                }
-                            }
-                            std::thread::sleep(Duration::from_millis(80));
-                        }
-                        if !progressed {
-                            break;
-                        }
-                    }
-                    if total_done > 0 {
-                        crate::system::diag_log::log_info(&format!(
-                            "[ocr] background backfill indexed {total_done} image(s) ({with_text} with text)"
-                        ));
-                    }
+                    backfill_ocr(&db_ocr, &recorder_ocr, crate::win32::ocr::recognize_image_file);
                 })
                 .await;
             });
@@ -618,9 +610,135 @@ pub fn run() {
         });
 }
 
+fn backfill_ocr(
+    db: &ShioriDb,
+    recorder: &VideoRecorder,
+    recognize: impl Fn(&Path) -> Result<String, String>,
+) {
+    let mut before = None;
+    let mut total_done = 0usize;
+    let mut with_text = 0usize;
+    while !is_quitting() {
+        let batch = match db.list_images_without_ocr(50, before) {
+            Ok(list) if list.is_empty() => break,
+            Ok(list) => list,
+            Err(err) => {
+                crate::system::diag_log::log_warn(&format!("[ocr] listing failed: {err}"));
+                break;
+            }
+        };
+        for (captured_at, id, filepath) in batch {
+            while recorder.is_in_progress() && !is_quitting() {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            if is_quitting() {
+                return;
+            }
+            // Advance even on failure, but only persist successful recognition.
+            before = Some((captured_at, id));
+            let path = Path::new(&filepath);
+            if !path.is_file() {
+                continue;
+            }
+            match recognize(path) {
+                Ok(text) => {
+                    if let Err(err) = db.set_image_ocr(id, &text) {
+                        crate::system::diag_log::log_warn(&format!("[ocr] save failed: {err}"));
+                        return;
+                    }
+                    total_done += 1;
+                    if !text.is_empty() {
+                        with_text += 1;
+                    }
+                }
+                Err(err) if err.starts_with("Windows OCR engine unavailable:") => {
+                    crate::system::diag_log::log_warn(&format!("[ocr] backfill stopped: {err}"));
+                    return;
+                }
+                Err(_) => {} // Retry unreadable files on the next launch.
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    }
+    if total_done > 0 {
+        crate::system::diag_log::log_info(&format!(
+            "[ocr] background backfill indexed {total_done} image(s) ({with_text} with text)"
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_distinguishes_missing_corrupt_and_unrelated_databases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        assert!(!confirmed_corruption(&path));
+        assert!(!path.exists());
+        std::fs::write(&path, b"broken database").unwrap();
+        assert!(confirmed_corruption(&path));
+        assert!(!valid_recovery_backup(&path));
+        let backup = dir.path().join("backup.db");
+        let conn = rusqlite::Connection::open(&backup).unwrap();
+        assert!(!valid_recovery_backup(&backup));
+        conn.execute_batch("CREATE TABLE images(id, filepath)").unwrap();
+        drop(conn);
+        assert!(valid_recovery_backup(&backup));
+        let broken = replace_damaged_database(&path, &backup).unwrap();
+        assert_eq!(std::fs::read(broken).unwrap(), b"broken database");
+        assert!(valid_recovery_backup(&path));
+        assert!(backup_pre_v2_if_needed(&path, &dir.path().join("settings.json"),
+            &dir.path().join("backups"), "2.0.0").unwrap().is_some());
+    }
+
+    #[test]
+    fn ocr_skips_an_offline_batch_and_retries_on_next_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::resolve_from(dir.path(), true, None, false).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let db = ShioriDb::open(paths.clone()).unwrap();
+        let recorder = VideoRecorder::default();
+        let file = |i| dir.path().join(format!("{i}.png"));
+        let mut ids = Vec::new();
+        for i in 0..52 {
+            // Same timestamp across the page boundary; newest IDs come first.
+            let id = db.insert_image(
+                &file(i).to_string_lossy(), 100, None, None, None, None, None, "image", None,
+            ).unwrap();
+            ids.push(id);
+        }
+        std::fs::write(file(0), "subtitle").unwrap();
+        std::fs::write(file(1), "unreadable").unwrap();
+        backfill_ocr(&db, &recorder, |path| {
+            if path == file(1) {
+                Err("file unavailable".into())
+            } else {
+                Ok("subtitle".into())
+            }
+        });
+        let hits = db.list_all_images(&crate::types::ImageQuery {
+            search: Some("subtitle".into()),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id.0, ids[0]);
+        assert_eq!(db.get_image_ocr(ids[1]).unwrap(), None);
+        assert_eq!(db.get_image_ocr(ids[51]).unwrap(), None);
+        drop(db);
+
+        std::fs::write(file(51), "online").unwrap();
+        let db = ShioriDb::open(paths).unwrap();
+        backfill_ocr(&db, &recorder, |path| {
+            assert_ne!(path, file(0));
+            Ok(String::new())
+        });
+        for i in [1, 51] {
+            assert_eq!(db.get_image_ocr(ids[i]).unwrap().as_deref(), Some(""));
+        }
+        assert_eq!(db.list_images_without_ocr(100, None).unwrap().len(), 49);
+    }
 
     #[test]
     fn export_typescript_bindings() {

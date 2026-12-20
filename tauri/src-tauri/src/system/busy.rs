@@ -14,6 +14,7 @@ pub enum BusyTaskKind {
     Retag,
     ModelDownload,
     ClipSave,
+    ReplaySave,
 }
 
 impl BusyTaskKind {
@@ -35,6 +36,8 @@ impl BusyTaskKind {
             (BusyTaskKind::Retag, Lang::En) => "AI tagging",
             (BusyTaskKind::ModelDownload, Lang::Ja) => "AIモデルのダウンロード",
             (BusyTaskKind::ModelDownload, Lang::En) => "AI model download",
+            (BusyTaskKind::ReplaySave, Lang::Ja) => "リプレイの保存",
+            (BusyTaskKind::ReplaySave, Lang::En) => "Saving replay",
             (BusyTaskKind::ClipSave, Lang::Ja) => "録画",
             (BusyTaskKind::ClipSave, Lang::En) => "Recording",
         }
@@ -308,6 +311,16 @@ fn signal_existing_instance(event_name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_save_blocks_silent_quit_until_guard_drops() {
+        let busy = BusyTasks::default();
+        let guard = busy.begin(BusyTaskKind::ReplaySave);
+        assert_eq!(busy.active_labels(Lang::Ja, false), vec!["リプレイの保存"]);
+        assert_eq!(busy.active_labels(Lang::En, false), vec!["Saving replay"]);
+        drop(guard);
+        assert!(busy.active_labels(Lang::Ja, false).is_empty());
+    }
 
     #[test]
     fn busy_tasks_counts_and_labels_work() {

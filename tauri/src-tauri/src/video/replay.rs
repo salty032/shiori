@@ -10,7 +10,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Notify;
 
 use crate::browser::bridge::ExtensionBridge;
-use crate::browser::ws_server::{AppToExtensionMessage, ExtensionMessage};
+use crate::browser::ws_server::{AppToExtensionMessage, ExtensionMessage, TabSource, TimecodeMessage};
 use crate::capture::pipeline::{compute_video_crop, CaptureDoneEvent};
 use crate::capture::thumb::{extract_video_thumb, thumb_path_for};
 use crate::db::ShioriDb;
@@ -18,7 +18,7 @@ use crate::system::diag_log::{log_error, log_info, log_warn};
 use crate::system::settings::SettingsStore;
 use crate::types::Lang;
 use crate::video::ffmpeg::{
-    detect_recording_encoder, mux_video_and_pcm_audio, remux_video_to_mp4, RecordingEncoder,
+    detect_recording_encoder, mux_video_and_pcm_audio, remux_video_only, RecordingEncoder,
 };
 use crate::video::frames::{
     count_frame_table, fit_grid_period_ms, match_frames, video_bitrate_for, SourceFrame,
@@ -36,6 +36,7 @@ use crate::win32::wgc::{
 const WATCHER_POLL_MS: u64 = 600;
 const TARGET_STALE_SECS: u64 = 12;
 const PAUSE_GRACE_SECS: u64 = 4;
+const PAUSE_RETAIN_SECS: u64 = 30;
 const FRAME_FEED_REARM_MS: u64 = 2500;
 const GEOMETRY_SETTLE_MS: u64 = 1200;
 const MIN_REPLAY_WIDTH: u32 = 240;
@@ -261,7 +262,15 @@ impl VideoRingBuffer {
                     }
                 }
             }
-            start_idx.or(first_kf)?
+            let anchor = start_idx.or(first_kf)?;
+            // Leave room for the final frame and audio padding under the
+            // import limit (30.5 seconds), including low frame rate capture.
+            if latest_ep - cluster_epochs[anchor] > 30_250.0 {
+                (anchor..end_exclusive).find(|&i| g.clusters[i].is_keyframe
+                    && latest_ep - cluster_epochs[i] <= 30_000.0)?
+            } else {
+                anchor
+            }
         };
 
         let clusters: Vec<ReplayCluster> = g
@@ -638,7 +647,14 @@ impl GeometryStabilityGate {
     }
 }
 
+fn retain_paused_replay(elapsed: Duration, original: Option<&str>, current: Option<&str>) -> bool {
+    elapsed < Duration::from_secs(PAUSE_RETAIN_SECS) && original == current
+}
+
 struct ActiveReplaySession {
+    source: TabSource,
+    url: Option<String>,
+    frozen_since: Option<Instant>,
     key: SessionKey,
     video_ring: VideoRingBuffer,
     audio_ring: AudioRingBuffer,
@@ -652,14 +668,19 @@ impl ActiveReplaySession {
         self.wgc_handle.as_ref().is_some_and(|h| h.is_alive())
     }
 
-    fn stop(mut self) {
+    // Stop capture without dropping the rings needed by a save during pause.
+    fn freeze(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
-        if let Some(h) = self.wgc_handle.take() {
-            h.stop();
-        }
-        if let Some(a) = self.wasapi_handle.take() {
-            a.finish();
-        }
+        let video = self.wgc_handle.take();
+        let audio = self.wasapi_handle.take();
+        std::thread::spawn(move || {
+            if let Some(h) = video {
+                h.stop();
+            }
+            if let Some(a) = audio {
+                a.finish();
+            }
+        });
     }
 }
 
@@ -667,6 +688,7 @@ impl ActiveReplaySession {
 /// trims paused prefixes/tails without ever touching held/still frames during playback.
 #[derive(Debug, Default)]
 struct PlaybackTimeline {
+    source: Option<TabSource>,
     is_playing: bool,
     continuous_play_start_ms: Option<f64>,
     paused_since_ms: Option<f64>,
@@ -676,6 +698,15 @@ struct PlaybackTimeline {
 }
 
 impl PlaybackTimeline {
+    fn on_target(&mut self, tc: &TimecodeMessage, now_ms: f64) {
+        if self.source != Some(tc.source) {
+            *self = Self { source: Some(tc.source), ..Self::default() };
+        }
+        if tc.video_rect.is_some() {
+            self.on_timecode(now_ms, tc.playing, tc.current_time, tc.url.as_deref());
+        }
+    }
+
     fn on_timecode(
         &mut self,
         now_ms: f64,
@@ -771,6 +802,7 @@ pub struct ReplayManager {
     active: Arc<Mutex<Option<ActiveReplaySession>>>,
     suspended: Arc<AtomicBool>,
     saving: Arc<AtomicBool>,
+    start_failed: Arc<AtomicBool>,
     source_frames: Arc<Mutex<VecDeque<SourceFrame>>>,
     last_source_frame_at: Arc<Mutex<Option<Instant>>>,
     playback: Arc<Mutex<PlaybackTimeline>>,
@@ -783,6 +815,7 @@ impl Default for ReplayManager {
             active: Arc::new(Mutex::new(None)),
             suspended: Arc::new(AtomicBool::new(false)),
             saving: Arc::new(AtomicBool::new(false)),
+            start_failed: Arc::new(AtomicBool::new(false)),
             source_frames: Arc::new(Mutex::new(VecDeque::with_capacity(1024))),
             last_source_frame_at: Arc::new(Mutex::new(None)),
             playback: Arc::new(Mutex::new(PlaybackTimeline::default())),
@@ -792,6 +825,10 @@ impl Default for ReplayManager {
 }
 
 impl ReplayManager {
+    fn can_run(&self, enabled: bool, connected: bool, manual_busy: bool) -> bool {
+        enabled && connected && !manual_busy && !self.suspended.load(Ordering::SeqCst)
+    }
+
     pub fn notify_settings_changed(&self) {
         self.wake.notify_one();
     }
@@ -811,20 +848,31 @@ impl ReplayManager {
         self.stop_active(bridge);
     }
 
-    fn stop_active(&self, bridge: &ExtensionBridge) {
+    pub(crate) fn stop_active(&self, bridge: &ExtensionBridge) {
         let taken = self.active.lock().ok().and_then(|mut g| g.take());
-        if let Some(sess) = taken {
+        if let Some(mut sess) = taken {
             log_info("[replay] stopped background buffer");
             bridge
                 .hub()
                 .broadcast(&AppToExtensionMessage::ReplayFrames { active: false });
-            std::thread::spawn(move || sess.stop());
+            if sess.wgc_handle.is_some() {
+                sess.freeze();
+            }
         }
         if let Ok(mut sf) = self.source_frames.lock() {
             sf.clear();
         }
         if let Ok(mut t) = self.last_source_frame_at.lock() {
             *t = None;
+        }
+    }
+
+    // Only the bridge's selected tab may advance the replay clock.
+    pub(crate) fn on_target_timecode(&self, tc: &TimecodeMessage) {
+        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0);
+        if let Ok(mut pb) = self.playback.lock() {
+            pb.on_target(tc, now_ms);
         }
     }
 
@@ -846,38 +894,25 @@ impl ReplayManager {
         tauri::async_runtime::spawn(async move {
             loop {
                 match frame_rx.recv().await {
-                    Ok(ExtensionMessage::Timecode(tc)) => {
-                        if tc.video_rect.is_some() {
-                            let now_ms = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .map(|d| d.as_secs_f64() * 1000.0)
-                                .unwrap_or(0.0);
-                            if let Ok(mut pb) = playback_ref.lock() {
-                                pb.on_timecode(
-                                    now_ms,
-                                    tc.playing,
-                                    tc.current_time,
-                                    tc.url.as_deref(),
-                                );
-                            }
-                        }
-                    }
                     Ok(ExtensionMessage::Frame {
+                        source,
                         media_time,
                         display_at,
                         presented_frames,
                         thumb,
                         ..
                     }) => {
-                        if let Ok(mut pb) = playback_ref.lock() {
-                            pb.on_video_frame(display_at, media_time);
-                        }
-                        let running = active_ref
-                            .lock()
-                            .map(|g| g.is_some())
-                            .unwrap_or(false);
+                        let running = active_ref.lock().is_ok_and(|g| {
+                            g.as_ref().is_some_and(|sess| sess.source == source)
+                        });
                         if !running {
                             continue;
+                        }
+                        if let Ok(mut pb) = playback_ref.lock() {
+                            if pb.source != Some(source) {
+                                continue;
+                            }
+                            pb.on_video_frame(display_at, media_time);
                         }
                         if let Ok(mut t) = last_sf_at_ref.lock() {
                             *t = Some(Instant::now());
@@ -910,7 +945,6 @@ impl ReplayManager {
         let mgr = self.clone();
         tauri::async_runtime::spawn(async move {
             let mut paused_since: Option<Instant> = None;
-            let mut last_active_url: Option<String> = None;
             let mut last_rearm_sent = Instant::now() - Duration::from_secs(10);
             let mut stability_gate = GeometryStabilityGate::default();
             loop {
@@ -926,9 +960,7 @@ impl ReplayManager {
                     .map(|s| s.recorder.is_in_progress())
                     .unwrap_or(false);
 
-                if !settings.replay_enabled
-                    || mgr.suspended.load(Ordering::Relaxed)
-                    || manual_busy
+                if !mgr.can_run(settings.replay_enabled, bridge.hub().has_clients(), manual_busy)
                     || !ffmpeg_path.is_file()
                 {
                     paused_since = None;
@@ -941,7 +973,6 @@ impl ReplayManager {
                     bridge.snapshot_target();
                 let (playing_opt, frame_dur_ms) = bridge.snapshot_replay_state();
 
-                let has_active = mgr.active.lock().map(|g| g.is_some()).unwrap_or(false);
                 let timeline_paused = mgr
                     .playback
                     .lock()
@@ -953,15 +984,35 @@ impl ReplayManager {
                     .map(|a| a > Duration::from_secs(TARGET_STALE_SECS))
                     .unwrap_or(true);
                 if is_paused {
-                    if !has_active {
+                    let since = *paused_since.get_or_insert_with(Instant::now);
+                    let Ok(mut active) = mgr.active.lock() else {
+                        continue;
+                    };
+                    let Some(sess) = active.as_mut() else {
                         paused_since = None;
                         stability_gate.reset();
                         continue;
-                    }
-                    let since = paused_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= Duration::from_secs(PAUSE_GRACE_SECS) {
+                    };
+                    let retain = tc_opt.as_ref().is_some_and(|tc| {
+                        sess.source == tc.source && retain_paused_replay(since.elapsed(), sess.url.as_deref(), tc.url.as_deref())
+                    });
+                    if !retain || browser_win_opt.is_none() || video_rect_opt.is_none() {
+                        drop(active);
+                        paused_since = None;
                         stability_gate.reset();
                         mgr.stop_active(&bridge);
+                        continue;
+                    }
+                    if since.elapsed() >= Duration::from_secs(PAUSE_GRACE_SECS) {
+                        stability_gate.reset();
+                        if sess.wgc_handle.is_some() {
+                            sess.frozen_since = Some(since);
+                            sess.freeze();
+                            drop(active);
+                            bridge.hub().broadcast(&AppToExtensionMessage::ReplayFrames {
+                                active: false,
+                            });
+                        }
                         continue;
                     }
                 } else {
@@ -1062,13 +1113,11 @@ impl ReplayManager {
                     .active
                     .lock()
                     .ok()
-                    .and_then(|g| g.as_ref().map(|s| s.key == desired_key && s.is_alive()))
+                    .and_then(|g| g.as_ref().map(|s| s.key == desired_key && s.source == tc.source && s.url == tc.url && s.is_alive()))
                     .unwrap_or(false);
                 if already_ok {
                     stability_gate.reset();
-                    // Re-arm extension frame reporting if the page navigated to a new URL or
-                    // extension reconnected (no source frames received while video is playing).
-                    let url_changed = tc.url.is_some() && tc.url != last_active_url;
+                    // Re-arm frame reporting after an extension reconnect.
                     let feed_quiet = playing_opt != Some(false)
                         && mgr
                             .last_source_frame_at
@@ -1077,12 +1126,9 @@ impl ReplayManager {
                             .and_then(|g| *g)
                             .map(|t| t.elapsed() >= Duration::from_millis(FRAME_FEED_REARM_MS))
                             .unwrap_or(true);
-                    if (url_changed || feed_quiet)
+                    if feed_quiet
                         && last_rearm_sent.elapsed() >= Duration::from_millis(FRAME_FEED_REARM_MS)
                     {
-                        if url_changed {
-                            last_active_url = tc.url.clone();
-                        }
                         last_rearm_sent = Instant::now();
                         bridge
                             .hub()
@@ -1152,35 +1198,62 @@ impl ReplayManager {
 
                 match start_res {
                     Ok(Ok(wgc_handle)) => {
-                        let wasapi_handle = start_wasapi_ring_loopback(
+                        // WGC startup can outlive a stop, settings change or navigation.
+                        // Publish the session under the same lock used by stop_active.
+                        let current = settings_store.get();
+                        let (target, age, _, rect, _) = bridge.snapshot_target();
+                        let same_target = target.is_some_and(|now| now.source == tc.source && now.url == tc.url)
+                            && rect.is_some()
+                            && age.is_some_and(|a| a <= Duration::from_secs(TARGET_STALE_SECS))
+                            && bridge.snapshot_replay_state().0 != Some(false);
+                        let manual_busy = app
+                            .try_state::<crate::commands::AppState>()
+                            .is_some_and(|s| s.recorder.is_in_progress());
+                        let mut session = ActiveReplaySession {
+                            source: tc.source,
+                            url: tc.url.clone(),
+                            frozen_since: None,
+                            key: desired_key,
+                            video_ring,
+                            audio_ring,
+                            stop_flag,
+                            wgc_handle: Some(wgc_handle),
+                            wasapi_handle: None,
+                        };
+                        let Ok(mut active) = mgr.active.lock() else {
+                            session.freeze();
+                            continue;
+                        };
+                        if !mgr.can_run(current.replay_enabled, bridge.hub().has_clients(), manual_busy)
+                            || current.replay_seconds != settings.replay_seconds
+                            || current.capture_resize != settings.capture_resize
+                            || !same_target
+                        {
+                            session.freeze();
+                            stability_gate.reset();
+                            continue;
+                        }
+                        session.wasapi_handle = Some(start_wasapi_ring_loopback(
                             Some(bw.pid),
-                            audio_ring.clone(),
-                            stop_flag.clone(),
-                        );
+                            session.audio_ring.clone(),
+                            session.stop_flag.clone(),
+                        ));
+                        *active = Some(session);
+                        mgr.start_failed.store(false, Ordering::Relaxed);
+                        last_rearm_sent = Instant::now();
+                        bridge.hub().broadcast(&AppToExtensionMessage::ReplayFrames { active: true });
+                        drop(active);
                         log_info(&format!(
                             "[replay] started background buffer ({out_w}x{out_h}, {replay_seconds}s, encoder={})",
                             encoder.name()
                         ));
-                        if let Ok(mut g) = mgr.active.lock() {
-                            *g = Some(ActiveReplaySession {
-                                key: desired_key,
-                                video_ring,
-                                audio_ring,
-                                stop_flag,
-                                wgc_handle: Some(wgc_handle),
-                                wasapi_handle: Some(wasapi_handle),
-                            });
-                        }
-                        last_active_url = tc.url.clone();
-                        last_rearm_sent = Instant::now();
-                        bridge
-                            .hub()
-                            .broadcast(&AppToExtensionMessage::ReplayFrames { active: true });
                     }
                     Ok(Err(err)) => {
+                        mgr.start_failed.store(true, Ordering::Relaxed);
                         log_warn(&format!("[replay] failed to start buffer: {err}"));
                     }
                     Err(err) => {
+                        mgr.start_failed.store(true, Ordering::Relaxed);
                         log_warn(&format!("[replay] start task panicked: {err}"));
                     }
                 }
@@ -1212,11 +1285,24 @@ impl ReplayManager {
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
+            bridge.send_watching_notice(
+                &app,
+                "info",
+                match settings.language {
+                    Lang::Ja => "リプレイを保存中です。完了までお待ちください。",
+                    Lang::En => "A replay is already being saved. Please wait.",
+                },
+                true,
+            );
             return;
         }
 
+        let busy = app
+            .try_state::<crate::commands::AppState>()
+            .map(|s| s.busy.begin(crate::system::busy::BusyTaskKind::ReplaySave));
         let mgr = self.clone();
         tauri::async_runtime::spawn(async move {
+            let _busy = busy;
             struct SaveGuard(Arc<AtomicBool>);
             impl Drop for SaveGuard {
                 fn drop(&mut self) {
@@ -1261,11 +1347,18 @@ impl ReplayManager {
             .lock()
             .map(|pb| pb.trim_bounds())
             .unwrap_or((None, None));
+        let (tc_opt, _, _, _, _) = bridge.snapshot_target();
         let (snap_opt, audio_ring_opt, encoder) = {
             let Ok(g) = self.active.lock() else {
                 return;
             };
-            match g.as_ref() {
+            // The shortcut may arrive between watcher ticks, just after a navigation.
+            match g.as_ref().filter(|sess| {
+                tc_opt.as_ref().is_some_and(|tc| {
+                    let elapsed = sess.frozen_since.map(|t| t.elapsed()).unwrap_or_default();
+                    sess.source == tc.source && retain_paused_replay(elapsed, sess.url.as_deref(), tc.url.as_deref())
+                })
+            }) {
                 Some(sess) => (
                     sess.video_ring
                         .snapshot_last(replay_seconds, play_start_ms, play_end_ms),
@@ -1277,19 +1370,20 @@ impl ReplayManager {
         };
 
         let Some(snap) = snap_opt else {
-            bridge.send_watching_notice(
-                &app,
-                "warning",
-                match lang {
-                    Lang::Ja => "リプレイバッファにまだ映像が溜まっていません",
-                    Lang::En => "Replay buffer does not have enough footage yet",
-                },
-                true,
-            );
+            let failed = self.start_failed.load(Ordering::Relaxed) || !ffmpeg_path.is_file();
+            let paused = bridge.snapshot_replay_state().0 == Some(false);
+            let message = match (lang, failed, paused) {
+                (Lang::Ja, true, _) => "リプレイの記録を開始できませんでした。動画を再生し直してください。",
+                (Lang::En, true, _) => "Replay capture failed to start. Restart video playback.",
+                (Lang::Ja, _, true) => "一時停止中に保存できる映像がありません。再生を再開してください。",
+                (Lang::En, _, true) => "No paused footage available. Resume playback first.",
+                (Lang::Ja, _, _) => "リプレイの準備中です。対応サイトで動画を数秒再生してください。",
+                (Lang::En, _, _) => "Replay is not ready. Play a supported video for a few seconds.",
+            };
+            bridge.send_watching_notice(&app, "warning", message, true);
             return;
         };
 
-        let (tc_opt, _, _, _, _) = bridge.snapshot_target();
         let (_, frame_dur_ms) = bridge.snapshot_replay_state();
         let source_frames: Vec<SourceFrame> = self
             .source_frames
@@ -1322,6 +1416,7 @@ impl ReplayManager {
             initial_missed: i32,
         }
 
+        let registration_app = app.clone();
         let save_res = tauri::async_runtime::spawn_blocking(move || -> Result<SavedReplay, String> {
             let run_id = uuid::Uuid::new_v4();
             let temp_dir = std::env::temp_dir();
@@ -1349,18 +1444,24 @@ impl ReplayManager {
             let filename = format!("cap_{now_ms}_{run_id}.{}", encoder.final_ext());
             let final_path = sub_dir.join(filename);
 
-            let mux_res = if let Some(ref a) = audio_res {
-                mux_video_and_pcm_audio(&ff, &temp_mkv, &a.pcm_path, a.sample_rate, a.channels, &final_path)
-            } else if encoder.is_mp4() {
-                remux_video_to_mp4(&ff, &temp_mkv, &final_path)
+            let mut muxed = false;
+            if let Some(ref a) = audio_res {
+                if let Err(err) = mux_video_and_pcm_audio(&ff, &temp_mkv, &a.pcm_path, a.sample_rate, a.channels, &final_path) {
+                    log_warn(&format!("[replay] audio mux failed: {err}"));
+                    remux_video_only(&ff, &temp_mkv, &final_path)?;
+                    super::notify_audio_fallback(&registration_app, lang);
+                } else {
+                    muxed = true;
+                }
             } else {
-                std::fs::copy(&temp_mkv, &final_path)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
-            };
+                remux_video_only(&ff, &temp_mkv, &final_path)?;
+                crate::system::window::emit_or_queue_notice(&registration_app, "warning", match lang {
+                    Lang::Ja => "ブラウザ音声を取得できなかったため、リプレイは映像のみ保存しました。",
+                    Lang::En => "Browser audio was unavailable. The replay was saved without sound.",
+                }, true);
+            }
             let _ = std::fs::remove_file(&temp_mkv);
             let _ = std::fs::remove_file(&temp_pcm);
-            mux_res?;
 
             let thumb_path = thumb_path_for(&db_save.paths, &final_path, ".jpg");
             let thumb_ok = extract_video_thumb(&ff, &final_path, &thumb_path).is_ok();
@@ -1395,22 +1496,13 @@ impl ReplayManager {
                 .filter(|s| !s.is_empty());
             let url_opt = tc_opt.as_ref().and_then(|tc| tc.url.as_deref());
 
-            let id = db_save.insert_video_clip(
-                &final_path.to_string_lossy(),
-                now_ms,
-                title_opt,
-                recorded_start_time,
-                url_opt,
-                Some(snap.width as i32),
-                Some(snap.height as i32),
-                Some(duration_sec),
-                source_fps,
-                thumb_str.as_deref(),
-            )?;
+            let id = crate::capture::recovery::register(&registration_app, lang, &db_save,
+                &final_path, now_ms, title_opt, recorded_start_time, url_opt,
+                snap.width as i32, snap.height as i32, Some(duration_sec), source_fps,
+                thumb_str.as_deref(), matched.as_deref())?;
 
             let (table, initial_missed) = if let Some(table) = matched {
                 let counts = count_frame_table(&table);
-                let _ = db_save.save_video_frames_and_counts(id, &table, counts, None);
                 (table, counts.uncaptured)
             } else {
                 (Vec::new(), 0)
@@ -1422,7 +1514,7 @@ impl ReplayManager {
                 snap.height,
                 snap.drawn_at.len(),
                 source_frames.len(),
-                audio_res.is_some()
+                muxed
             ));
 
             Ok(SavedReplay {
@@ -1557,6 +1649,66 @@ fn format_replay_saved_final(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silent_and_low_fps_replays_can_be_imported() {
+        use crate::video::ffmpeg::get_video_meta;
+        use crate::system::tasks::import_duration_error;
+        let ff = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/resources/ffmpeg.exe");
+        if !ff.exists() { return; }
+        let tmp = tempfile::tempdir().unwrap();
+        for (fps, frames) in [(12,439), (24,240)] {
+            let encoded = std::process::Command::new(&ff).args([
+                "-v","error","-f","lavfi","-i",&format!("testsrc2=size=128x96:rate={fps}"),
+                "-frames:v",&frames.to_string(),"-fps_mode","passthrough","-enc_time_base","1/1000",
+                "-c:v","libvpx","-deadline","realtime","-cpu-used","12","-g","10","-an","-f","matroska","pipe:1",
+            ]).output().unwrap();
+            assert!(encoded.status.success());
+            let ring = VideoRingBuffer::new(30,128,96);
+            for i in 0..frames {
+                let ms = (i as f64 * 1000. / fps as f64).round() as u64;
+                ring.record_drawn_frame(ms, 1700000000000. + ms as f64, vec![]);
+            }
+            ingest_matroska_stream(&encoded.stdout[..], &ring);
+            let snap = ring.snapshot_last(30,None,None).unwrap();
+            let raw = tmp.path().join("stream.webm");
+            write_rebased_mkv(&raw, &snap.header, &snap.clusters).unwrap();
+            let out = tmp.path().join("video.webm");
+            remux_video_only(&ff, &raw, &out).unwrap();
+            let pcm = tmp.path().join("audio.pcm");
+            std::fs::write(&pcm, vec![0u8;48000*8]).unwrap();
+            let mux = tmp.path().join("audio.webm");
+            mux_video_and_pcm_audio(&ff,&raw,&pcm,48000,2,&mux).unwrap();
+            for path in [&raw,&out,&mux] {
+                let duration = get_video_meta(&ff,path).unwrap().duration;
+                assert!(import_duration_error(duration,"test").is_none(), "{path:?} {duration:?}");
+                assert!(duration.unwrap() >= if fps == 12 {29.} else {9.8});
+            }
+        }
+    }
+
+    #[test]
+    fn replay_start_requires_a_live_extension_and_no_manual_recording() {
+        let manager = ReplayManager::default();
+        assert!(manager.can_run(true, true, false));
+        assert!(!manager.can_run(false, true, false));
+        assert!(!manager.can_run(true, false, false));
+        assert!(!manager.can_run(true, true, true));
+        manager.suspended.store(true, Ordering::SeqCst);
+        assert!(!manager.can_run(true, true, false));
+        manager.resume_after_recording();
+        assert!(manager.can_run(true, true, false));
+    }
+
+    #[test]
+    fn paused_replay_expires_and_never_crosses_urls() {
+        let url = Some("https://example.org/video/1");
+        let after_pause = Duration::from_secs(5);
+        assert!(retain_paused_replay(after_pause, url, url));
+        assert!(!retain_paused_replay(Duration::from_secs(30), url, url));
+        assert!(!retain_paused_replay(after_pause, url, Some("https://example.org/video/2")));
+        assert!(!retain_paused_replay(after_pause, url, None));
+    }
 
     fn make_cluster_bytes(ts_ms: u64, keyframe: bool, payload_byte: u8) -> Vec<u8> {
         let mut body = Vec::new();
@@ -1694,6 +1846,17 @@ mod tests {
             .snapshot_last(15, Some(base_ep - 5_000.0), None)
             .expect("continuous playback snapshot");
         assert_eq!(snap_still.clusters.len(), 150);
+
+        // A second playing tab reports just before save. Its timeline must
+        // not reset the selected video's 15-second replay.
+        let mut pb = PlaybackTimeline::default();
+        let accepted = crate::browser::bridge::tests::alternating_tabs();
+        assert_eq!(accepted.len(), 3);
+        for (t, msg) in accepted {
+            pb.on_target(&msg, base_ep + t as f64 * 1000.0);
+        }
+        let (start, end) = pb.trim_bounds();
+        assert_eq!(ring.snapshot_last(15, start, end).unwrap().clusters.len(), 150);
     }
 
     #[test]

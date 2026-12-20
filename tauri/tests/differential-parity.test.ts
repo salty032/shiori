@@ -10,11 +10,11 @@
  */
 import { describe, expect, it } from 'vitest'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { mockAppState } from './mocks/electron'
+import { app, mockAppState } from './mocks/electron'
 
 import {
   buildSearchText,
@@ -734,6 +734,49 @@ describe('Differential Parity: Electron TS vs Tauri Rust', () => {
       } catch {
         // ignore
       }
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('opens a packaged Electron library twice without changing user data', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'shiori-upgrade-'))
+    const previous = mockAppState.userData
+    const packaged = app.isPackaged
+    try {
+      mockAppState.userData = dir
+      app.isPackaged = true
+      initDb()
+      const roots = ['captures', '変更後の 保存先', '以前の保存先'].map((name) => path.join(dir, name))
+      const settings = {
+        lastRunVersion: '1.9.3',
+        captureHotkey: 'Ctrl+Shift+P',
+        captureRoot: roots[1],
+        previousCaptureRoots: [roots[2], roots[0]],
+      }
+      try {
+        for (const [i, root] of roots.entries()) {
+          mkdirSync(root, { recursive: true })
+          const file = path.join(root, i === 2 ? '動画.webm' : '画像.png')
+          writeFileSync(file, `original ${i + 1}`)
+          prepare(`INSERT INTO images(filepath,captured_at,title,memo,media_type,source,search_text)
+                   VALUES (?,1700000000000,'タイトル','メモ',?,'capture','たいとるめも')`)
+            .run(file, i === 2 ? 'video' : 'image')
+        }
+        prepare("INSERT INTO tags(name) VALUES ('夕焼け')").run()
+        prepare("INSERT INTO image_tags VALUES(1,1,'manual')").run()
+        prepare("INSERT INTO timesheets VALUES(3,'[1,2]')").run()
+        prepare("INSERT INTO video_frames VALUES(3,'[[0,0,0,0,0,0,0]]')").run()
+      } finally {
+        getDb().close()
+      }
+      const result = runRustProbe<{ compared: number; settings: unknown }>({
+        op: 'upgrade', database: path.join(dir, 'Shiori.db'), settings: JSON.stringify(settings),
+      })
+      expect(result.compared).toBe(12)
+      expect(result.settings).toMatchObject({ ...settings, lastRunVersion: '2.0.0' })
+    } finally {
+      app.isPackaged = packaged
+      mockAppState.userData = previous
       rmSync(dir, { recursive: true, force: true })
     }
   })

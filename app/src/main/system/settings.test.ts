@@ -13,6 +13,9 @@ const DEFAULTS = {
   clipMaxSeconds: 30,
   clipNotify: true,
   captureNotify: true,
+  replayEnabled: false,
+  replaySeconds: 10,
+  replayHotkey: 'Alt+R',
   lowMemoryMode: false,
   allowedExtensionIds: [DEFAULT_EXTENSION_ID],
   showAiTags: false,
@@ -128,7 +131,7 @@ describe('normalizeSettings', () => {
 describe('captureResize', () => {
   it("'fhd' はそのまま", () => expect(normalizeSettings({ captureResize: 'fhd' }).captureResize).toBe('fhd'))
   it("'hd' はそのまま", () => expect(normalizeSettings({ captureResize: 'hd' }).captureResize).toBe('hd'))
-  it("'screen' はそのまま", () => expect(normalizeSettings({ captureResize: 'screen' }).captureResize).toBe('screen'))
+  it("旧版の 'screen' は自動に移行", () => expect(normalizeSettings({ captureResize: 'screen' }).captureResize).toBe('source'))
   it('知らない値 → 既定', () => expect(normalizeSettings({ captureResize: '4k' }).captureResize).toBe('source'))
   it('未指定 → 既定（水増しを省く）', () => expect(normalizeSettings({}).captureResize).toBe('source'))
 })

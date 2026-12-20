@@ -18,23 +18,47 @@ import type { AppToExtensionMessage } from '../../shared/wire-messages'
 type Normalizer = (msg: unknown) => unknown
 
 // background.js を丸ごと読み込み、2 つの検査だけを取り出す。接続まわり（chrome・WebSocket・タイマー）は空にする。
-function loadBackground(): { normalizePortMessage: Normalizer; normalizeServerMessage: Normalizer } {
-  const chrome = { runtime: { onConnect: { addListener: () => {} }, onInstalled: { addListener: () => {} } } }
+function loadBackground(active = 42, state = 'normal'): {
+  normalizePortMessage: Normalizer
+  normalizeServerMessage: Normalizer
+  relay: (tabId: number, msg: unknown) => unknown
+} {
+  let connect!: (port: unknown) => void
+  let sent: unknown
+  const chrome = {
+    windows: {
+      get(_id: number, _opts: unknown, cb: (win: unknown) => void) {
+        cb({ focused: false, state, tabs: [{ id: active, active: true }] })
+      },
+    },
+    runtime: { onConnect: { addListener: (cb: typeof connect) => { connect = cb } }, onInstalled: { addListener: () => {} } } }
   class FakeWebSocket {
     static CONNECTING = 0
     static OPEN = 1
     static CLOSING = 2
     static CLOSED = 3
-    readyState = 0
+    readyState = FakeWebSocket.OPEN
     addEventListener(): void {}
     close(): void {}
-    send(): void {}
+    send(data: string): void { sent = JSON.parse(data) }
   }
   const quiet = { log: () => {}, warn: () => {}, error: () => {} }
-  return new Function(
+  const normalizers = new Function(
     'chrome', 'WebSocket', 'console', 'setTimeout', 'clearTimeout',
     `${backgroundJs}\nreturn { normalizePortMessage, normalizeServerMessage }`
   )(chrome, FakeWebSocket, quiet, () => 0, () => {})
+  return {
+    ...normalizers,
+    relay(tabId, msg) {
+      sent = undefined
+      connect({
+        name: 'shiori', sender: { tab: { id: tabId, windowId: 7 } },
+        onMessage: { addListener: (cb: Normalizer) => cb(msg) },
+        onDisconnect: { addListener: () => {} }, postMessage: () => {},
+      })
+      return sent
+    },
+  }
 }
 
 // content.js は読み込むだけでページを触るので、検査とそれが使うものだけを切り出す。
@@ -90,6 +114,40 @@ const FROM_EXTENSION: { [K in ExtensionMessage['type']]: Required<Extract<Extens
   'notice-shown': { type: 'notice-shown', requestId: 'notice-1' },
   'player-ui-missing': { type: 'player-ui-missing', host: 'tv.dmm.com' }
 }
+
+it('再生時刻とコマには実際の送信元タブを付け、接続確認はそのまま中継する', () => {
+  for (const sample of [FROM_EXTENSION.timecode, FROM_EXTENSION.frame]) {
+    expect(background.relay(42, { ...sample, tabId: 3 })).toEqual({ ...sample, tabId: 42 })
+  }
+  expect(background.relay(42, FROM_EXTENSION.ping)).toEqual({ type: 'ping' })
+})
+
+it('別画面で表示中の動画は対象にし、裏タブと最小化したウィンドウは対象から外す', () => {
+  const sample = { ...FROM_EXTENSION.timecode, focused: false }
+  expect(loadBackground().relay(42, sample)).toEqual({ ...sample, tabId: 42 })
+  for (const bg of [loadBackground(99), loadBackground(42, 'minimized')]) {
+    expect(bg.relay(42, sample)).toEqual({ type: 'tab-hidden', tabId: 42 })
+  }
+})
+
+it('スクショの終了後もリプレイのコマ通知を続ける', () => {
+  const listener = contentJs.slice(contentJs.indexOf('port.onMessage.addListener'), contentJs.indexOf('port.onDisconnect.addListener'))
+  const receive = new Function('normalizePortMessage', `
+    let handler, reportingFrames = false
+    const frameConsumers = new Set(), document = { hidden: false }
+    const port = { onMessage: { addListener(cb) { handler = cb } } }
+    function startFrameReporting() { reportingFrames = true }
+    function stopFrameReporting() { reportingFrames = false }
+    function hideArmingOverlay() {}
+    function scheduleRestorePlayerUI() {}
+    ${extractFunction(contentJs, 'setFrameReporting')}
+    ${listener}
+    return msg => { handler(msg); return reportingFrames }
+  `)(loadContentNormalizer())
+  expect(receive(TO_EXTENSION['replay-frames'])).toBe(true)
+  expect(receive(TO_EXTENSION['post-capture'])).toBe(true)
+  expect(receive({ type: 'replay-frames', active: false })).toBe(false)
+})
 
 describe('アプリ → 拡張：送った項目が 1 つも欠けずにページまで届く', () => {
   for (const sample of Object.values(TO_EXTENSION)) {

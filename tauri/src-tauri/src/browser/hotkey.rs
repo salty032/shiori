@@ -55,7 +55,7 @@ pub fn to_tauri_shortcut(hotkey: &str) -> String {
         .split('+')
         .map(|part| match part {
             "Ctrl" | "CommandOrControl" => "Control",
-            "Command" => "Super",
+            "Command" | "Meta" => "Super",
             "Up" => "ArrowUp",
             "Down" => "ArrowDown",
             "Left" => "ArrowLeft",
@@ -124,6 +124,16 @@ fn normalize_main_key(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_key_from_renderer_parses_as_super() {
+        use tauri_plugin_global_shortcut::Shortcut;
+        let key = normalize_capture_hotkey("Shift+Meta+F9").unwrap();
+        assert_eq!(
+            to_tauri_shortcut(&key).parse::<Shortcut>().unwrap(),
+            "Shift+Super+F9".parse::<Shortcut>().unwrap()
+        );
+    }
 
     #[test]
     fn normalizes_hotkeys_identically_to_shared_ts() {

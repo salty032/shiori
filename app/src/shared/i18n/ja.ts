@@ -410,7 +410,7 @@ export const ja = {
   'sort.random': 'ランダム',
 
   // ── 検索 ──
-  'search.placeholder': 'タイトルやメモを検索（/ でフォーカス）',
+  'search.placeholder': 'タイトル・メモ・画像内の文字を検索',
   'search.focusHint': '/ で検索にフォーカス',
   'search.clear': '検索をクリア',
   'search.noSuggestions': '候補がありません',
@@ -457,7 +457,7 @@ export const ja = {
   'clip.hotkeyTroubleshoot': '効かないときは、ほかのアプリ（NVIDIA App などの録画ソフト）が同じキーを使っているかもしれません。別のキーにしてください。',
   'replay.section': 'リプレイバッファ',
   'replay.enable': '直前の映像を遡って保存できるようにする',
-  'replay.enableHint': '対応サイトで動画を再生している間だけ裏で記録します（一時停止や別タブでは自動停止）。プレイヤーのUIが出ている間はその状態も写ります。',
+  'replay.enableHint': '対応サイトで動画を再生している間だけ裏で記録します。一時停止後も同じ動画なら最長30秒間、直前の映像を保存できます。別タブでは自動停止します。プレイヤーのUIが出ている間はその状態も写ります。',
   'replay.secondsLabel': '遡る秒数',
   'replay.secondsOption': '{sec}秒',
   'replay.hotkeyLabel': 'リプレイ保存ホットキー',
@@ -543,6 +543,7 @@ export const ja = {
   'toast.imported.one': '{count}枚を取り込みました',
   'toast.imported.other': '{count}枚を取り込みました',
   'toast.importAllFailed': '取り込めませんでした（{count}枚）',
+  'toast.dragFailed': 'ドラッグできませんでした。元のファイルが開けるか確認してください。',
   'toast.dragTruncated': '{requested}枚中{copied}枚のみドラッグしました（上限のため一部は対象外です）',
   'toast.tagAdded.one': 'タグ「{tag}」を追加しました',
   'toast.tagAdded.other': '{count}枚にタグ「{tag}」を追加しました',
@@ -603,7 +604,7 @@ export const ja = {
   'tour.timelineTitle': 'サイドバー下部のタイムライン表示をクリックしてください',
   'tour.timelineBody': '画像が作品ごとの時系列にまとまり、流れを追いやすくなります。',
   'tour.searchTitle': '画面上部の検索欄をクリックしてください',
-  'tour.searchBody': '作品名やメモに加えて、tag:、site:、type:、日付でも絞り込めます。',
+  'tour.searchBody': 'タイトル・メモ・画像内の文字を検索できます。tag:、site:、type:、日付でも絞り込めます。',
   'tour.exit': 'ガイドを終了',
   'tour.skipStep': 'この操作を飛ばす',
   'tour.completed': '実操作ガイドが完了しました',
@@ -679,20 +680,10 @@ export const ja = {
   'settings.usageModelAbsent': '未取得',
   'settings.videoExport': '動画の書き出し',
   'settings.captureResize': '保存する解像度',
-  // 4 つとも「上限をどこに置くか」で読めるようにする。中の 2 つが具体的な上限なので、
-  // 両端も上限の言葉で揃える——「自動」は上限を配信の映像に合わせる、「上限なし」は置かない。
-  // 「配信のまま」「画面のまま」と並べたことがあるが、どちらが大きいのか読めず分かりにくかった。
-  // 上限は「フルHD / HD」ではなく数字で出す。**HD は 720 と 1080 のどちらにも読まれる**うえ、
-  // 比べる相手（配信サービスの画質表示）が 1080p / 720p 表記なので、そちらに揃える。
-  // 説明で「落とす」を使わないのは、同じ行の「画質が下がる」と意味がぶつかり、
-  // 自動が画質を下げる設定に読めるため。
   'settings.captureResize.source': '自動',
   'settings.captureResize.fhd': '1080p',
   'settings.captureResize.hd': '720p',
-  'settings.captureResize.screen': '上限なし',
-  // **説明が要る選択肢だけ書く。**「上限なし」は言葉のとおりで、ここに足すと
-  // 「以前と同じ」のような、前を知らない人には何も伝わらない補足になる。
-  'settings.captureResizeHint': '自動は配信の解像度に合わせ、引き伸ばされた分は保存しません。1080p・720p は、配信がそれより高いと画質が下がります。',
+  'settings.captureResizeHint': '静止画・録画・リプレイに共通です。自動は配信の解像度に合わせ、1080p・720p はそれぞれの高さを上限にします。',
   'settings.videoExportFormat': '書き出し形式',
   'settings.videoExportFormat.original': '元の形式',
   'settings.videoExportFormat.h264': 'すべて mp4',
@@ -700,7 +691,7 @@ export const ja = {
   'settings.exportHint': 'キャプチャと取り込んだ素材を、タグ・メモ・タイムシートと一緒にフォルダへ保存します。',
   'settings.stoppedCount.one': '{count}枚で中止しました',
   'settings.stoppedCount.other': '{count}枚で中止しました',
-  'settings.exportFailed': 'エクスポートに失敗しました',
+  'settings.exportFailed': 'エクスポートが完了しませんでした。書き出し先はバックアップとして使えません。原本の保存先が接続されているか、空き容量があるか確認してください。',
   'settings.exporting': 'エクスポート中...',
   'settings.exportLibrary': 'ライブラリをエクスポート...',
   'settings.import': 'インポート',

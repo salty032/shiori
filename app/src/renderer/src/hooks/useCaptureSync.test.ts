@@ -47,3 +47,22 @@ it('件数取得済みの新着通知でも、遅延まとめ処理で件数を�
   expect(useImageStore.getState().gridTotalCount).toBe(2)
   expect(countImages).toHaveBeenCalledTimes(1)
 })
+
+it('取り込み後の文字認識は検索中だけまとめて反映し、新着にはしない', async () => {
+  let indexed!: () => void
+  const listImages = vi.fn(async () => [captured])
+  vi.stubGlobal('api', {
+    listImages, countImages: vi.fn(async () => 1),
+    onCapture: () => () => {},
+    onImportOcrIndexed: (cb: () => void) => { indexed = cb; return () => {} },
+  })
+  renderHook(() => useCaptureSync({ onLibraryChanged: vi.fn(), showToast: vi.fn(), timelineActive: false }))
+  indexed()
+  await vi.advanceTimersByTimeAsync(300)
+  expect(listImages).not.toHaveBeenCalled()
+  useFilterStore.setState({ committedSearch: '字幕' })
+  await act(async () => { indexed(); indexed(); await vi.advanceTimersByTimeAsync(300) })
+  expect(listImages).toHaveBeenCalledTimes(1)
+  expect(useImageStore.getState().gridImages[0].id).toBe(captured.id)
+  expect(useImageStore.getState().newIds.size).toBe(0)
+})

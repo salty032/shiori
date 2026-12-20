@@ -207,9 +207,15 @@ pub fn add_tags_bulk_for_image(
         return Ok(());
     }
     let tx = conn.transaction().map_err(|e| e.to_string())?;
+    insert_tags(&tx, image_id, tags_list)?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+pub(super) fn insert_tags(tx: &Connection, image_id: i64, tags_list: &[ImageTag]) -> Result<(), String> {
+    if tags_list.is_empty() { return Ok(()); }
     let exists: bool = tx
-        .query_row("SELECT 1 FROM images WHERE id = ?", [image_id], |_| Ok(true))
-        .unwrap_or(false);
+        .query_row("SELECT EXISTS(SELECT 1 FROM images WHERE id = ?)", [image_id], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
     if !exists {
         return Ok(());
     }
@@ -237,7 +243,7 @@ pub fn add_tags_bulk_for_image(
                 .map_err(|e| e.to_string())?;
         }
     }
-    tx.commit().map_err(|e| e.to_string())
+    Ok(())
 }
 
 /// Deletes all AI-sourced image_tags across the library and prunes any resulting orphan tags,

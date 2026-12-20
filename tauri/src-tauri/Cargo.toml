@@ -7,7 +7,7 @@ description = "Shiori v2 — anime capture & clip library (Tauri + Rust)"
 
 [lib]
 name = "shiori_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [features]
 default = []
@@ -40,9 +40,11 @@ futures-util = "0.3"
 uuid = { version = "1", features = ["v4"] }
 url = "2"
 base64 = "0.23"
+tempfile = "3"
 sha2 = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "system-proxy"] }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "api-31"] }
+rusty-leveldb = "4"
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.62"
@@ -74,9 +76,6 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-[dev-dependencies]
-tempfile = "3"
 
 [profile.dev]
 # Skip 250+ MB MSVC PDB symbol generation for static ONNX Runtime during dev/test links

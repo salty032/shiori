@@ -179,7 +179,7 @@ function observeVideo(video) {
 
 // 定期送信 — 動画が再生中なら送信、フォーカスがなくて動画も止まっているタブはスキップ
 function sendTimecode(options = {}) {
-  if (!port) return
+  if (!port || document.hidden) return
   const video = getVideo()
   if (!document.hasFocus() && (!video || video.paused)) return
   postTimecode(buildPayload(), options)
@@ -191,14 +191,16 @@ function sendTimecode(options = {}) {
 //   2回目: ペイント後に発火 → その時点でタイムコードを返す
 // immediate=true（録画用）: rAF なしで即時応答（UI 変更がないため rAF 不要）
 function sendTimecodeNow(requestId, immediate) {
-  if (!port) return
+  if (!port || document.hidden) return
   const payload = buildPayload()
   if (requestId != null) {
     payload.requestId = requestId
     if (immediate) {
       postTimecode(payload, { force: true, bypassThrottle: true })
     } else {
-      requestAnimationFrame(() => requestAnimationFrame(() => postTimecode(payload, { force: true, bypassThrottle: true })))
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (!document.hidden) postTimecode(payload, { force: true, bypassThrottle: true })
+      }))
     }
   } else {
     postTimecode(payload, { force: true })
@@ -273,7 +275,8 @@ function normalizePortMessage(msg) {
 // 動画が一時停止中かつタブ非フォーカスだと sendTimecode が送られず port/WS が無通信になり、
 // Chrome が MV3 Service Worker をアイドル停止 → port 切断 → SW 再起動というチャーンが起きる。
 // 無通信を防ぐため、接続中は一定間隔で ping を送って SW/WS 双方のアイドルタイマーを更新する。
-const PING_INTERVAL_MS = 20000
+// 一時停止中はタイムコードが変わらないため、アプリの受信判定（15秒）より短くする。
+const PING_INTERVAL_MS = 5000
 let pingInterval = null
 
 // 拡張が読み込み直されると、このページに残っている古い部分は拡張と話せなくなる（chrome.runtime.id が消える）。
@@ -342,7 +345,7 @@ function connectPort() {
       hidePlayerUI(safeMsg.holdMs, safeMsg.video)
       cleanVideoFrame()
       // 動画クリップ録画のときだけコマ通知を出す（スクショは1枚なので不要）
-      if (safeMsg.video) startFrameReporting()
+      if (safeMsg.video && !document.hidden) setFrameReporting('recording', true)
     } else if (safeMsg.type === 'clip-arming') {
       showArmingOverlay(safeMsg.label)
     } else if (safeMsg.type === 'clip-armed') {
@@ -356,12 +359,11 @@ function connectPort() {
         }))
       }
     } else if (safeMsg.type === 'post-capture') {
-      stopFrameReporting()
+      setFrameReporting('recording', false)
       hideArmingOverlay()
       scheduleRestorePlayerUI(safeMsg.immediate)
     } else if (safeMsg.type === 'replay-frames') {
-      if (safeMsg.active) startFrameReporting()
-      else stopFrameReporting()
+      setFrameReporting('replay', safeMsg.active && !document.hidden)
     } else if (safeMsg.type === 'notice') {
       showShioriNotice(safeMsg.level, safeMsg.message, safeMsg.pending)
       // 出したことをアプリへ返す。**返らなかった知らせはアプリの画面に回る**（別のタブを見ていた等）。
@@ -384,6 +386,24 @@ function connectPort() {
   })
 }
 
+// スクショの post-capture がリプレイのコマ通知まで停止しないようにする。
+const frameConsumers = new Set()
+function setFrameReporting(kind, active) {
+  if (active) frameConsumers.add(kind)
+  else frameConsumers.delete(kind)
+  if (frameConsumers.size && !reportingFrames) startFrameReporting()
+  if (!frameConsumers.size && reportingFrames) stopFrameReporting()
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    frameConsumers.clear()
+    stopFrameReporting()
+    try { port?.postMessage({ type: 'tab-hidden' }) } catch {}
+  } else {
+    sendTimecode({ force: true, bypassThrottle: true })
+  }
+})
 window.addEventListener('focus', () => sendTimecode({ force: true }))
 window.addEventListener('pagehide', () => {
   clearInterval(timecodeInterval)

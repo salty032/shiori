@@ -13,9 +13,8 @@
 
 // コマ再生で先に作っておく行の数。1 コマ 0.1 秒でも、飛ぶ時間の長い所（〜60ms）が続いて追いつかれないだけの余裕。
 export const PREFETCH_AHEAD = 8
-// 手動コマ送りキャッシュの画素メモリ上限（約 200MB: 1080p で約 24 コマ、720p で 32 コマ、4K で 8 コマ）。
+// 先読みキャッシュの画素メモリ上限（200 MiB。4K で 6 コマ、8K で 1 コマ）。
 export const MAX_CACHE_BYTES = 200 * 1024 * 1024
-const MIN_CACHE_FRAMES = 8
 const MAX_CACHE_FRAMES = 32
 // 1 枚作るのを待つ上限。超えたらその行は諦める（呼ぶ側は表の動画で映す）。
 const CAPTURE_TIMEOUT_MS = 1500
@@ -71,22 +70,28 @@ export class FramePrefetcher {
    */
   seed(row: number, video: HTMLVideoElement): void {
     if (this.disposed || this.bitmaps.has(row) || this.inFlight.has(row)) return
-    if (video.seeking || video.readyState < 2) return
+    if (video.seeking || video.readyState < 2 || !frameCacheBudget(video.videoWidth, video.videoHeight)) return
     this.inFlight.add(row)
-    void createImageBitmap(video)
-      .then((bitmap) => {
-        this.inFlight.delete(row)
-        if (this.disposed || this.bitmaps.has(row) || (this.keep !== null && !this.keep.has(row) && !this.waiting.has(row))) {
-          bitmap.close()
-          return
-        }
-        this.bitmaps.set(row, bitmap)
-        this.queue = this.queue.filter((r) => r !== row)
-        this.settle(row, bitmap)
-      })
-      .catch(() => {
-        this.inFlight.delete(row)
-      })
+    void this.seedFromVideo(row, video)
+  }
+
+  private async seedFromVideo(row: number, video: HTMLVideoElement): Promise<void> {
+    let bitmap: ImageBitmap
+    try {
+      bitmap = await createImageBitmap(video)
+    } catch {
+      this.settle(row, null)
+      return
+    } finally {
+      this.inFlight.delete(row)
+    }
+    if (this.disposed || this.bitmaps.has(row) || (this.keep !== null && !this.keep.has(row) && !this.waiting.has(row))) {
+      bitmap.close()
+      return
+    }
+    if (!this.storeBitmap(row, bitmap)) return
+    this.queue = this.queue.filter((r) => r !== row)
+    this.settle(row, bitmap)
   }
 
   // rows の絵を（まだ無ければ）作る。順番どおりに作る。範囲の外の絵は捨てる。
@@ -94,6 +99,10 @@ export class FramePrefetcher {
     if (this.disposed) return
     const keep = new Set(rows)
     this.keep = keep
+    // 先読み範囲が変わり、キューから消える行を待ち続けない。
+    for (const row of this.waiting.keys()) {
+      if (!keep.has(row) && !this.inFlight.has(row)) this.settle(row, null)
+    }
     for (const [row, bitmap] of this.bitmaps) {
       if (!keep.has(row)) { bitmap.close(); this.bitmaps.delete(row) }
     }
@@ -116,7 +125,12 @@ export class FramePrefetcher {
     if (this.keep) this.keep.add(row)
     return new Promise((resolve) => {
       const list = this.waiting.get(row) ?? []
-      list.push(resolve)
+      // loadeddata や画像生成の完了が来ないときも、表の動画で再生を続ける。
+      const timer = setTimeout(() => this.settle(row, null), CAPTURE_TIMEOUT_MS)
+      list.push((bitmap) => {
+        clearTimeout(timer)
+        resolve(bitmap)
+      })
       this.waiting.set(row, list)
       if (!this.inFlight.has(row) && !this.queue.includes(row)) {
         this.queue.unshift(row)
@@ -164,7 +178,7 @@ export class FramePrefetcher {
         if (this.bitmaps.has(row)) { this.settle(row, this.bitmaps.get(row)!); continue }
         if (this.inFlight.has(row)) continue
         this.inFlight.add(row)
-        const bitmap = await this.capture(worker.video, row)
+        const bitmap = await this.capture(worker.video, row).catch(() => null)
         this.inFlight.delete(row)
         if (this.disposed) { bitmap?.close(); return }
         if (bitmap) {
@@ -172,9 +186,7 @@ export class FramePrefetcher {
             bitmap.close()
             continue
           }
-          const prev = this.bitmaps.get(row)
-          if (prev) prev.close()
-          this.bitmaps.set(row, bitmap)
+          if (!this.storeBitmap(row, bitmap)) continue
         }
         this.settle(row, bitmap)
       }
@@ -202,6 +214,19 @@ export class FramePrefetcher {
       console.warn('[frame-play] prefetch capture failed', err)
       return null
     }
+  }
+
+  // 解像度の変化や範囲外から遅れて届く絵にも、実寸で上限を適用する。
+  private storeBitmap(row: number, bitmap: ImageBitmap): boolean {
+    let bytes = bitmap.width * bitmap.height * 4
+    for (const cached of this.bitmaps.values()) bytes += cached.width * cached.height * 4
+    if (bytes > MAX_CACHE_BYTES) {
+      bitmap.close()
+      this.settle(row, null)
+      return false
+    }
+    this.bitmaps.set(row, bitmap)
+    return true
   }
 
   private settle(row: number, bitmap: ImageBitmap | null): void {
@@ -238,7 +263,7 @@ export function frameCacheBudget(width: number, height: number): number {
   const w = width > 0 ? width : 1920
   const h = height > 0 ? height : 1080
   const bytesPerFrame = w * h * 4
-  return Math.max(MIN_CACHE_FRAMES, Math.min(MAX_CACHE_FRAMES, Math.floor(MAX_CACHE_BYTES / bytesPerFrame)))
+  return Math.min(MAX_CACHE_FRAMES, Math.floor(MAX_CACHE_BYTES / bytesPerFrame))
 }
 
 /**

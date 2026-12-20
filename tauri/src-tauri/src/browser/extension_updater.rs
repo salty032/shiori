@@ -26,7 +26,9 @@ pub fn bundled_ext_path() -> Option<PathBuf> {
             candidates.push(parent.join("extension"));
         }
     }
-    candidates.into_iter().find(|p| p.join("manifest.json").is_file())
+    candidates
+        .into_iter()
+        .find(|p| p.join("manifest.json").is_file())
 }
 
 pub fn installed_extension_path(paths: &AppPaths) -> PathBuf {
@@ -69,58 +71,44 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
     Ordering::Equal
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path, defer_manifest: bool) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
+// The unpacked extension can share a directory with old captures. Never walk or
+// prune the destination. Only replace files explicitly shipped in the flat bundle.
+fn sync_bundle(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::fs;
+    use std::io::Write;
+    fs::create_dir_all(dst)?;
+    let mut files = Vec::new();
+    for entry in fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str.starts_with('.') {
+        if name == "manifest.json" || !entry.file_type()?.is_file() {
             continue;
         }
-        if defer_manifest && name_str == "manifest.json" {
-            continue;
-        }
-        let s = entry.path();
-        let d = dst.join(&name);
-        if entry.file_type()?.is_dir() {
-            copy_dir_recursive(&s, &d, false)?;
-        } else {
-            std::fs::copy(&s, &d)?;
+        if matches!(
+            entry.path().extension().and_then(|e| e.to_str()),
+            Some("js" | "json" | "png")
+        ) {
+            files.push(name);
         }
     }
-    Ok(())
-}
-
-fn prune_extras(src: &Path, dst: &Path) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dst)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name.to_string_lossy() == "manifest.json" {
+    files.push("manifest.json".into());
+    for name in files {
+        let target = dst.join(&name);
+        let bytes = fs::read(src.join(&name))?;
+        if fs::metadata(&target).is_ok_and(|m| m.len() == bytes.len() as u64)
+            && fs::read(&target).is_ok_and(|old| old == bytes)
+        {
             continue;
         }
-        let s = src.join(&name);
-        let d = entry.path();
-        if !s.exists() {
-            if d.is_dir() {
-                let _ = std::fs::remove_dir_all(&d);
-            } else {
-                let _ = std::fs::remove_file(&d);
-            }
-            continue;
-        }
-        if d.is_dir() {
-            prune_extras(&s, &d)?;
+        let tmp = dst.join(format!(".update-{}", uuid::Uuid::new_v4()));
+        let mut file = fs::File::create_new(&tmp)?;
+        let written = file.write_all(&bytes);
+        drop(file);
+        if let Err(err) = written.and_then(|_| fs::rename(&tmp, &target)) {
+            let _ = fs::remove_file(tmp);
+            return Err(err);
         }
     }
-    Ok(())
-}
-
-/// Copies bundled extension files into `dst`, placing `manifest.json` last as commit marker.
-pub fn copy_extension_update(src: &Path, dst: &Path) -> std::io::Result<()> {
-    copy_dir_recursive(src, dst, true)?;
-    prune_extras(src, dst)?;
-    std::fs::copy(src.join("manifest.json"), dst.join("manifest.json"))?;
     Ok(())
 }
 
@@ -135,11 +123,13 @@ pub fn check_extension_update(paths: &AppPaths) -> Option<String> {
 
     let needs_copy = match installed_ver.as_deref() {
         None => true,
-        Some(iv) => compare_versions(&bundled_ver, iv) == Ordering::Greater,
+        Some(iv) => compare_versions(&bundled_ver, iv) != Ordering::Less,
     };
     if needs_copy {
-        if let Err(err) = copy_extension_update(&bundled, &installed) {
-            crate::system::diag_log::log_warn(&format!("[ext-update] sync failed (non-fatal): {err}"));
+        if let Err(err) = sync_bundle(&bundled, &installed) {
+            crate::system::diag_log::log_warn(&format!(
+                "[ext-update] sync failed (non-fatal): {err}"
+            ));
         }
     }
     Some(bundled_ver)
@@ -158,7 +148,7 @@ mod tests {
     }
 
     #[test]
-    fn copies_extension_and_prunes_obsolete_files() {
+    fn upgrades_preserve_unknown_files_and_refresh_same_version() {
         let tmp = tempdir().unwrap();
         let src = tmp.path().join("src");
         let dst = tmp.path().join("dst");
@@ -168,9 +158,18 @@ mod tests {
         std::fs::write(src.join("background.js"), "console.log('new')").unwrap();
         std::fs::write(dst.join("obsolete.js"), "old").unwrap();
 
-        copy_extension_update(&src, &dst).unwrap();
+        let media = dst.join("画像").join("2026-12");
+        std::fs::create_dir_all(&media).unwrap();
+        let original = media.join("cap_test.png");
+        std::fs::write(&original, b"original").unwrap();
+        std::fs::write(dst.join("manifest.json"), r#"{"version":"1.9.3"}"#).unwrap();
+        sync_bundle(&src, &dst).unwrap();
+        std::fs::write(src.join("background.js"), b"stable").unwrap();
+        sync_bundle(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(dst.join("background.js")).unwrap(), b"stable");
+        assert_eq!(std::fs::read(original).unwrap(), b"original");
         assert_eq!(read_version(&dst).as_deref(), Some("2.0.0"));
         assert!(dst.join("background.js").is_file());
-        assert!(!dst.join("obsolete.js").exists());
+        assert!(dst.join("obsolete.js").exists());
     }
 }

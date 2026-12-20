@@ -9,6 +9,9 @@
 LangString SHIORI_CAPTURE_ROOT_IN_INSTALL_DIR 1033 "Captures or recordings are stored in Shiori's installation folder. Updating now would delete them, so the update was stopped.$\r$\n$\r$\nIn Settings > Data, change the save location to a different folder. When you change it, choose $\"Move$\" to move the captures and recordings in the installation folder to the new location too. Then try the update again."
 LangString SHIORI_CAPTURE_ROOT_IN_INSTALL_DIR 1041 "Shiori のインストール先に、キャプチャや録画が入っています。このまま更新すると消えてしまうため、更新を中止しました。$\r$\n$\r$\n設定 > データ で、保存先を別のフォルダに変更してください。変更するときに『移動する』を選ぶと、インストール先のキャプチャや録画も新しい保存先へ移ります。そのあと、もう一度更新してください。"
 
+LangString SHIORI_UNSAFE_UPDATE 1033 "Shiori could not safely check or remove the previous installation. Close Shiori and check folder access. Do not delete your library."
+LangString SHIORI_UNSAFE_UPDATE 1041 "以前のインストール先の安全確認または旧版の終了処理ができませんでした。ライブラリは削除せず、Shiori を終了してフォルダのアクセス権を確認してください。"
+
 !ifndef BUILD_UNINSTALLER
 !include "FileFunc.nsh"
 !define SHIORI_LEGACY_UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\fc11dcfd-5d64-5cbf-b27c-f2b7456b5e1f"
@@ -31,7 +34,7 @@ Function shioriResolveLegacyDir
   StrCpy $shioriLegacyDir ""
 checkLegacyExists:
   StrCmp $shioriLegacyDir "" checkFallbackDir
-  IfFileExists "$shioriLegacyDir\*.*" doneLegacyResolve
+  Goto doneLegacyResolve
 checkFallbackDir:
   IfFileExists "$LOCALAPPDATA\Programs\Shiori\Uninstall Shiori.exe" 0 clearLegacyDir
   StrCpy $shioriLegacyDir "$LOCALAPPDATA\Programs\Shiori"
@@ -43,12 +46,16 @@ FunctionEnd
 
 Function shioriPreReinstallCheck
   StrCmp $INSTDIR "" checkLegacyInteractive
+  IfFileExists "$INSTDIR\*.*" 0 checkLegacyInteractive
   StrCpy $shioriScanBase $INSTDIR
   Push $R9
   Push ""
   Call shioriFindMedia
   Pop $R9
   StrCmp $R9 "" noInstMedia
+  StrCmp $R9 "!unsafe" 0 +3
+  MessageBox MB_OK|MB_ICONSTOP|MB_TOPMOST "$(SHIORI_UNSAFE_UPDATE)"
+  Quit
   Pop $R9
   MessageBox MB_OK|MB_ICONSTOP|MB_TOPMOST "$(SHIORI_CAPTURE_ROOT_IN_INSTALL_DIR)"
   Quit
@@ -65,6 +72,9 @@ checkLegacyInteractive:
   Call shioriFindMedia
   Pop $R9
   StrCmp $R9 "" noLegacyMedia
+  StrCmp $R9 "!unsafe" 0 +3
+  MessageBox MB_OK|MB_ICONSTOP|MB_TOPMOST "$(SHIORI_UNSAFE_UPDATE)"
+  Quit
   Pop $R9
   MessageBox MB_OK|MB_ICONSTOP|MB_TOPMOST "$(SHIORI_CAPTURE_ROOT_IN_INSTALL_DIR)"
   Quit
@@ -81,28 +91,56 @@ Function shioriFindMedia
   Push $R2
   Push $R3
   Push $R4
+  Push $R5
+  Push $R6
   StrCpy $R3 ""
-
-  StrCmp $shioriScanBase "" done
-  ClearErrors
-  FindFirst $R1 $R2 "$shioriScanBase$R0\*.*"
-  IfErrors done
+  StrCpy $R1 -1
+  ; WIN32_FIND_DATAW (592 bytes, cFileName at offset 44).
+  ; FindNext alone cannot distinguish end-of-list from an I/O failure.
+  System::Alloc 592
+  Pop $R5
+  StrCmp $R5 0 unsafe
+  StrCpy $R6 "$shioriScanBase$R0"
+  StrCmp $R6 "$APPDATA\Shiori" unsafe
+  System::Call 'kernel32::GetFileAttributesW(w R6) i.R4'
+  IntOp $R4 $R4 & 0x400
+  StrCmp $R4 0 0 unsafe
+  StrCpy $R6 "$shioriScanBase$R0\*"
+  System::Call 'kernel32::FindFirstFileW(w R6, p R5) p.R1 ?e'
+  Pop $R4
+  StrCmp $R1 -1 0 loop
+  ; ERROR_FILE_NOT_FOUND is valid only for an already checked empty directory.
+  StrCmp $R4 2 done unsafe
 
   loop:
-    StrCmp $R2 "" done
+    IntOp $R6 $R5 + 44
+    System::Call '*$R6(&w260 .R2)'
+    StrCmp $R2 "" unsafe
     StrCmp $R2 "." next
     StrCmp $R2 ".." next
-    IfFileExists "$shioriScanBase$R0\$R2\*.*" isDir isFile
-
-  isDir:
-    StrCmp "$R0\$R2" "\extension" next
-    StrCmp "$R0\$R2" "\resources\extension" next
+    System::Call '*$R5(i .R4)'
+    IntOp $R6 $R4 & 0x400
+    StrCmp $R6 0 0 unsafe
+    IntOp $R6 $R4 & 0x10
+    StrCmp $R6 0 isFile
     Push "$R0\$R2"
     Call shioriFindMedia
     Pop $R3
     StrCmp $R3 "" next done
 
   isFile:
+    StrCmp $R2 "Shiori.db" unsafe
+    StrCmp $R2 "Shiori.db-wal" unsafe
+    StrCmp $R2 "settings.json" unsafe
+    ; Only bundled icons are exempt, including in legacy Electron installations.
+    StrCmp $R0 "\extension" icon
+    StrCmp $R0 "\resources\extension" icon checkMedia
+  icon:
+    StrCmp $R2 "icon16.png" next
+    StrCmp $R2 "icon32.png" next
+    StrCmp $R2 "icon48.png" next
+    StrCmp $R2 "icon128.png" next
+  checkMedia:
     StrCpy $R4 $R2 "" -4
     StrCmp $R4 ".png" found
     StrCmp $R4 ".jpg" found
@@ -119,11 +157,18 @@ Function shioriFindMedia
     Goto done
 
   next:
-    FindNext $R1 $R2
-    Goto loop
-
+    System::Call 'kernel32::FindNextFileW(p R1, p R5) i.R6 ?e'
+    Pop $R4
+    StrCmp $R6 0 0 loop
+    StrCmp $R4 18 done ; ERROR_NO_MORE_FILES
+  unsafe:
+    StrCpy $R3 "!unsafe"
   done:
-    FindClose $R1
+    StrCmp $R1 -1 +2
+    System::Call 'kernel32::FindClose(p R1)'
+    System::Free $R5
+    Pop $R6
+    Pop $R5
     StrCpy $R0 $R3
     Pop $R4
     Pop $R3
@@ -158,6 +203,25 @@ Function shioriDetectStartupBeforeLegacyUninstall
 FunctionEnd
 !endif
 
+; Call only after checking the installation directory. The test uses a
+; WriteUninstaller stub in a private temporary folder, with no registry lookup.
+!macro shioriWaitForLegacy success failure
+  InitPluginsDir
+  Push $R9
+  ClearErrors
+  CopyFiles /SILENT "$shioriLegacyDir\Uninstall Shiori.exe" "$PLUGINSDIR\shiori-old.exe"
+  IfErrors legacyWaitFailed
+  ExecWait '"$PLUGINSDIR\shiori-old.exe" /currentuser /S /KEEP_APP_DATA --updated _?=$shioriLegacyDir' $R9
+  IfErrors legacyWaitFailed
+  StrCmp $R9 0 0 legacyWaitFailed
+  IfFileExists "$shioriLegacyDir\Shiori.exe" legacyWaitFailed
+  Pop $R9
+  Goto ${success}
+legacyWaitFailed:
+  Pop $R9
+  Goto ${failure}
+!macroend
+
 !macro NSIS_HOOK_PREINSTALL
   ; 1. Protect user media inside target $INSTDIR
   StrCpy $shioriScanBase $INSTDIR
@@ -166,6 +230,9 @@ FunctionEnd
   Call shioriFindMedia
   Pop $R9
   StrCmp $R9 "" shioriInstCaptureCheckDone
+  StrCmp $R9 "!unsafe" 0 +3
+  MessageBox MB_OK|MB_ICONSTOP|MB_TOPMOST "$(SHIORI_UNSAFE_UPDATE)"
+  Quit
   Pop $R9
   MessageBox MB_OK|MB_ICONSTOP|MB_TOPMOST "$(SHIORI_CAPTURE_ROOT_IN_INSTALL_DIR)"
   Abort
@@ -176,7 +243,7 @@ shioriInstCaptureCheckDone:
   ;    BEFORE Tauri creates its own shortcuts and Uninstall entry.
   Call shioriResolveLegacyDir
   StrCmp $shioriLegacyDir "" shioriLegacyCleanupDone
-  StrCmp $shioriLegacyDir $INSTDIR shioriLegacyCleanupDone
+  StrCmp $shioriLegacyDir $INSTDIR shioriLegacyFailed
 
   StrCpy $shioriScanBase $shioriLegacyDir
   Push $R9
@@ -184,6 +251,9 @@ shioriInstCaptureCheckDone:
   Call shioriFindMedia
   Pop $R9
   StrCmp $R9 "" shioriLegacyMediaSafe
+  StrCmp $R9 "!unsafe" 0 +3
+  MessageBox MB_OK|MB_ICONSTOP|MB_TOPMOST "$(SHIORI_UNSAFE_UPDATE)"
+  Quit
   Pop $R9
   MessageBox MB_OK|MB_ICONSTOP|MB_TOPMOST "$(SHIORI_CAPTURE_ROOT_IN_INSTALL_DIR)"
   Abort
@@ -192,8 +262,12 @@ shioriLegacyMediaSafe:
 
   IfFileExists "$shioriLegacyDir\Uninstall Shiori.exe" 0 shioriLegacyCleanupDone
   Call shioriDetectStartupBeforeLegacyUninstall
-  ; electron-builder per-user NSIS uninstaller accepts /currentuser /S
-  ExecWait '"$shioriLegacyDir\Uninstall Shiori.exe" /currentuser /S'
+  ; Run a copy with _?= so ExecWait observes the real NSIS uninstaller.
+  ; --updated selects electron-builder's rollback-on-busy path.
+  !insertmacro shioriWaitForLegacy shioriLegacyCleanupDone shioriLegacyFailed
+shioriLegacyFailed:
+  MessageBox MB_OK|MB_ICONSTOP|MB_TOPMOST "$(SHIORI_UNSAFE_UPDATE)"
+  Abort
 shioriLegacyCleanupDone:
 !macroend
 

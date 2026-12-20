@@ -156,6 +156,7 @@ pub fn run_clipboard_paste(
                     image_path: dest_file.to_string_lossy().to_string(),
                 },
             );
+            super::import_ocr::enqueue(app, id);
             let tag_target = if thumb_ok { thumb_file } else { dest_file };
             spawn_auto_tag(app.clone(), db.clone(), tagger.clone(), id, tag_target, false);
             ClipboardPasteResult {
@@ -183,6 +184,7 @@ pub fn run_clipboard_copy_image(
     db: &ShioriDb,
     settings_store: &SettingsStore,
     image_id: i64,
+    owner: Option<isize>,
 ) -> bool {
     if image_id <= 0 {
         return false;
@@ -197,7 +199,7 @@ pub fn run_clipboard_copy_image(
     let Some(safe_path) = db.resolve_media_path(image_id, "media", &bases) else {
         return false;
     };
-    write_clipboard_image_from_path(&safe_path)
+    write_clipboard_image_from_path(&safe_path, owner)
 }
 
 /// Imports local files or dropped folders into the Shiori library (`app/src/main/ipc/ipc-import.ts`).
@@ -356,6 +358,7 @@ pub fn run_import_files(
                     },
                 );
                 if is_image {
+                    super::import_ocr::enqueue(app, id);
                     let tag_target = thumb_path_opt.unwrap_or(dest_file);
                     spawn_auto_tag(app.clone(), db.clone(), tagger.clone(), id, tag_target, false);
                 }

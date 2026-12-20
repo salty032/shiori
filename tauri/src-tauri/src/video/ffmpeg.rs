@@ -691,7 +691,11 @@ pub fn get_video_frame_pts(ffmpeg: &Path, video_path: &Path) -> Vec<f64> {
     let reader_handle = thread::spawn(move || -> Vec<f64> {
         let mut pts = Vec::new();
         let reader = BufReader::new(stderr_pipe);
-        for line in reader.lines().map_while(Result::ok) {
+        for line in reader.lines() {
+            let Ok(line) = line else {
+                aborted_reader.store(true, Ordering::SeqCst);
+                return Vec::new();
+            };
             if let Some(v) = parse_pts_line(&line) {
                 pts.push(v);
                 if pts.len() > MAX_ANALYZED_FRAMES {
@@ -712,7 +716,10 @@ pub fn get_video_frame_pts(ffmpeg: &Path, video_path: &Path) -> Vec<f64> {
             break;
         }
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => {
+                if !status.success() { aborted.store(true, Ordering::SeqCst); }
+                break;
+            }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     timed_out = true;
@@ -723,7 +730,9 @@ pub fn get_video_frame_pts(ffmpeg: &Path, video_path: &Path) -> Vec<f64> {
                 thread::sleep(Duration::from_millis(20));
             }
             Err(_) => {
+                aborted.store(true, Ordering::SeqCst);
                 let _ = child.kill();
+                let _ = child.wait();
                 break;
             }
         }
@@ -939,28 +948,24 @@ pub fn mux_video_and_pcm_audio(
 /// Losslessly remuxes a video-only intermediate `.mkv` recording into a fast-start `.mp4`
 /// (`-c:v copy -an -movflags +faststart`), preserving exact VFR 1ms PTS.
 pub fn remux_video_to_mp4(ffmpeg: &Path, video_in: &Path, out_mp4: &Path) -> Result<(), String> {
-    let mut child = ffmpeg_command(ffmpeg)
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-i",
-            &video_in.to_string_lossy(),
-            "-map",
-            "0:v:0",
-            "-c:v",
-            "copy",
-            "-an",
-            "-movflags",
-            "+faststart",
-            &out_mp4.to_string_lossy(),
-        ])
+    remux_video_only(ffmpeg, video_in, out_mp4)
+}
+
+// Streaming Matroska headers have no duration or seek index. Finalize even
+// silent VP8 replays through a seekable WebM muxer, without re-encoding.
+pub fn remux_video_only(ffmpeg: &Path, video_in: &Path, output: &Path) -> Result<(), String> {
+    let mut command = ffmpeg_command(ffmpeg);
+    command.args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(video_in).args(["-map", "0:v:0", "-c:v", "copy", "-an"]);
+    if output.extension().is_some_and(|e| e == "mp4") {
+        command.args(["-movflags", "+faststart"]);
+    }
+    let mut child = command.arg(output)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("Failed to spawn ffmpeg mp4 remux: {e}"))?;
+        .map_err(|e| format!("Failed to spawn ffmpeg video remux: {e}"))?;
 
     let mut stderr_pipe = child.stderr.take();
     let stderr_handle = thread::spawn(move || {
@@ -974,7 +979,7 @@ pub fn remux_video_to_mp4(ffmpeg: &Path, video_in: &Path, out_mp4: &Path) -> Res
     let status = wait_child_with_timeout(&mut child, FFMPEG_TIMEOUT)?;
     let err_text = stderr_handle.join().unwrap_or_default();
     if !status.success() {
-        return Err(format!("ffmpeg mp4 remux failed ({status}): {err_text}"));
+        return Err(format!("ffmpeg video remux failed ({status}): {err_text}"));
     }
     Ok(())
 }
@@ -986,7 +991,6 @@ const TRIM_FALLBACK_BITRATE: u32 = 8_000_000;
 const TRIM_MIN_BITRATE: u32 = 4_000_000;
 const TRIM_MAX_BITRATE: u32 = 32_000_000;
 const TRIM_KEYFRAME_INTERVAL_FRAMES: &str = "10";
-const TRIM_WHOLE_CLIP_TOLERANCE_SEC: f64 = 0.01;
 
 const H264_ENCODER: &str = "libopenh264";
 const H264_BITS_PER_PIXEL: f64 = 0.16;
@@ -1096,7 +1100,18 @@ pub fn get_video_meta(ffmpeg: &Path, input_path: &Path) -> Result<VideoMeta, Str
 
     let _ = wait_child_with_timeout(&mut child, FFPROBE_TIMEOUT)?;
     let stderr = stderr_handle.join().unwrap_or_default();
-    Ok(parse_video_meta_stderr(&stderr))
+    let mut meta = parse_video_meta_stderr(&stderr);
+    // Legacy silent replays were copied straight from the streaming muxer.
+    if meta.duration.is_none() && input_path.extension().is_some_and(|e| e.eq_ignore_ascii_case("webm")) {
+        if let Some(pts) = get_video_packet_pts(ffmpeg, input_path) {
+            if pts.len() >= 2 {
+                let last = pts[pts.len() - 1];
+                let step = (last - pts[pts.len() - 2]).clamp(0.001, 0.25);
+                meta.duration = Some(last + step);
+            }
+        }
+    }
+    Ok(meta)
 }
 
 pub fn get_video_duration(ffmpeg: &Path, input_path: &Path) -> Option<f64> {
@@ -1152,6 +1167,7 @@ pub fn trim_webm<F>(
     in_sec: f64,
     out_sec: f64,
     remove_audio: bool,
+    copy_video: bool,
     mut on_progress: F,
 ) -> Result<(), String>
 where
@@ -1165,17 +1181,13 @@ where
         .map(|s| s.eq_ignore_ascii_case("mp4"))
         .unwrap_or(false);
 
-    let whole_clip = in_sec <= 0.0
-        && src_duration
-            .map(|d| out_sec >= d - TRIM_WHOLE_CLIP_TOLERANCE_SEC)
-            .unwrap_or(false);
     let same_container = input_path
         .extension()
         .and_then(|s| s.to_str())
         .zip(out_path.extension().and_then(|s| s.to_str()))
         .map(|(a, b)| a.eq_ignore_ascii_case(b))
         .unwrap_or(false);
-    if remove_audio && whole_clip && same_container {
+    if remove_audio && copy_video && same_container {
         let mut copy_args = vec![
             "-hide_banner".to_string(),
             "-y".to_string(),
@@ -1735,7 +1747,7 @@ mod tests {
         let trimmed = tmp.path().join("trimmed.webm");
         let progress_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let pc = progress_calls.clone();
-        trim_webm(&ffmpeg, &src_webm, &trimmed, 0.25, 1.05, false, move |r| {
+        trim_webm(&ffmpeg, &src_webm, &trimmed, 0.25, 1.05, false, false, move |r| {
             assert!((0.0..=1.0).contains(&r));
             pc.fetch_add(1, Ordering::Relaxed);
         })
@@ -1748,7 +1760,7 @@ mod tests {
 
         // 6. trim_webm whole-clip audio-strip lossless stream-copy path
         let muted = tmp.path().join("muted.webm");
-        trim_webm(&ffmpeg, &src_webm, &muted, 0.0, dur, true, |_| {})
+        trim_webm(&ffmpeg, &src_webm, &muted, 0.0, dur, true, true, |_| {})
             .expect("trim_webm whole-clip mute copy");
         assert!(muted.is_file());
         let muted_pts = get_video_frame_pts(&ffmpeg, &muted);
@@ -1830,7 +1842,7 @@ mod tests {
 
         // 12. MP4 trim (GPU H.264 if available, else libopenh264) + whole-clip lossless mute copy
         let trimmed_mp4 = tmp.path().join("trimmed_gpu.mp4");
-        trim_webm(&ffmpeg, &muxed_short, &trimmed_mp4, 0.25, 1.05, false, |_| {})
+        trim_webm(&ffmpeg, &muxed_short, &trimmed_mp4, 0.25, 1.05, false, false, |_| {})
             .expect("trim mp4");
         let trimmed_mp4_meta = get_video_meta(&ffmpeg, &trimmed_mp4).expect("trimmed mp4 meta");
         assert_eq!(trimmed_mp4_meta.codec.as_deref(), Some("h264"));
@@ -1844,7 +1856,7 @@ mod tests {
 
         let muted_mp4 = tmp.path().join("muted_copy.mp4");
         let muxed_dur = muxed_short_meta.duration.unwrap_or(dur);
-        trim_webm(&ffmpeg, &muxed_short, &muted_mp4, 0.0, muxed_dur, true, |_| {})
+        trim_webm(&ffmpeg, &muxed_short, &muted_mp4, 0.0, muxed_dur, true, true, |_| {})
             .expect("whole-clip mp4 mute copy");
         let muted_mp4_pts = get_video_packet_pts(&ffmpeg, &muted_mp4).expect("muted mp4 pts");
         assert_eq!(muted_mp4_pts.len(), muxed_short_pts.len());

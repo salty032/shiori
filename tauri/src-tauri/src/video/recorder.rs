@@ -161,6 +161,21 @@ impl VideoRecorder {
         }
     }
 
+    // Cancellation and arming must share a lock: a stop during preparation
+    // either prevents recording or signals the installed stop flag.
+    fn try_arm(&self, stop_flag: &Arc<AtomicBool>) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if !matches!(*state, RecordingState::Starting { cancel_requested: false }) {
+            return false;
+        }
+        *state = RecordingState::Recording {
+            stop_flag: stop_flag.clone(),
+        };
+        true
+    }
+
     fn is_start_canceled(&self) -> bool {
         self.state
             .lock()
@@ -272,8 +287,7 @@ impl VideoRecorder {
             return;
         }
         if let Some(ref msg) = latest {
-            // Mirror recording.ts:309 — only overwrite target state when videoRect is present
-            bridge.apply_timecode_target(msg, false);
+            bridge.apply_timecode_target(msg, true);
         }
 
         let (tc_opt, tc_age, browser_win_opt, video_rect_opt, browser_fs) =
@@ -347,6 +361,7 @@ impl VideoRecorder {
         bridge.set_suppress_target_updates(true);
 
         let mut frame_rx = bridge.hub().subscribe();
+        let target_source = tc.source;
         let collected_frames = Arc::new(Mutex::new(Vec::<SourceFrame>::new()));
         let report_gaps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let frames_collector_stop = Arc::new(AtomicBool::new(false));
@@ -364,12 +379,16 @@ impl VideoRecorder {
                         gaps_counter.fetch_add(1, Ordering::Relaxed);
                     }
                     Ok(Ok(ExtensionMessage::Frame {
+                        source,
                         media_time,
                         display_at,
                         presented_frames,
                         thumb,
                         ..
                     })) => {
+                        if source != target_source {
+                            continue;
+                        }
                         if let Ok(mut list) = frames_buf.lock() {
                             if list.len() >= MAX_SOURCE_FRAMES {
                                 if !cap_logged {
@@ -616,7 +635,7 @@ impl VideoRecorder {
 
         // 5. Clear the "Preparing to record" badge and wait up to 200ms for repaint confirmation
         let (painted_at, arming_deadline) = clear_arming_overlay(&bridge).await;
-        if self.is_start_canceled() {
+        if !self.try_arm(&stop_flag) {
             cancel_before_start(&stop_flag, &frames_collector_stop, collector_task);
             let _ = tokio::time::timeout(Duration::from_secs(2), &mut wgc_handle).await;
             let _ = tauri::async_runtime::spawn_blocking(move || wasapi_handle.finish()).await;
@@ -634,11 +653,8 @@ impl VideoRecorder {
             g.armed = true;
         }
 
-        // 6. Transition to Recording: update tray, start max-seconds timer + 30s watchdog
+        // 6. Recording is armed: update tray, start max-seconds timer + 30s watchdog
         set_tray_recording(&app, true, lang);
-        self.set_state(RecordingState::Recording {
-            stop_flag: stop_flag.clone(),
-        });
 
         let timer_flag = stop_flag.clone();
         let max_timer = tauri::async_runtime::spawn(async move {
@@ -787,6 +803,7 @@ impl VideoRecorder {
             initial_missed: i32,
         }
 
+        let registration_app = app.clone();
         let finalize_res = tauri::async_runtime::spawn_blocking(move || -> Result<FinalizedClip, String> {
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -829,6 +846,9 @@ impl VideoRecorder {
                     std::fs::copy(&wgc.video_path, &final_path)
                         .map_err(|e| format!("Failed to save clip file: {e}"))?;
                 }
+            }
+            if !muxed && audio_res.as_ref().is_some_and(|a| a.total_bytes > 0) {
+                super::notify_audio_fallback(&registration_app, lang);
             }
             let _ = std::fs::remove_file(&temp_video_cleanup);
             let _ = std::fs::remove_file(&temp_pcm_cleanup);
@@ -881,31 +901,13 @@ impl VideoRecorder {
                 Some(tc.title.as_str())
             };
 
-            let id = match db_save.insert_video_clip(
-                &final_path.to_string_lossy(),
-                now_ms,
-                title_opt,
-                recorded_start_time.or(tc.current_time),
-                tc.url.as_deref(),
-                Some(wgc.width as i32),
-                Some(wgc.height as i32),
-                Some(duration_sec),
-                source_fps,
-                thumb_str.as_deref(),
-            ) {
-                Ok(id) => id,
-                Err(err) => {
-                    let _ = std::fs::remove_file(&final_path);
-                    if thumb_ok {
-                        let _ = std::fs::remove_file(&thumb_path);
-                    }
-                    return Err(err);
-                }
-            };
+            let id = crate::capture::recovery::register(&registration_app, lang, &db_save,
+                &final_path, now_ms, title_opt, recorded_start_time.or(tc.current_time), tc.url.as_deref(),
+                wgc.width as i32, wgc.height as i32, Some(duration_sec), source_fps,
+                thumb_str.as_deref(), matched.as_deref())?;
 
             let (table, initial_missed) = if let Some(table) = matched {
                 let counts = count_frame_table(&table);
-                let _ = db_save.save_video_frames_and_counts(id, &table, counts, None);
                 (table, counts.uncaptured)
             } else {
                 (Vec::new(), 0)
@@ -1503,6 +1505,26 @@ pub fn resolve_video_output_size(
 mod tests {
     use super::*;
 
+    #[test]
+    fn stop_cannot_be_lost_at_recording_start() {
+        for cancel_first in [true, false] {
+            let recorder = VideoRecorder::default();
+            let flag = Arc::new(AtomicBool::new(false));
+            recorder.set_state(RecordingState::Starting { cancel_requested: false });
+            if cancel_first {
+                recorder.stop_if_active();
+                assert!(!recorder.try_arm(&flag));
+                assert!(recorder.is_start_canceled());
+            } else {
+                assert!(recorder.try_arm(&flag));
+                recorder.stop_if_active();
+                assert!(flag.load(Ordering::SeqCst));
+            }
+            recorder.stop_if_active();
+            assert!(!recorder.try_arm(&flag));
+        }
+    }
+
     fn vs(w: f64, h: f64) -> Option<VideoSize> {
         Some(VideoSize {
             width: w,
@@ -1512,11 +1534,6 @@ mod tests {
 
     #[test]
     fn video_resize_respects_mode_and_never_upscales() {
-        // Screen mode ("No limit") never scales
-        assert_eq!(
-            resolve_video_output_size(1920, 1080, 0, CaptureResize::Screen, vs(1280.0, 720.0)),
-            None
-        );
         // Source mode: 720p stream fullscreened on 1080p -> 1280x720
         assert_eq!(
             resolve_video_output_size(1920, 1080, 0, CaptureResize::Source, vs(1280.0, 720.0)),

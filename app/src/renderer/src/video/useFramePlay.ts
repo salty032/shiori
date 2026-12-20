@@ -18,7 +18,7 @@ import { useEffect } from 'react'
 import type { ClipFrames } from '../../../shared/api.video'
 import type { ReadoutKind } from './frameReadout'
 import type { PlaybackSpeed } from './videoControls'
-import { FramePrefetcher, PREFETCH_AHEAD, drawFrameOverlay, rowsAhead } from './framePrefetch'
+import { FramePrefetcher, PREFETCH_AHEAD, drawFrameOverlay, frameCacheBudget, rowsAhead } from './framePrefetch'
 import { FRAME_EPS } from './frameTable'
 import { frameSeekSec } from './frameStep'
 
@@ -120,8 +120,10 @@ export function useFramePlay({
       const nextRow = wrap ? 0 : byTable ? actionsRef.current.peekNextRow() : cur + 1
       // 抜けの中へ進むときは絵が変わらない（手前の行の絵のまま）。
       const needsPicture = nextRow !== (shownRow ?? cur)
-      if (needsPicture) prefetcher.want(framePlayWindow(nextRow, total, loop))
-      const bitmap = needsPicture ? await prefetcher.get(nextRow) : null
+      const budget = frameCacheBudget(v.videoWidth, v.videoHeight)
+      const rows = framePlayWindow(nextRow, total, loop).slice(0, budget)
+      if (needsPicture) prefetcher.want(rows)
+      const bitmap = needsPicture && budget > 0 ? await prefetcher.get(nextRow) : null
       if (!alive) return
       if (wrap && byTable) actionsRef.current.goToFrame(0)
       else if (wrap) v.currentTime = targetOf(0)
@@ -130,7 +132,7 @@ export function useFramePlay({
         // 作れなかった行は重ねず、表の動画で映す（遅いが、別のコマの絵は出さない）。
         if (bitmap) { drawFrameOverlay(canvas, v, bitmap); shownRow = nextRow } else hideOverlay()
       }
-      prefetcher.want(framePlayWindow(nextRow, total, loop))
+      if (!needsPicture) prefetcher.want(rows)
       // 次に出す時刻は「この絵を出した書き換えの時刻 + 表示時間」。書き換えの刻みの上で数えるので、
       // 出す時刻が書き換えと書き換えの中間に来て、早い方と遅い方を行き来することがない。
       // 絵を待って書き換えの外で出したときは、出した今から数える（遅れを早送りで取り返さない）。

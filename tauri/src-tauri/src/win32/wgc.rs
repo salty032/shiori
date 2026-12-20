@@ -616,7 +616,7 @@ pub struct WgcRecordingConfig {
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 pub fn run_wgc_recording(
-    device_name: &str,
+    _device_name: &str,
     crop: WgcCrop,
     window_target: Option<WgcWindowTarget>,
     config: WgcRecordingConfig,
@@ -624,7 +624,7 @@ pub fn run_wgc_recording(
     out_video_webm: PathBuf,
     gate: Arc<Mutex<WgcGateState>>,
     capture_ready: Arc<AtomicBool>,
-    display_ambiguous: Arc<AtomicBool>,
+    _display_ambiguous: Arc<AtomicBool>,
     recording_started: Arc<AtomicBool>,
     arming_unconfirmed: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
@@ -920,66 +920,25 @@ pub fn run_wgc_recording(
         dropped_queue_full: dropped_queue_full.clone(),
     };
 
-    // Prefer direct browser-window WGC capture so overlapping notifications or other apps never
-    // appear in the clip. Fall back cleanly to monitor capture if unavailable.
-    let mut capture_mode = "monitor";
-    let control = if let Some(wt) =
-        window_target.filter(|wt| window_target_can_contain_video(*wt, even_w, even_h))
-    {
-        let win = Window::from_raw_hwnd(wt.hwnd as *mut std::ffi::c_void);
-        if win.is_valid() {
-            let win_settings = Settings::new(
-                win,
-                CursorCaptureSettings::WithoutCursor,
-                DrawBorderSettings::WithoutBorder,
-                SecondaryWindowSettings::Default,
-                MinimumUpdateIntervalSettings::Custom(MIN_CAPTURE_INTERVAL),
-                DirtyRegionSettings::Default,
-                ColorFormat::Bgra8,
-                make_flags(Some(wt)),
-            );
-            match RecordHandler::start_free_threaded(win_settings) {
-                Ok(c) => {
-                    capture_mode = "window";
-                    Some(c)
-                }
-                Err(e) => {
-                    log_warn(&format!(
-                        "[wgc] browser window capture unavailable ({e}), falling back to monitor capture"
-                    ));
-                    capture_ready.store(false, Ordering::SeqCst);
-                    None
-                }
-            }
-        } else {
-            log_warn("[wgc] browser window handle invalid, falling back to monitor capture");
-            None
-        }
-    } else {
-        None
-    };
-
-    let control = match control {
-        Some(c) => c,
-        None => {
-            let (monitor, ambiguous) = resolve_wgc_monitor(device_name, true)?;
-            if ambiguous {
-                display_ambiguous.store(true, Ordering::SeqCst);
-            }
-            let mon_settings = Settings::new(
-                monitor,
-                CursorCaptureSettings::WithoutCursor,
-                DrawBorderSettings::WithoutBorder,
-                SecondaryWindowSettings::Default,
-                MinimumUpdateIntervalSettings::Custom(MIN_CAPTURE_INTERVAL),
-                DirtyRegionSettings::Default,
-                ColorFormat::Bgra8,
-                make_flags(None),
-            );
-            RecordHandler::start_free_threaded(mon_settings)
-                .map_err(|e| format!("WGC recording failed to start: {e}"))?
-        }
-    };
+    // Never substitute a monitor: a different application may cover the video.
+    let wt = window_target.filter(|wt| window_target_can_contain_video(*wt, even_w, even_h))
+        .ok_or("No matching browser window")?;
+    let win = Window::from_raw_hwnd(wt.hwnd as *mut std::ffi::c_void);
+    if !win.is_valid() {
+        return Err("Browser window no longer available".into());
+    }
+    let win_settings = Settings::new(
+        win,
+        CursorCaptureSettings::WithoutCursor,
+        DrawBorderSettings::WithoutBorder,
+        SecondaryWindowSettings::Default,
+        MinimumUpdateIntervalSettings::Custom(MIN_CAPTURE_INTERVAL),
+        DirtyRegionSettings::Default,
+        ColorFormat::Bgra8,
+        make_flags(Some(wt)),
+    );
+    let control = RecordHandler::start_free_threaded(win_settings)
+        .map_err(|e| format!("WGC browser window capture failed: {e}"))?;
 
     let mut child = match ffmpeg_command_low_priority(ffmpeg_path)
         .args(&ffmpeg_args)
@@ -1154,7 +1113,7 @@ pub fn run_wgc_recording(
         format!("{out_w}x{out_h}")
     };
     log_info(&format!(
-        "[wgc] encoded {} frames ({dim_log}, {dur_sec:.2}s, {avg_fps:.1} fps, mode={capture_mode}, encoder={}, queue_dropped={dropped})",
+        "[wgc] encoded {} frames ({dim_log}, {dur_sec:.2}s, {avg_fps:.1} fps, mode=window, encoder={}, queue_dropped={dropped})",
         drawn_at.len(),
         encoder.name()
     ));
@@ -1233,7 +1192,7 @@ impl WgcReplayHandle {
 /// Replay Buffer. Returns immediately once WGC and FFmpeg are running.
 #[cfg(windows)]
 pub fn start_wgc_replay_stream(
-    device_name: &str,
+    _device_name: &str,
     crop: WgcCrop,
     window_target: Option<WgcWindowTarget>,
     config: WgcRecordingConfig,
@@ -1448,47 +1407,25 @@ pub fn start_wgc_replay_stream(
         free_rx: free_rx_slot.clone(),
     };
 
-    let control = if let Some(wt) =
-        window_target.filter(|wt| window_target_can_contain_video(*wt, even_w, even_h))
-    {
-        let win = Window::from_raw_hwnd(wt.hwnd as *mut std::ffi::c_void);
-        if win.is_valid() {
-            let win_settings = Settings::new(
-                win,
-                CursorCaptureSettings::WithoutCursor,
-                DrawBorderSettings::WithoutBorder,
-                SecondaryWindowSettings::Default,
-                MinimumUpdateIntervalSettings::Custom(MIN_CAPTURE_INTERVAL),
-                DirtyRegionSettings::Default,
-                ColorFormat::Bgra8,
-                make_flags(Some(wt)),
-            );
-            ReplayHandler::start_free_threaded(win_settings).ok()
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let control = match control {
-        Some(c) => c,
-        None => {
-            let (monitor, _) = resolve_wgc_monitor(device_name, true)?;
-            let mon_settings = Settings::new(
-                monitor,
-                CursorCaptureSettings::WithoutCursor,
-                DrawBorderSettings::WithoutBorder,
-                SecondaryWindowSettings::Default,
-                MinimumUpdateIntervalSettings::Custom(MIN_CAPTURE_INTERVAL),
-                DirtyRegionSettings::Default,
-                ColorFormat::Bgra8,
-                make_flags(None),
-            );
-            ReplayHandler::start_free_threaded(mon_settings)
-                .map_err(|e| format!("WGC replay failed to start: {e}"))?
-        }
-    };
+    // Never substitute a monitor: a different application may cover the video.
+    let wt = window_target.filter(|wt| window_target_can_contain_video(*wt, even_w, even_h))
+        .ok_or("No matching browser window")?;
+    let win = Window::from_raw_hwnd(wt.hwnd as *mut std::ffi::c_void);
+    if !win.is_valid() {
+        return Err("Browser window no longer available".into());
+    }
+    let win_settings = Settings::new(
+        win,
+        CursorCaptureSettings::WithoutCursor,
+        DrawBorderSettings::WithoutBorder,
+        SecondaryWindowSettings::Default,
+        MinimumUpdateIntervalSettings::Custom(MIN_CAPTURE_INTERVAL),
+        DirtyRegionSettings::Default,
+        ColorFormat::Bgra8,
+        make_flags(Some(wt)),
+    );
+    let control = ReplayHandler::start_free_threaded(win_settings)
+        .map_err(|e| format!("WGC browser window capture failed: {e}"))?;
 
     let mut child = match ffmpeg_command_low_priority(ffmpeg_path)
         .args(&ffmpeg_args)

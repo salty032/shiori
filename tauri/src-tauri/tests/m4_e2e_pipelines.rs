@@ -179,7 +179,7 @@ fn real_video_trim_and_frame_slice_end_to_end() {
     let trimmed_webm = db.paths.captures_dir.join("2026-12").join("trimmed.webm");
     let progress_hits = Arc::new(AtomicUsize::new(0));
     let hits_clone = progress_hits.clone();
-    trim_webm(&ffmpeg, &src_webm, &trimmed_webm, 0.5, 1.5, true, move |_| {
+    trim_webm(&ffmpeg, &src_webm, &trimmed_webm, 0.5, 1.5, true, false, move |_| {
         hits_clone.fetch_add(1, Ordering::Relaxed);
     })
     .expect("trim_webm");
