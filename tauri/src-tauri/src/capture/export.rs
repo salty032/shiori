@@ -18,6 +18,57 @@ use crate::win32::dialog::pick_folder_dialog;
 
 const MAX_EXPORT_IDS: usize = 1000;
 
+// The name picked by unique_export_path can become occupied during conversion.
+// Only publish completed files, and never clean up a competing writer's file.
+fn stage_export(
+    output: &Path,
+    write: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let dir = output.parent().ok_or("missing export directory")?;
+    let staged = tempfile::Builder::new()
+        .prefix(".shiori-export-")
+        .suffix(".mp4") // FFmpeg infers the container from the extension.
+        .tempfile_in(dir)
+        .map_err(|e| e.to_string())?
+        .into_temp_path();
+    write(&staged)?;
+    staged.persist_noclobber(output).map_err(|e| e.error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_export_does_not_overwrite_or_remove_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("動画.mp4");
+        let result = stage_export(&output, |tmp| {
+            std::fs::write(tmp, b"export").unwrap();
+            std::fs::write(&output, b"other").unwrap();
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), b"other");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn partial_export_is_removed_and_retry_can_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("画像.png");
+        assert!(stage_export(&output, |tmp| {
+            std::fs::write(tmp, b"partial").unwrap();
+            Err("disk full".into())
+        }).is_err());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        stage_export(&output, |tmp| {
+            std::fs::write(tmp, b"complete").map_err(|e| e.to_string())
+        }).unwrap();
+        assert_eq!(std::fs::read(output).unwrap(), b"complete");
+    }
+}
+
 /// Exports selected images/videos to a user-chosen folder, with pre-flight missing-file check,
 /// optional H.264 MP4 transcoding (`libopenh264`, skipping clips already encoded in H.264),
 /// live progress/cancel, and all-or-nothing rollback on write failure.
@@ -154,22 +205,21 @@ pub fn run_export_images(
             if !already_h264 {
                 let preferred = format!("{base_title}_{date_part}{time_suffix}.mp4");
                 let out_path = unique_export_path(&dest, &preferred, &mut used);
-                match transcode_to_h264(
+                match stage_export(&out_path, |tmp| transcode_to_h264(
                     ffmpeg_path,
                     &src,
-                    &out_path,
+                    tmp,
                     image.width,
                     image.height,
                     image.fps.map(|f| f.0),
                     Some(run.cancel_flag()),
-                ) {
+                )) {
                     Ok(()) => {
                         written.push(out_path);
                         count += 1;
                         handled = true;
                     }
                     Err(err) => {
-                        let _ = std::fs::remove_file(&out_path);
                         if run.is_canceled() {
                             break;
                         }
@@ -183,14 +233,15 @@ pub fn run_export_images(
         if !handled {
             let preferred = format!("{base_title}_{date_part}{time_suffix}{src_ext}");
             let out_path = unique_export_path(&dest, &preferred, &mut used);
-            match std::fs::copy(&src, &out_path) {
+            match stage_export(&out_path, |tmp| {
+                std::fs::copy(&src, tmp).map(|_| ()).map_err(|e| e.to_string())
+            }) {
                 Ok(_) => {
                     written.push(out_path);
                     count += 1;
                 }
                 Err(err) => {
                     crate::system::diag_log::log_error(&format!("[images:export] copy failed id={}: {err}", image.id.0));
-                    let _ = std::fs::remove_file(&out_path);
                     for path in &written {
                         let _ = std::fs::remove_file(path);
                     }
