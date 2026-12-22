@@ -14,7 +14,7 @@
 // から映すと、飛ぶ時間のばらつきがそのまま絵の出ている時間のばらつきになっていた（2026-11-20 実測）。
 // 番号の表示と表の動画の位置はこれまでどおり 1 コマずつ動かすので、止めれば元の状態に戻る。
 // **先読みが間に合わないときは待つ。** 別のコマの絵を出してまで刻みを守らない（精度が先）。
-import { useEffect } from 'react'
+import { useEffect, useEffectEvent } from 'react'
 import type { ClipFrames } from '../../../shared/api.video'
 import type { ReadoutKind } from './frameReadout'
 import type { PlaybackSpeed } from './videoControls'
@@ -70,6 +70,8 @@ function framePlayWindow(nextRow: number, total: number, loop: boolean): number[
 export function useFramePlay({
   videoRef, id, framePlay, setFramePlay, speed, loopRef, readoutRef, framesRef, overlayRef, getSharedPrefetcher, actionsRef
 }: Options): void {
+  // 描画ごとに変わる取得関数で再生をやり直さず、借りる時点の関数を使う。
+  const borrowPrefetcher = useEffectEvent(() => getSharedPrefetcher?.() ?? null)
   useEffect(() => {
     if (!framePlay || speed === null) return
     const holdSec = speed
@@ -107,7 +109,7 @@ export function useFramePlay({
         ? (row: number): number => frameSeekSec({ pts, dur }, row, stepSec, isFinite(v.duration) ? v.duration : Number.MAX_SAFE_INTEGER)
         : (row: number): number => Math.min((row + 0.5) * stepSec, v.duration)
       if (!prefetcher) {
-        const shared = byTable ? getSharedPrefetcher?.() ?? null : null
+        const shared = byTable ? borrowPrefetcher() : null
         if (shared) { prefetcher = shared; ownsPrefetcher = false }
         else { prefetcher = new FramePrefetcher(v.currentSrc || v.src, targetOf); ownsPrefetcher = true }
       }

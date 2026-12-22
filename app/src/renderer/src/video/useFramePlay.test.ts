@@ -59,12 +59,13 @@ function setup(opts: { frames: ClipFrames | null; start: number; peek?: (cur: nu
     stepSec: 0.1,
   }
   const setFramePlay = vi.fn()
-  renderHook(() => useFramePlay({
-    videoRef: { current: video }, id: 1, framePlay: true, setFramePlay, speed: 0.1,
-    loopRef: { current: opts.loop ?? false }, readoutRef: { current: 'source' },
+  const options = {
+    videoRef: { current: video }, id: 1, framePlay: true, setFramePlay, speed: 0.1 as const,
+    loopRef: { current: opts.loop ?? false }, readoutRef: { current: 'source' as const },
     framesRef: { current: opts.frames }, overlayRef: { current: canvas }, actionsRef: { current: actions },
-  }))
-  return { canvas, moveFrames, setFramePlay, getCur: () => cur }
+  }
+  const { rerender } = renderHook(() => useFramePlay({ ...options, getSharedPrefetcher: () => null }))
+  return { canvas, moveFrames, setFramePlay, getCur: () => cur, rerender }
 }
 
 const frames4: ClipFrames = { pts: [0, 0.1, 0.2, 0.3], dur: [0.1, 0.1, 0.1, 0.1], sourceBased: true, quality: [0, 0, 0, 0] }
@@ -82,6 +83,17 @@ afterEach(() => {
 })
 
 describe('useFramePlay（コマ再生の先読み）', () => {
+  it('先読みの取得関数が変わっても待機中のコマを取り直さない', async () => {
+    const { rerender, moveFrames } = setup({ frames: frames4, start: 0 })
+    await flush()
+    rerender()
+    await flush()
+    expect(created).toHaveLength(1)
+    created[0].pending.get(1)!.resolve(bitmap)
+    await flush()
+    expect(moveFrames).toHaveBeenCalledTimes(1)
+  })
+
   it('8K のコマ再生は次の 1 枚だけを先読みする', async () => {
     setup({ frames: frames4, start: 0, size: [7680, 4320] })
     await flush()
