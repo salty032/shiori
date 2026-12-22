@@ -25,17 +25,6 @@ const FFMPEG_FINALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Number of raw BGRA frames buffered between the WGC callback thread and the FFmpeg writer
 /// thread (~400ms burst absorption at 60fps so keyframe spikes never stall WGC).
 const FRAME_QUEUE_CAPACITY: usize = 24;
-
-// Only libvpx consumes this target. Preserve the existing fps adjustment and
-// avoid spending the full 1080p bitrate on a 720p or smaller output.
-fn output_bitrate(base: u32, width: u32, height: u32) -> u32 {
-    if u64::from(width) * u64::from(height) <= 1280 * 720 {
-        (base / 3 * 2).max(1_000_000)
-    } else {
-        base
-    }
-}
-
 /// Pre-allocated buffers ready before the first frame arrives to avoid initial allocation jitter.
 const INITIAL_POOL_BUFFERS: usize = 4;
 /// Roll over to a new Matroska Cluster every 20s so SimpleBlock's signed 16-bit relative
@@ -668,7 +657,7 @@ pub fn run_wgc_recording(
     let ffmpeg_args = build_recording_ffmpeg_args(
         encoder,
         &out_video_webm,
-        output_bitrate(config.video_bitrate_bps, out_w, out_h),
+        config.video_bitrate_bps,
         enc_threads,
         KEYFRAME_INTERVAL_FRAMES,
         scale_to,
@@ -1236,7 +1225,7 @@ pub fn start_wgc_replay_stream(
     let enc_threads = encoder_threads_for(out_w, out_h);
     let ffmpeg_args = build_replay_ffmpeg_args(
         config.encoder,
-        output_bitrate(config.video_bitrate_bps, out_w, out_h),
+        config.video_bitrate_bps,
         enc_threads,
         REPLAY_KEYFRAME_INTERVAL_FRAMES,
         scale_to,
@@ -1592,13 +1581,6 @@ mod tests {
             .filter(|w| *w == [0x1f, 0x43, 0xb6, 0x75])
             .count();
         assert_eq!(cluster_count, 2);
-    }
-
-    #[test]
-    fn output_bitrate_scales_only_small_frames() {
-        assert_eq!(output_bitrate(12_000_000, 1280, 720), 8_000_000);
-        assert_eq!(output_bitrate(24_000_000, 960, 540), 16_000_000);
-        assert_eq!(output_bitrate(12_000_000, 1920, 1080), 12_000_000);
     }
 
     #[test]
