@@ -108,17 +108,12 @@ describe('computeVideoCrop', () => {
 // 静止画を保存するときの高さの上限。**「分からないときは縮めない」がこの関数の要**で、
 // そこを崩すと、実寸を知らないまま本物の細かさを削る事故になる。
 describe('resolveCaptureHeightLimit', () => {
-  it("'source' は配信の実寸をそのまま上限にする（4K画面の1080p配信）", () => {
-    expect(resolveCaptureHeightLimit('source', 1080)).toBe(1080)
+  it('配信が小さい場合は両モードとも配信の高さを使う', () => {
+    expect(resolveCaptureHeightLimit('hd', 360)).toBe(360)
+    expect(resolveCaptureHeightLimit('fhd', 360)).toBe(360)
   })
-
-  it("'source' で配信が4Kなら 2160 のまま（削らない）", () => {
-    expect(resolveCaptureHeightLimit('source', 2160)).toBe(2160)
-  })
-
-  it("'source' で実寸が分からなければ縮めない", () => {
-    expect(resolveCaptureHeightLimit('source', null)).toBeNull()
-    expect(resolveCaptureHeightLimit('source', 0)).toBeNull()
+  it('配信の高さがゼロなら標準の上限を守る', () => {
+    expect(resolveCaptureHeightLimit('fhd', 0)).toBe(1080)
   })
 
   it("'fhd' は実寸が分からなくても 1080 で頭打ちにする（自分で選んだ上限なので効かせる）", () => {

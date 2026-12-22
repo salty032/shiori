@@ -1454,7 +1454,7 @@ pub fn resolve_video_output_size(
     let source_h = source_size
         .filter(|s| s.width.is_finite() && s.height.is_finite() && s.width > 0.0 && s.height > 0.0)
         .map(|s| s.height.round() as u32);
-    let limit_h = resolve_capture_height_limit(resize_mode, source_h)?;
+    let limit_h = resolve_capture_height_limit(resize_mode, source_h);
     if even_h <= limit_h {
         return None;
     }
@@ -1534,29 +1534,29 @@ mod tests {
 
     #[test]
     fn video_resize_respects_mode_and_never_upscales() {
-        // Source mode: 720p stream fullscreened on 1080p -> 1280x720
+        // Standard mode: 720p stream fullscreened on 1080p -> 1280x720
         assert_eq!(
-            resolve_video_output_size(1920, 1080, 0, CaptureResize::Source, vs(1280.0, 720.0)),
+            resolve_video_output_size(1920, 1080, 0, CaptureResize::Fhd, vs(1280.0, 720.0)),
             Some((1280, 720))
         );
-        // Source mode: 720p stream in 1694x952 windowed mode (with 1px inset) -> exact 1280x720
+        // Standard mode: 720p stream in 1694x952 windowed mode (with 1px inset) -> exact 1280x720
         assert_eq!(
-            resolve_video_output_size(1694, 952, 1, CaptureResize::Source, vs(1280.0, 720.0)),
+            resolve_video_output_size(1694, 952, 1, CaptureResize::Fhd, vs(1280.0, 720.0)),
             Some((1280, 720))
         );
-        // Source mode: 1080p stream fullscreened on 4K -> 1920x1080
+        // Standard mode: 1080p stream fullscreened on 4K -> 1920x1080
         assert_eq!(
-            resolve_video_output_size(3840, 2160, 0, CaptureResize::Source, vs(1920.0, 1080.0)),
+            resolve_video_output_size(3840, 2160, 0, CaptureResize::Fhd, vs(1920.0, 1080.0)),
             Some((1920, 1080))
         );
-        // Source mode: 1080p stream in smaller 1694x952 window -> None (never upscales!)
+        // Standard mode: 1080p stream in smaller 1694x952 window -> None (never upscales!)
         assert_eq!(
-            resolve_video_output_size(1694, 952, 1, CaptureResize::Source, vs(1920.0, 1080.0)),
+            resolve_video_output_size(1694, 952, 1, CaptureResize::Fhd, vs(1920.0, 1080.0)),
             None
         );
-        // Source mode: 1080p stream fullscreened on 1080p -> None
+        // Standard mode: 1080p stream fullscreened on 1080p -> None
         assert_eq!(
-            resolve_video_output_size(1920, 1080, 0, CaptureResize::Source, vs(1920.0, 1080.0)),
+            resolve_video_output_size(1920, 1080, 0, CaptureResize::Fhd, vs(1920.0, 1080.0)),
             None
         );
         // HD cap on 1080p stream fullscreened on 1080p -> 1280x720
@@ -1564,6 +1564,7 @@ mod tests {
             resolve_video_output_size(1920, 1080, 0, CaptureResize::Hd, vs(1920.0, 1080.0)),
             Some((1280, 720))
         );
+        assert_eq!(resolve_video_output_size(3840, 2160, 0, CaptureResize::Fhd, None), Some((1920, 1080)));
         // FHD cap on 4K stream on 4K monitor -> 1920x1080
         assert_eq!(
             resolve_video_output_size(3840, 2160, 0, CaptureResize::Fhd, vs(3840.0, 2160.0)),

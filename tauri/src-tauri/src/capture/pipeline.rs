@@ -482,11 +482,10 @@ impl CaptureCoordinator {
 
             let source_h = source_video_size.map(|s| s.height.round() as u32);
             let limit = resolve_capture_height_limit(resize_mode, source_h);
-            let (final_bgra, final_w, final_h) = match limit {
-                Some(h_lim) if crop.h > h_lim => {
-                    shrink_capture_bgra(&cropped_bgra, crop.w, crop.h, h_lim, crop.inset, source_video_size)
-                }
-                _ => (cropped_bgra, crop.w, crop.h),
+            let (final_bgra, final_w, final_h) = if crop.h > limit {
+                shrink_capture_bgra(&cropped_bgra, crop.w, crop.h, limit, crop.inset, source_video_size)
+            } else {
+                (cropped_bgra, crop.w, crop.h)
             };
 
             let now_ms = SystemTime::now()
@@ -623,16 +622,12 @@ impl CaptureCoordinator {
     }
 }
 
-pub fn resolve_capture_height_limit(mode: CaptureResize, source_height: Option<u32>) -> Option<u32> {
-    let by_mode = match mode {
-        CaptureResize::Fhd => Some(1080),
-        CaptureResize::Hd => Some(720),
-        CaptureResize::Source => None,
+pub fn resolve_capture_height_limit(mode: CaptureResize, source_height: Option<u32>) -> u32 {
+    let cap = match mode {
+        CaptureResize::Fhd => 1080,
+        CaptureResize::Hd => 720,
     };
-    match source_height.filter(|&h| h > 0) {
-        None => by_mode,
-        Some(sh) => Some(by_mode.map_or(sh, |m| m.min(sh))),
-    }
+    source_height.filter(|&h| h > 0).map_or(cap, |h| h.min(cap))
 }
 
 /// Exact port of `computeVideoCrop` in `app/src/main/capture/capture.ts`.
@@ -858,10 +853,11 @@ mod tests {
 
     #[test]
     fn resolves_capture_height_limits_identically() {
-        assert_eq!(resolve_capture_height_limit(CaptureResize::Source, Some(1080)), Some(1080));
-        assert_eq!(resolve_capture_height_limit(CaptureResize::Source, None), None);
-        assert_eq!(resolve_capture_height_limit(CaptureResize::Fhd, Some(720)), Some(720));
-        assert_eq!(resolve_capture_height_limit(CaptureResize::Hd, Some(1080)), Some(720));
+        assert_eq!(resolve_capture_height_limit(CaptureResize::Fhd, Some(2160)), 1080);
+        assert_eq!(resolve_capture_height_limit(CaptureResize::Fhd, None), 1080);
+        assert_eq!(resolve_capture_height_limit(CaptureResize::Fhd, Some(720)), 720);
+        assert_eq!(resolve_capture_height_limit(CaptureResize::Hd, Some(1080)), 720);
+        assert_eq!(resolve_capture_height_limit(CaptureResize::Hd, Some(360)), 360);
     }
 
     #[test]

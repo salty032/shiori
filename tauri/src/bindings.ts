@@ -141,7 +141,7 @@ export type BootInfo_Serialize = {
 	updatedToVersion: string | null,
 };
 
-export type CaptureResize = "source" | "fhd" | "hd";
+export type CaptureResize = "fhd" | "hd";
 
 export type ChooseCaptureRootResult = ChooseCaptureRootResult_Serialize | ChooseCaptureRootResult_Deserialize;
 

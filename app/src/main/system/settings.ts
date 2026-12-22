@@ -95,11 +95,9 @@ function videoExportFormatValue(value: unknown): Settings['videoExportFormat'] {
   return value === 'h264' ? 'h264' : DEFAULTS.videoExportFormat
 }
 
-// 知らない値・未指定は既定（'source'）へ倒す。旧版の 'screen' も自動へ移行する。
+// 旧 source・screen と未知の値は標準に移行する。
 function captureResizeValue(value: unknown): Settings['captureResize'] {
-  return value === 'fhd' || value === 'hd' || value === 'source'
-    ? value
-    : DEFAULTS.captureResize
+  return value === 'hd' ? 'hd' : DEFAULTS.captureResize
 }
 
 // 新規インストール時の初期表示言語。app.getLocale() は app ready 前だと空文字を返しうるので、

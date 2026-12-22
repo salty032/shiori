@@ -39,9 +39,8 @@ A drive root cannot be chosen.
 
 **Disk usage**: shows how many images and videos you have and how much space each uses.
 
-**Saved resolution**: the maximum size of captured images. It does not apply to recordings.
-**Auto** (the default) matches the resolution of the stream and does not save upscaled pixels.
-**1080p** and **720p** lower the quality when the stream is higher than that. **No limit** saves at the size shown on screen.
+**Saved resolution** applies to screenshots, recordings and replays. **Standard (1080p)** limits the height to 1,080 pixels. Choose **Save space (720p)** for a smaller library.
+Smaller videos stay at their original size or below. For example, a 360p stream is saved at up to 360p with either option. Changing this setting leaves existing captures and imported files untouched.
 
 **Video export**: the format clips are exported in ([Export formats](../reference/export.md)).
 

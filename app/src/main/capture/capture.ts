@@ -176,25 +176,14 @@ export function setSourceVideoSize(size: { width: number; height: number } | nul
   sourceVideoSize = size
 }
 
-// 静止画を保存するときの高さの上限。null は「縮めない」。
-//
-// 'source'（既定）は配信の映像より大きくは保存しない。4K 画面で 1080p の配信を全画面に
-// すると切り出した絵は高さ 2160 になるが、増えたぶんはブラウザが引き伸ばした水増し。
-// ただし**普通に縮めるだけでは元の絵に戻らない**ので、配信の大きさへは逆算で戻す
-// （shrinkCapture）。4K 配信なら sourceHeight が 2160 なのでそのまま残る。
-//
-// 'fhd'/'hd' を選んでいるときも配信の実寸と小さい方を採る。上限より元が小さいのに
-// その上限まで引き延ばして保存する意味は無い。
-//
-// **実寸が分からないとき（旧版の拡張・返事が間に合わなかった撮影・メタデータ読み込み前）は
-// 縮めない。** 分からないまま縮めると、本当に 1080p の絵を削ってしまう。
+// 配信が小さければその高さを優先し、実寸不明でも選択した上限を守る。
 export function resolveCaptureHeightLimit(
   mode: CaptureResize,
   sourceHeight: number | null
-): number | null {
-  const byMode = mode === 'fhd' ? 1080 : mode === 'hd' ? 720 : null
+): number {
+  const byMode = mode === 'hd' ? 720 : 1080
   if (sourceHeight == null || sourceHeight <= 0) return byMode
-  return byMode == null ? sourceHeight : Math.min(byMode, sourceHeight)
+  return Math.min(byMode, sourceHeight)
 }
 
 // 配信の大きさへ戻すときは逆算する（unscale.ts）。普通に縮めると、ブラウザの引き伸ばしと
@@ -482,8 +471,7 @@ async function captureScreen(): Promise<string> {
         // あったか」で、4K の画面で 1080p の配信を見ていれば 2160 になる——引き伸ばされた
         // 結果の数で、中身は最初から 1080 ぶんしかない。詳細に「元 3840 × 2160」と出すと、
         // 半分に削られたように読める（2026-08-30 の判断）。
-        // 本当に粗くなるのは 1080p / 720p を自分で選んだときだけで、それは全体にかけた設定。
-        const output = limit != null && cropped.getSize().height > limit
+        const output = cropped.getSize().height > limit
           ? await shrinkCapture(cropped, limit, crop.inset)
           : cropped
         // 有効なクロップが確定してから保存先サブフォルダを作る。前面/動画未検出/クロップ不正で

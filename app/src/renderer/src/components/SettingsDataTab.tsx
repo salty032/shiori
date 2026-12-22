@@ -142,7 +142,7 @@ export default function SettingsDataTab(p: Props) {
               <span style={s.hint}>{t('settings.captureResizeHint')}</span>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: space.x4 }}>
-              {([['source', t('settings.captureResize.source')], ['fhd', t('settings.captureResize.fhd')], ['hd', t('settings.captureResize.hd')]] as const).map(([value, label]) => {
+              {([['fhd', t('settings.captureResize.fhd')], ['hd', t('settings.captureResize.hd')]] as const).map(([value, label]) => {
                 const active = p.settings.captureResize === value
                 return (
                   <button key={value} onClick={() => p.onUpdateSetting('captureResize', value)} data-current={active ? 'true' : undefined}

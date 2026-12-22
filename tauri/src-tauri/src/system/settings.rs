@@ -451,9 +451,8 @@ pub fn normalize_settings_value(value: &Value) -> Settings {
     };
 
     let capture_resize = match obj.get("captureResize").and_then(Value::as_str) {
-        Some("fhd") => CaptureResize::Fhd,
         Some("hd") => CaptureResize::Hd,
-        _ => CaptureResize::Source,
+        _ => CaptureResize::Fhd,
     };
 
     let allowed_extension_ids = parse_extension_ids(obj.get("allowedExtensionIds"));
@@ -561,9 +560,14 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn migrates_unlimited_capture_resolution_to_auto() {
-        let settings = normalize_settings_value(&serde_json::json!({"captureResize": "screen"}));
-        assert_eq!(settings.capture_resize, CaptureResize::Source);
+    fn migrates_legacy_capture_resolution_to_standard() {
+        for value in ["source", "screen", "fhd", "unknown"] {
+            let settings = normalize_settings_value(&serde_json::json!({"captureResize": value}));
+            assert_eq!(settings.capture_resize, CaptureResize::Fhd);
+        }
+        assert_eq!(Settings::default().capture_resize, CaptureResize::Fhd);
+        let hd = normalize_settings_value(&serde_json::json!({"captureResize": "hd"}));
+        assert_eq!(hd.capture_resize, CaptureResize::Hd);
     }
 
     #[test]
