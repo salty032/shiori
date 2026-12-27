@@ -217,6 +217,77 @@ function bitmapToThumb(bmp) {
   }
 }
 
+// 明るさの面だけを写し取り、アプリが録画の絵を縮めるとき（compute_bgra_signature_32x32）と**同じ位置の点**を読む。
+// 絵を 1 枚まるごと RGB に直す createImageBitmap は、1080p で 1 コマ 6〜7ms ブラウザを止め、ページが重いと
+// 次の rVFC に間に合わず通知が抜ける。こちらは 0.5ms ほど。同じ位置を読むので、細かい模様でも録画の絵とよく合う
+// （点を増やすと位置がそろわず、かえって似なくなる）。
+const LUMA_FIRST_FORMATS = new Set(['I420', 'I420A', 'NV12', 'I422', 'I444'])
+const THUMB_SAMPLES = 4
+const spareLumaBuffers = []
+
+function thumbSampleOffsets(size) {
+  const out = []
+  for (let cell = 0; cell < THUMB_SIZE; cell++) {
+    const from = Math.floor((cell * size) / THUMB_SIZE)
+    const width = Math.max(1, Math.floor(((cell + 1) * size) / THUMB_SIZE) - from)
+    for (let s = 0; s < THUMB_SAMPLES; s++) {
+      out.push(Math.min(size - 1, from + Math.floor(((2 * s + 1) * width) / (2 * THUMB_SAMPLES))))
+    }
+  }
+  return out
+}
+
+// 読めない形式・失敗は null（呼び出し側が createImageBitmap に切り替える）。真っ黒（DRM）は ''。
+async function lumaToThumb(vf) {
+  if (!LUMA_FIRST_FORMATS.has(vf.format) || !vf.visibleRect) return null
+  const size = vf.allocationSize()
+  let buf = spareLumaBuffers.pop()
+  if (!buf || buf.byteLength !== size) buf = new Uint8Array(size)
+  const [{ offset, stride }] = await vf.copyTo(buf)
+  const xs = thumbSampleOffsets(vf.visibleRect.width)
+  const ys = thumbSampleOffsets(vf.visibleRect.height)
+  const gray = new Uint8Array(THUMB_SIZE * THUMB_SIZE)
+  const full = vf.colorSpace?.fullRange === true
+  let lit = 0
+  for (let gy = 0; gy < THUMB_SIZE; gy++) {
+    for (let gx = 0; gx < THUMB_SIZE; gx++) {
+      let sum = 0
+      for (let j = 0; j < THUMB_SAMPLES; j++) {
+        const row = offset + ys[gy * THUMB_SAMPLES + j] * stride
+        for (let i = 0; i < THUMB_SAMPLES; i++) sum += buf[row + xs[gx * THUMB_SAMPLES + i]]
+      }
+      const y = sum / (THUMB_SAMPLES * THUMB_SAMPLES)
+      // 動画の明るさは普通 16〜235。0〜255 に直してから、真っ黒かどうかを見る。
+      const v = Math.max(0, Math.min(255, Math.round(full ? y : ((y - 16) * 255) / 219)))
+      gray[gy * THUMB_SIZE + gx] = v
+      if (v > 8) lit++
+    }
+  }
+  if (spareLumaBuffers.length < 2) spareLumaBuffers.push(buf)
+  return lit === 0 ? '' : btoa(String.fromCharCode(...gray))
+}
+
+async function frameToThumb(vf) {
+  try {
+    const thumb = await lumaToThumb(vf)
+    if (thumb !== null) return thumb
+  } catch { /* 下の読み方に切り替える */ }
+  let bmp = null
+  try {
+    bmp = await createImageBitmap(vf, {
+      resizeWidth: THUMB_SIZE,
+      resizeHeight: THUMB_SIZE,
+      // 'low' は点を飛ばして拾うので、細い線や模様の多い絵が別の絵になり、撮れているコマまで撮り逃しになる。
+      resizeQuality: 'medium',
+    })
+    return bitmapToThumb(bmp)
+  } catch {
+    return null
+  } finally {
+    try { bmp?.close() } catch {}
+  }
+}
+
 function postFrameMsg(msg) {
   if (!port) return
   try {
@@ -238,7 +309,7 @@ function reportFrame(now, meta, video) {
 
   // 60fps 再生中にメインスレッドで同期 drawImage + getImageData を行うと rVFC コールバック自体が
   // 飛ぶ（unreported_frames）。VideoFrame のゼロコピー参照だけ即時取得し、32x32 縮小は
-  // createImageBitmap で裏スレッドへ逃がして、送信順だけ Promise チェーンで FIFO 維持する。
+  // frameToThumb に任せて、送信順だけ Promise チェーンで FIFO 維持する。
   let vf = null
   if (pendingThumbs < MAX_PENDING_THUMBS && typeof VideoFrame === 'function' && typeof createImageBitmap === 'function') {
     try {
@@ -254,29 +325,14 @@ function reportFrame(now, meta, video) {
   }
 
   pendingThumbs++
-  const bmpPromise = createImageBitmap(vf, {
-    resizeWidth: THUMB_SIZE,
-    resizeHeight: THUMB_SIZE,
-    // 'low' は点を飛ばして拾うので、細い線や模様の多い絵が別の絵になり、撮れているコマまで撮り逃しになる。
-    // 'medium' は全体をならす。1080p で 1 枚あたり 1〜2ms 増えるだけ（ハードウェアアクセラレーション OFF で実測）。
-    resizeQuality: 'medium',
+  const thumbPromise = frameToThumb(vf).finally(() => {
+    try { vf.close() } catch {}
   })
-    .catch(() => null)
-    .finally(() => {
-      try { vf.close() } catch {}
-    })
 
   thumbChain = thumbChain.then(async () => {
     try {
-      const bmp = await bmpPromise
-      if (bmp) {
-        try {
-          const thumb = bitmapToThumb(bmp)
-          if (thumb) msg.thumb = thumb
-        } finally {
-          try { bmp.close() } catch {}
-        }
-      }
+      const thumb = await thumbPromise
+      if (thumb) msg.thumb = thumb
     } finally {
       pendingThumbs = Math.max(0, pendingThumbs - 1)
     }
