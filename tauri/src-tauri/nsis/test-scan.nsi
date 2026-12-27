@@ -41,7 +41,8 @@ Function checkWaitAllUsers
 FunctionEnd
 
 Function keepFolder
-  !insertmacro shioriKeepLegacyFolder $4
+  !insertmacro shioriDecideFolder $4
+  !insertmacro shioriApplyFolder
 FunctionEnd
 
 ; $4 = folder given with /D=
@@ -142,6 +143,33 @@ allUsersChecked:
   FileOpen $1 "$PLUGINSDIR\installed\uninstall.exe" w
   FileClose $1
   !insertmacro testFolder "$PLUGINSDIR\installed" "" 0 "$PLUGINSDIR\installed" 45
+
+  ; Shortcuts (and the taskbar pin) stay only when the folder stays and the old
+  ; uninstaller knows the flag.
+  StrCpy $shioriShortcutFlag "stale"
+  !insertmacro testFolder "$2" "" 0 "$2" 46
+  StrCmp $shioriShortcutFlag "" +3
+  SetErrorLevel 47
+  Quit
+  Delete "$2\finished"
+  Call checkWait
+  Pop $0
+  IfFileExists "$2\kept-shortcuts" 0 +3
+  SetErrorLevel 48
+  Quit
+  WriteRegStr HKCU "${SHIORI_LEGACY_INSTALL_KEY}" "KeepShortcuts" "true"
+  !insertmacro testFolder "$PLUGINSDIR\installed" "" 0 "$PLUGINSDIR\installed" 49
+  StrCpy $5 $shioriShortcutFlag
+  !insertmacro testFolder "$2" "" 0 "$2" 50
+  DeleteRegKey HKCU "${SHIORI_LEGACY_INSTALL_KEY}"
+  StrCmp $5 "" +3
+  SetErrorLevel 51
+  Quit
+  Call checkWait
+  Pop $0
+  IfFileExists "$2\kept-shortcuts" +3
+  SetErrorLevel 52
+  Quit
   SetErrorLevel 0
 SectionEnd
 
@@ -156,6 +184,12 @@ Section "Uninstall"
   run:
     Sleep 100
     FileOpen $1 "$INSTDIR\finished" w
+    FileClose $1
+    ${GetParameters} $0
+    ClearErrors
+    ${GetOptions} $0 "--keep-shortcuts" $1
+    IfErrors +3
+    FileOpen $1 "$INSTDIR\kept-shortcuts" w
     FileClose $1
     IfFileExists "$INSTDIR\fixture-error" failed
     IfFileExists "$INSTDIR\fixture-leftover" 0 done

@@ -4,7 +4,8 @@
 ; 2. When safe (no user media in legacy dir), silently uninstalls legacy Electron v1.9.x BEFORE Tauri
 ;    writes its own files and shortcuts so upgraders never end up with duplicate "Shiori" apps, and
 ;    preserves the user's Windows login auto-start setting if it was enabled.
-; 3. An automatic update then installs into the folder the old version was in.
+; 3. An automatic update then installs into the folder the old version was in, so its taskbar pin
+;    and shortcuts keep working and are left alone.
 ;
 ; Extensions must stay in lockstep with system/paths.rs (verified by unit test).
 LangString SHIORI_CAPTURE_ROOT_IN_INSTALL_DIR 1033 "Captures or recordings are stored in Shiori's installation folder. Updating now would delete them, so the update was stopped.$\r$\n$\r$\nIn Settings > Data, change the save location to a different folder. When you change it, choose $\"Move$\" to move the captures and recordings in the installation folder to the new location too. Then try the update again."
@@ -27,6 +28,8 @@ LangString SHIORI_UNSAFE_UPDATE 1041 "以前のインストール先の安全確
 Var shioriScanBase
 Var shioriLegacyDir
 Var shioriLegacyAllUsers
+Var shioriReuseFolder
+Var shioriShortcutFlag
 Var shioriRestoreStartup
 
 ; Run before MUI_PAGE_WELCOME / PageReinstall so an interactive upgrade aborts
@@ -229,7 +232,7 @@ FunctionEnd
   ClearErrors
   CopyFiles /SILENT "$shioriLegacyDir\Uninstall Shiori.exe" "$PLUGINSDIR\shiori-old.exe"
   IfErrors legacyWaitFailed
-  ExecWait '"$PLUGINSDIR\shiori-old.exe" /currentuser /S /KEEP_APP_DATA --updated _?=$shioriLegacyDir' $R9
+  ExecWait '"$PLUGINSDIR\shiori-old.exe" /currentuser /S /KEEP_APP_DATA --updated$shioriShortcutFlag _?=$shioriLegacyDir' $R9
   IfErrors legacyWaitFailed
   StrCmp $R9 0 0 legacyWaitFailed
   IfFileExists "$shioriLegacyDir\Shiori.exe" legacyWaitFailed
@@ -255,15 +258,34 @@ legacyWaitFailed:
 ; An automatic update must stay in the folder the user already had. Keep $INSTDIR when
 ; the user picked it (wizard or /D=), when 2.0 is already there, or when the old folder
 ; is only writable by administrators (every later update would ask for permission).
-!macro shioriKeepLegacyFolder requestedDir
+; Decide before the removal: the old uninstaller must be told to leave the shortcuts.
+!macro shioriDecideFolder requestedDir
+  StrCpy $shioriReuseFolder "0"
+  StrCpy $shioriShortcutFlag ""
   IfSilent 0 shioriFolderDecided
-  StrCmp "${requestedDir}" "" 0 shioriFolderDecided
   StrCmp $shioriLegacyAllUsers "1" shioriFolderDecided
-  StrCmp $INSTDIR $shioriLegacyDir shioriFolderDecided
+  StrCmp $INSTDIR $shioriLegacyDir shioriFolderReused
+  StrCmp "${requestedDir}" "" 0 shioriFolderDecided
   IfFileExists "$INSTDIR\uninstall.exe" shioriFolderDecided
+shioriFolderReused:
+  StrCpy $shioriReuseFolder "1"
+  ; Same check as electron-builder's own updates. An uninstaller that does not know the
+  ; flag removes the shortcuts, and then 2.0 has to create them again.
+  ReadRegStr $shioriShortcutFlag HKCU "${SHIORI_LEGACY_INSTALL_KEY}" "KeepShortcuts"
+  StrCmp $shioriShortcutFlag "true" 0 +3
+  StrCpy $shioriShortcutFlag " --keep-shortcuts"
+  Goto shioriFolderDecided
+  StrCpy $shioriShortcutFlag ""
+shioriFolderDecided:
+  ClearErrors
+!macroend
+
+!macro shioriApplyFolder
+  StrCmp $shioriReuseFolder "1" 0 shioriFolderApplied
+  StrCmp $INSTDIR $shioriLegacyDir shioriFolderApplied
   RMDir "$INSTDIR" ; only the empty default folder the installer has just created
   StrCpy $INSTDIR $shioriLegacyDir
-shioriFolderDecided:
+shioriFolderApplied:
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
@@ -309,6 +331,7 @@ shioriLegacyMediaSafe:
   IfFileExists "$shioriLegacyDir\Uninstall Shiori.exe" 0 shioriLegacyCleanupDone
   ; Our working folder would keep the old folder from being removed.
   SetOutPath $TEMP
+  !insertmacro shioriDecideFolder $CmdLineInstallDir
   Call shioriDetectStartupBeforeLegacyUninstall
   StrCmp $shioriLegacyAllUsers "1" shioriRemoveAllUsers
   ; Run a copy with _?= so ExecWait observes the real NSIS uninstaller.
@@ -324,7 +347,10 @@ shioriLegacyFailed:
   MessageBox MB_OK|MB_ICONSTOP|MB_TOPMOST "$(SHIORI_UNSAFE_UPDATE)"
   Abort
 shioriLegacyRemoved:
-  !insertmacro shioriKeepLegacyFolder $CmdLineInstallDir
+  !insertmacro shioriApplyFolder
+  ; Same as /NS. Otherwise 2.0 would bring back a desktop icon the user had deleted.
+  StrCmp $shioriShortcutFlag "" +2
+  StrCpy $NoShortcutMode 1
   SetOutPath $INSTDIR
 shioriLegacyCleanupDone:
 !macroend
