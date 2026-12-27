@@ -268,7 +268,7 @@ impl CaptureTiming<'_> {
                     return None;
                 }
                 let score = cosine_sim(reference, image);
-                (score >= CLOCK_SIMILARITY && agrees(q, image, score)).then_some(i)
+                (score >= ROW_SIMILARITY && agrees(q, image, score)).then_some(i)
             });
             chosen.push(pick);
         }
@@ -305,7 +305,7 @@ impl CaptureTiming<'_> {
             }
             let Some(image) = recorded[i].as_deref() else { continue };
             let score = cosine_sim(image, own[q].as_deref()?);
-            if score >= CLOCK_SIMILARITY
+            if score >= ROW_SIMILARITY
                 && agrees(q, image, score)
                 && [q - 1, q + 1].iter().any(|&neighbor| {
                     (neighbor == q + 1 || !compressed_landing(row, q))
@@ -494,6 +494,10 @@ impl CaptureTiming<'_> {
 }
 
 const CLOCK_SIMILARITY: f64 = 0.90;
+/// Lower than `CLOCK_SIMILARITY`: here the time and the neighbouring frames already agree, and fine
+/// patterns shrink differently in the browser and in the recording (0.87 on real YouTube anime).
+/// Only a picture of something else must fail; the one real case scored 0.36.
+const ROW_SIMILARITY: f64 = 0.70;
 
 fn refine_by_thumbnails_with_neighbors(
     matches: &[StoredFrame],
@@ -1042,6 +1046,38 @@ mod tests {
 
     fn b64(bytes: &[u8]) -> String {
         base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    #[test]
+    fn a_coarsely_shrunk_picture_at_the_right_time_is_not_a_missed_frame() {
+        let pictures: Vec<_> = (0..40).map(make_pattern).collect();
+        let grain = make_pattern(97);
+        let recorded: Vec<Vec<u8>> = pictures.iter().enumerate().map(|(k, picture)| {
+            if k < 20 {
+                return picture.clone();
+            }
+            picture.iter().zip(&grain)
+                .map(|(&p, &g)| ((u16::from(p) * 6 + u16::from(g) * 4) / 10) as u8)
+                .collect()
+        }).collect();
+        for k in 20..40 {
+            let score = cosine_sim(
+                &normalize_pixels(&pictures[k]).unwrap(),
+                &normalize_pixels(&recorded[k]).unwrap(),
+            );
+            assert!((ROW_SIMILARITY..CLOCK_SIMILARITY).contains(&score), "{k}: {score}");
+        }
+        let source: Vec<_> = pictures.iter().enumerate().map(|(k, image)| SourceFrame {
+            media_time: k as f64 * 0.04,
+            display_at: k as f64 * 40.0,
+            presented_frames: Some(k as i64 + 1),
+            seek_id: None,
+            thumb: Some(b64(image)),
+        }).collect();
+        let drawn: Vec<_> = (0..40).map(|k| k as f64 * 40.0 + 10.0).collect();
+        let rows = rematch_from_pictures(&source, &drawn, &recorded, true).unwrap().matches;
+        assert!(rows.iter().all(|r| r.captured));
+        assert!(rows.iter().all(|r| r.frame_index as i64 + 1 == r.presented_frames.unwrap()));
     }
 
     #[test]
