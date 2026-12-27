@@ -1407,6 +1407,7 @@ impl ReplayManager {
         let db_save = db.clone();
 
         struct SavedReplay {
+            verification: crate::db::ClipVerification,
             id: i64,
             final_path: PathBuf,
             thumb_path: Option<PathBuf>,
@@ -1496,10 +1497,10 @@ impl ReplayManager {
                 .filter(|s| !s.is_empty());
             let url_opt = tc_opt.as_ref().and_then(|tc| tc.url.as_deref());
 
-            let id = crate::capture::recovery::register(&registration_app, lang, &db_save,
+            let (id, verification) = db_save.register_verifying_clip(|| crate::capture::recovery::register(&registration_app, lang, &db_save,
                 &final_path, now_ms, title_opt, recorded_start_time, url_opt,
                 snap.width as i32, snap.height as i32, Some(duration_sec), source_fps,
-                thumb_str.as_deref(), matched.as_deref())?;
+                thumb_str.as_deref(), matched.as_deref()))?;
 
             let (table, initial_missed) = if let Some(table) = matched {
                 let counts = count_frame_table(&table);
@@ -1518,6 +1519,7 @@ impl ReplayManager {
             ));
 
             Ok(SavedReplay {
+                verification,
                 id,
                 final_path,
                 thumb_path: if thumb_ok { Some(thumb_path) } else { None },
@@ -1567,6 +1569,7 @@ impl ReplayManager {
                     let ff_v = ffmpeg_path.clone();
                     let bridge_v = bridge.clone();
                     tauri::async_runtime::spawn_blocking(move || {
+                        let _verification = clip.verification;
                         let verified_missed = verify_clip_frames(
                             &app_v,
                             &db_v,

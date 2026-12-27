@@ -221,6 +221,8 @@ pub struct ClipGap {
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ClipFrames {
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub row_key: Option<String>,
     pub pts: Vec<FiniteF64>,
     pub dur: Vec<FiniteF64>,
     pub source_based: bool,

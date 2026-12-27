@@ -11,6 +11,7 @@ const getTimesheet = vi.fn()
 
 // 表を出せる 24fps のクリップ（3 コマ・全部撮れている）。
 const frames: ClipFrames = {
+  rowKey: 'displayed-table',
   pts: [0, 1 / 24, 2 / 24], sourceBased: true,
   quality: [FRAME_QUALITY.captured, FRAME_QUALITY.captured, FRAME_QUALITY.captured],
 }
@@ -66,5 +67,6 @@ describe('保存済みのタイムシートを読めなかったとき', () => {
     typeEnter(result)
 
     expect(saveTimesheet).toHaveBeenCalledTimes(1)
+    expect(saveTimesheet.mock.calls[0]).toEqual([expect.any(Number), expect.any(String), 'displayed-table'])
   })
 })

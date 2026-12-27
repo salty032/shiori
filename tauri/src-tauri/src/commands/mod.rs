@@ -191,12 +191,13 @@ pub fn save_timesheet(
     state: State<'_, AppState>,
     image_id: JsInt,
     data: String,
+    row_key: String,
 ) -> Result<(), String> {
     if image_id.0 <= 0 {
         return Ok(());
     }
     let saved = crate::db::timesheet::validate_marks(&data)
-        .and_then(|_| state.db.save_timesheet(image_id.0, &data));
+        .and_then(|_| state.db.write_timesheet(image_id.0, &data, Some(&row_key)));
     if saved.is_err() {
         let msg = match state.settings.get().language {
             Lang::Ja => "タイムシートを保存できませんでした。画面を閉じる前に入力内容をコピーしてください。",
@@ -520,6 +521,7 @@ pub async fn get_clip_frames(
     image_id: JsInt,
 ) -> Result<ClipFrames, String> {
     let db = state.db.clone();
+    db.wait_for_clip_verification(image_id.0).await;
     let ffmpeg = state.ffmpeg_path.clone();
     let bases = db.paths.allowed_media_bases(&state.settings.get());
     let (frames, verified_event) =

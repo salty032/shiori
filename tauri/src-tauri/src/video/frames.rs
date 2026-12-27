@@ -969,6 +969,7 @@ pub fn build_clip_frames(pts: &[f64], table: Option<&[StoredFrame]>) -> ClipFram
 
     if usable.is_empty() {
         return ClipFrames {
+            row_key: None,
             pts: pts.iter().copied().map(FiniteF64::from).collect(),
             dur: (0..pts.len())
                 .map(|i| FiniteF64::from(file_frame_dur(pts, i)))
@@ -1003,6 +1004,7 @@ pub fn build_clip_frames(pts: &[f64], table: Option<&[StoredFrame]>) -> ClipFram
     let gaps = find_clip_gaps(&usable);
 
     ClipFrames {
+        row_key: None,
         pts: out_pts,
         dur: out_dur,
         source_based: true,

@@ -17,7 +17,7 @@ export const commands = {
 	updateImageTitle: (id: number, title: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("update_image_title", { id, title }, options),
 	updateImageMemo: (id: number, memo: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("update_image_memo", { id, memo }, options),
 	getTimesheet: (imageId: number, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("get_timesheet", { imageId }, options),
-	saveTimesheet: (imageId: number, data: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("save_timesheet", { imageId, data }, options),
+	saveTimesheet: (imageId: number, data: string, rowKey: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("save_timesheet", { imageId, data, rowKey }, options),
 	deleteImagesBulk: (ids: number[], options?: InvokeOptions) => __TAURI_INVOKE<DeleteImageOutcome_Serialize[]>("delete_images_bulk", { ids }, options),
 	getImageTags: (imageId: number, options?: InvokeOptions) => __TAURI_INVOKE<ImageTag[]>("get_image_tags", { imageId }, options),
 	getImageTagsBulk: (imageIds: number[], options?: InvokeOptions) => __TAURI_INVOKE<ImageTagsEntry[]>("get_image_tags_bulk", { imageIds }, options),
@@ -170,6 +170,7 @@ export type ChooseCaptureRootResult_Serialize = {
 export type ClipFrames = ClipFrames_Serialize | ClipFrames_Deserialize;
 
 export type ClipFrames_Deserialize = {
+	rowKey?: string | null,
 	pts: number[],
 	dur: number[],
 	sourceBased: boolean,
@@ -180,6 +181,7 @@ export type ClipFrames_Deserialize = {
 };
 
 export type ClipFrames_Serialize = {
+	rowKey?: string,
 	pts: number[],
 	dur: number[],
 	sourceBased: boolean,

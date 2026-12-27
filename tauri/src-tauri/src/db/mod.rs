@@ -77,6 +77,42 @@ const PUBLIC_IMAGE_COLUMNS: &str = "i.id, i.filepath, i.captured_at, i.original_
     i.uncaptured_frames, i.ambiguous_frames, i.source_frames, i.unreported_frames, \
     i.misaligned_frames, i.anime_missing_frames, i.thumb_path, i.source";
 
+type PendingClips = Arc<Mutex<HashMap<i64, tokio::sync::watch::Sender<()>>>>;
+
+// Timesheet marks index source rows. Re-picking a recorded picture or revising
+// a gap estimate does not move a mark. A newly inserted source row does.
+fn row_key(rows: &[StoredFrame]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for row in rows {
+        hash.update(((row.media_time * 1_000_000.0).round() as i64).to_le_bytes());
+        hash.update(row.presented_frames.unwrap_or(-1).to_le_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
+fn stored_row_key(conn: &Connection, id: i64, allow_unusable: bool) -> Result<String, String> {
+    let raw: String = conn.query_row(
+        "SELECT data FROM video_frames WHERE image_id = ?", [id], |row| row.get(0)
+    ).map_err(|e| e.to_string())?;
+    let rows = decode_frames(&raw)
+        .or_else(|| if allow_unusable { read_unusable_frames(&raw) } else { None })
+        .ok_or("Missing source frame rows")?;
+    Ok(row_key(&rows))
+}
+
+/// Removing the only sender releases every reader, including on early return or panic.
+pub(crate) struct ClipVerification {
+    pending: PendingClips,
+    id: i64,
+}
+
+impl Drop for ClipVerification {
+    fn drop(&mut self) {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+    }
+}
+
 #[derive(Clone)]
 pub struct ShioriDb {
     pub paths: AppPaths,
@@ -86,9 +122,30 @@ pub struct ShioriDb {
     /// HTTP gallery scrolling never stalls behind background SQLite writers.
     read_conn: Arc<Mutex<Connection>>,
     clip_frames_cache: Arc<Mutex<ClipFramesCache>>,
+    pending_clips: PendingClips,
 }
 
 impl ShioriDb {
+    // Publish the pending state atomically with registration. No database lock
+    // is held while a viewer waits for the final frame table.
+    pub(crate) fn register_verifying_clip(
+        &self,
+        register: impl FnOnce() -> Result<i64, String>,
+    ) -> Result<(i64, ClipVerification), String> {
+        let mut pending = self.pending_clips.lock().unwrap_or_else(|e| e.into_inner());
+        let id = register()?;
+        pending.insert(id, tokio::sync::watch::channel(()).0);
+        Ok((id, ClipVerification { pending: self.pending_clips.clone(), id }))
+    }
+
+    pub(crate) async fn wait_for_clip_verification(&self, id: i64) {
+        let wait = self.pending_clips.lock().unwrap_or_else(|e| e.into_inner())
+            .get(&id).map(|sender| sender.subscribe());
+        if let Some(mut wait) = wait {
+            let _ = wait.changed().await;
+        }
+    }
+
     pub fn open(paths: AppPaths) -> Result<Self, DbInitError> {
         let mut conn = Connection::open_with_flags(
             &paths.db_path,
@@ -122,6 +179,7 @@ impl ShioriDb {
             conn: Arc::new(Mutex::new(conn)),
             read_conn: Arc::new(Mutex::new(read_conn)),
             clip_frames_cache: Arc::new(Mutex::new(ClipFramesCache::default())),
+            pending_clips: PendingClips::default(),
         })
     }
 
@@ -761,6 +819,12 @@ impl ShioriDb {
         }
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let edited: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM timesheets WHERE image_id = ?)", [image_id], |r| r.get(0)
+        ).map_err(|e| e.to_string())?;
+        if edited && stored_row_key(&tx, image_id, true)? != row_key(frames) {
+            return Err("Frame row change would move existing timesheet marks".into());
+        }
         let encoded = encode_frames(frames);
         tx.execute(
             "INSERT OR REPLACE INTO video_frames (image_id, data) VALUES (?, ?)",
@@ -1327,16 +1391,31 @@ impl ShioriDb {
     }
 
     pub fn save_timesheet(&self, image_id: i64, raw_data: &str) -> Result<(), String> {
+        self.write_timesheet(image_id, raw_data, None)
+    }
+
+    pub(crate) fn write_timesheet(
+        &self,
+        image_id: i64,
+        raw_data: &str,
+        expected: Option<&str>,
+    ) -> Result<(), String> {
         let clean = sanitize_timesheet_json(raw_data);
         if clean == "[]" {
             // Only an explicit empty array may clear an existing sheet.
             timesheet::validate_marks(raw_data)?;
         }
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut guard = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = guard.transaction().map_err(|e| e.to_string())?;
+        if let Some(key) = expected {
+            if stored_row_key(&conn, image_id, false)? != key {
+                return Err("Source frame rows changed while editing".into());
+            }
+        }
         if clean == "[]" {
             conn.execute("DELETE FROM timesheets WHERE image_id = ?", [image_id])
                 .map_err(|e| e.to_string())?;
-            return Ok(());
+            return conn.commit().map_err(|e| e.to_string());
         }
         let exists: bool = conn
             .query_row("SELECT EXISTS(SELECT 1 FROM images WHERE id = ?)", [image_id], |r| r.get(0))
@@ -1349,7 +1428,7 @@ impl ShioriDb {
             params![image_id, clean],
         )
         .map_err(|e| e.to_string())?;
-        Ok(())
+        conn.commit().map_err(|e| e.to_string())
     }
 
     // ── Media resolution & clip frames ──
@@ -1402,6 +1481,7 @@ impl ShioriDb {
         }
 
         let empty = ClipFrames {
+            row_key: None,
             pts: Vec::new(),
             dur: Vec::new(),
             source_based: false,
@@ -1503,7 +1583,7 @@ impl ShioriDb {
             return (empty, verified_event);
         }
 
-        let result = build_clip_frames(&pts, table.as_deref());
+        let mut result = build_clip_frames(&pts, table.as_deref());
 
         // Mirror Electron ipc-video.ts syncFrameCountsToUsable: if the saved frame table has
         // out-of-range trailing rows, trim and sync counts so the detail panel matches the viewer.
@@ -1514,6 +1594,7 @@ impl ShioriDb {
                     .filter(|f| f.frame_index < pts.len())
                     .cloned()
                     .collect();
+                result.row_key = Some(row_key(&usable));
                 if !usable.is_empty() && usable.len() < existing.len() {
                     let counts = count_frame_table(&usable);
                     let next_amb = stored_ambiguous.map(|_| {
@@ -1535,6 +1616,9 @@ impl ShioriDb {
                             misaligned_frames: Some(counts.misaligned),
                             anime_missing_frames: Some(counts.anime_missing),
                         });
+                    } else {
+                        // Never display marks against a shorter, unsaved table.
+                        return (build_clip_frames(&pts, None), verified_event);
                     }
                 }
             }
@@ -1625,6 +1709,74 @@ mod tests {
             .unwrap();
         }
         (tmp, db)
+    }
+
+    #[test]
+    fn timesheet_marks_cannot_move_when_a_missing_row_is_recovered() {
+        let (_tmp, db) = make_test_db();
+        let rows: Vec<_> = (0..48).map(|n| StoredFrame {
+            media_time: n as f64 / 24.0,
+            frame_index: n,
+            captured: true,
+            verified: FrameVerify::Unknown,
+            misaligned: false,
+            after_seek: false,
+            unconfirmed: false,
+            presented_frames: Some(n as i64),
+            anime_gap_missing: None,
+        }).collect();
+        let mut early = rows.clone();
+        early.remove(5);
+        early[4].anime_gap_missing = Some(1);
+        let save = |table: &[StoredFrame]| {
+            db.save_video_frames_and_counts(2, table, count_frame_table(table), None)
+        };
+        let mark = r#"[[8,"3"]]"#;
+        save(&early).unwrap();
+        let old_key = row_key(&early);
+        db.write_timesheet(2, mark, Some(&old_key)).unwrap();
+        // Row 8 means source frame 10. Inserting the sixth row would change it to 9.
+        assert!(save(&rows).is_err());
+        assert_eq!(db.get_video_frames(2).unwrap()[8].presented_frames, Some(9));
+        assert_eq!(db.get_timesheet(2).unwrap().as_deref(), Some(mark));
+
+        // A correction to the chosen picture must remain possible.
+        early[8].frame_index += 1;
+        early[4].anime_gap_missing = None;
+        save(&early).unwrap();
+        db.write_timesheet(2, "[]", Some(&old_key)).unwrap();
+        save(&rows).unwrap();
+        // If verification won the race, even a stale delete must be rejected.
+        assert!(db.write_timesheet(2, mark, Some(&old_key)).is_err());
+        db.write_timesheet(2, mark, Some(&row_key(&rows))).unwrap();
+        assert!(db.write_timesheet(2, "[]", Some(&old_key)).is_err());
+        assert_eq!(db.get_timesheet(2).unwrap().as_deref(), Some(mark));
+        let mut shifted = rows.clone();
+        shifted[8].media_time += 1.0 / 24.0;
+        assert!(save(&shifted).is_err());
+    }
+
+    #[tokio::test]
+    async fn only_the_new_clip_waits_and_all_readers_resume_when_verification_ends() {
+        let (_tmp, db) = make_test_db();
+        let (_, guard) = db.register_verifying_clip(|| Ok(2)).unwrap();
+        let other = db.clone();
+        let a = db.wait_for_clip_verification(2);
+        let b = other.wait_for_clip_verification(2);
+        tokio::pin!(a, b);
+        tokio::select! {
+            biased;
+            _ = &mut a => panic!("reader saw the provisional table"),
+            _ = &mut b => panic!("second reader saw the provisional table"),
+            _ = db.wait_for_clip_verification(1) => {}
+        }
+        drop(guard);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::join!(a, b);
+            db.wait_for_clip_verification(2).await;
+        }).await.unwrap();
+        assert!(db.register_verifying_clip(|| Err("registration failed".into())).is_err());
+        assert!(db.pending_clips.lock().unwrap().is_empty());
     }
 
     #[test]

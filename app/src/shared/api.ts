@@ -67,7 +67,7 @@ export interface ShioriApi {
   // 手打ちのタイムシート。中身は shared/timesheet.ts の encodeTimesheet / decodeTimesheet を通した JSON 文字列で、
   // main は素通しする（形の検証は両端の同じ関数が持ち、IPC の途中に 3 つ目の解釈を作らない）。
   getTimesheet: (imageId: number) => Promise<string | null>
-  saveTimesheet: (imageId: number, data: string) => Promise<void>
+  saveTimesheet: (imageId: number, data: string, rowKey?: string) => Promise<void>
   // DB 削除は main 側で 1 トランザクションにまとめる（B-7）。ファイル削除はサーバ側で
   // 逐次ベストエフォート実行し、id ごとの成否を返す。
   deleteImagesBulk: (ids: number[]) => Promise<DeleteImageResult[]>

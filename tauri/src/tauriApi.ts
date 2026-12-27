@@ -233,8 +233,8 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
       await commands.updateImageMemo(id, memo)
     },
     getTimesheet: (imageId: number) => commands.getTimesheet(imageId),
-    saveTimesheet: async (imageId: number, data: string) => {
-      await commands.saveTimesheet(imageId, data)
+    saveTimesheet: async (imageId: number, data: string, rowKey?: string) => {
+      await commands.saveTimesheet(imageId, data, rowKey ?? '')
     },
     deleteImagesBulk: async (ids: number[]): Promise<DeleteImageResult[]> => {
       const outcomes = await commands.deleteImagesBulk(ids)
@@ -274,6 +274,7 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
         pts: res.pts,
         dur: res.dur,
         sourceBased: res.sourceBased,
+        rowKey: res.rowKey,
         quality: res.quality as FrameQuality[],
         ...(res.gaps && res.gaps.length > 0 ? { gaps: res.gaps } : {}),
         ...(res.unconfirmed ? { unconfirmed: true } : {}),

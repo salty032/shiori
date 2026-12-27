@@ -120,9 +120,10 @@ export function useTimesheet(imageId: number | null, fps: number | null) {
     setMarks(next)
     setCopied(false)
     if (imageId != null) {
-      window.api.saveTimesheet(imageId, encodeTimesheet(next)).catch((err) => console.warn('[timesheet] save failed', err))
+      window.api.saveTimesheet(imageId, encodeTimesheet(next), clipFrames?.rowKey)
+        .catch((err) => console.warn('[timesheet] save failed', err))
     }
-  }, [imageId, editable])
+  }, [imageId, editable, clipFrames])
 
   // 列を移ったら打ちかけは捨てる（コマを動かしたときと同じ理由）。
   const setTrack = useCallback((next: number): void => {
