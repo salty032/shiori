@@ -927,8 +927,8 @@ impl VideoRecorder {
         })
         .await;
 
-        match finalize_res {
-            Ok(Ok(clip)) => {
+        match finalize_outcome(finalize_res) {
+            Ok(clip) => {
                 let _ = app.emit(
                     "shiori://capture",
                     CaptureDoneEvent {
@@ -996,7 +996,7 @@ impl VideoRecorder {
                     );
                 }
             }
-            Ok(Err(err)) => {
+            Err(err) => {
                 log_error(&format!("[clip] save failed: {err}"));
                 bridge.send_watching_notice(
                     &app,
@@ -1008,11 +1008,15 @@ impl VideoRecorder {
                     false,
                 );
             }
-            Err(err) => {
-                log_error(&format!("[clip] finalize task failed: {err}"));
-            }
         }
     }
+}
+
+/// A crashed save must reach the user the same way as a failed one: nothing was saved either way.
+fn finalize_outcome<T, E: std::fmt::Display>(
+    task: Result<Result<T, String>, E>,
+) -> Result<T, String> {
+    task.unwrap_or_else(|err| Err(format!("finalize task failed: {err}")))
 }
 
 /// Verifies a saved clip's frame table against the encoded video file (re-picking by picture via
@@ -1533,6 +1537,21 @@ pub fn resolve_video_output_size(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crashed_finalize_is_reported_as_a_failed_save() {
+        let run = |crash: bool| {
+            finalize_outcome(tauri::async_runtime::block_on(tauri::async_runtime::spawn_blocking(
+                move || -> Result<i32, String> {
+                    assert!(!crash, "simulated crash");
+                    Ok(7)
+                },
+            )))
+        };
+        assert_eq!(run(false), Ok(7));
+        assert!(run(true).unwrap_err().contains("finalize task failed"));
+        assert_eq!(finalize_outcome::<i32, String>(Ok(Err("disk full".into()))), Err("disk full".into()));
+    }
 
     #[test]
     fn stop_cannot_be_lost_at_recording_start() {
