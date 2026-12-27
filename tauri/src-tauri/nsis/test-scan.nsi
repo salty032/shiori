@@ -5,6 +5,9 @@ SilentInstall silent
 Name "Shiori scan tests"
 OutFile "..\target\scan-test.exe"
 !define SHIORI_LEGACY_INSTALL_KEY "Software\Shiori-scan-test"
+!define SHIORI_LEGACY_MACHINE_ROOT HKCU
+!define SHIORI_LEGACY_MACHINE_KEY "Software\Shiori-scan-test-all"
+!define SHIORI_ELEVATE_VERB "open" ; no permission prompt in the test
 !include "hooks.nsh"
 
 !macro assertScan expected code
@@ -24,6 +27,33 @@ Function checkWait
   stopped:
     Push "blocked"
 FunctionEnd
+
+Function checkWaitAllUsers
+  !insertmacro shioriWaitForLegacyAllUsers waited stopped declined
+  waited:
+    Push "ok"
+    Return
+  stopped:
+    Push "blocked"
+    Return
+  declined:
+    Push "declined"
+FunctionEnd
+
+Function keepFolder
+  !insertmacro shioriKeepLegacyFolder $4
+FunctionEnd
+
+; $4 = folder given with /D=
+!macro testFolder current requested allUsers expected code
+  StrCpy $INSTDIR "${current}"
+  StrCpy $4 "${requested}"
+  StrCpy $shioriLegacyAllUsers "${allUsers}"
+  Call keepFolder
+  StrCmp $INSTDIR "${expected}" +3
+  SetErrorLevel ${code}
+  Quit
+!macroend
 
 !macro testWait folder expected code
   StrCpy $shioriLegacyDir "$PLUGINSDIR\旧版 テスト ${folder}"
@@ -74,6 +104,44 @@ Section
   StrCmp $shioriLegacyDir "$PLUGINSDIR\missing" 0 +3
   SetErrorLevel 31
   Quit
+  ; An "all users" record is used only when there is no per-user one.
+  WriteRegStr HKCU "${SHIORI_LEGACY_MACHINE_KEY}" "InstallLocation" "$2"
+  Call shioriResolveLegacyDir
+  DeleteRegKey HKCU "${SHIORI_LEGACY_MACHINE_KEY}"
+  ; This PC may really have the old version in the default folder.
+  IfFileExists "$LOCALAPPDATA\Programs\Shiori\Uninstall Shiori.exe" allUsersChecked
+  StrCmp "$shioriLegacyAllUsers$shioriLegacyDir" "1$2" +3
+  SetErrorLevel 32
+  Quit
+allUsersChecked:
+  Delete "$2\finished"
+  StrCpy $shioriLegacyDir $2
+  Call checkWaitAllUsers
+  Pop $0
+  StrCmp $0 "ok" 0 +2
+  IfFileExists "$2\finished" +3
+  SetErrorLevel 33
+  Quit
+  StrCpy $shioriLegacyDir "$PLUGINSDIR\旧版 テスト leftover"
+  Call checkWaitAllUsers
+  Pop $0
+  StrCmp $0 "blocked" +3
+  SetErrorLevel 34
+  Quit
+
+  StrCpy $shioriLegacyDir $2
+  CreateDirectory "$PLUGINSDIR\default"
+  !insertmacro testFolder "$PLUGINSDIR\default" "" 0 "$2" 40
+  IfFileExists "$PLUGINSDIR\default\*.*" 0 +3
+  SetErrorLevel 41
+  Quit
+  !insertmacro testFolder "$PLUGINSDIR\default" "$PLUGINSDIR\default" 0 "$PLUGINSDIR\default" 42
+  !insertmacro testFolder "$PLUGINSDIR\default" "" 1 "$PLUGINSDIR\default" 43
+  !insertmacro testFolder "$2" "" 0 "$2" 44
+  CreateDirectory "$PLUGINSDIR\installed"
+  FileOpen $1 "$PLUGINSDIR\installed\uninstall.exe" w
+  FileClose $1
+  !insertmacro testFolder "$PLUGINSDIR\installed" "" 0 "$PLUGINSDIR\installed" 45
   SetErrorLevel 0
 SectionEnd
 

@@ -4,6 +4,7 @@
 ; 2. When safe (no user media in legacy dir), silently uninstalls legacy Electron v1.9.x BEFORE Tauri
 ;    writes its own files and shortcuts so upgraders never end up with duplicate "Shiori" apps, and
 ;    preserves the user's Windows login auto-start setting if it was enabled.
+; 3. An automatic update then installs into the folder the old version was in.
 ;
 ; Extensions must stay in lockstep with system/paths.rs (verified by unit test).
 LangString SHIORI_CAPTURE_ROOT_IN_INSTALL_DIR 1033 "Captures or recordings are stored in Shiori's installation folder. Updating now would delete them, so the update was stopped.$\r$\n$\r$\nIn Settings > Data, change the save location to a different folder. When you change it, choose $\"Move$\" to move the captures and recordings in the installation folder to the new location too. Then try the update again."
@@ -17,10 +18,15 @@ LangString SHIORI_UNSAFE_UPDATE 1041 "以前のインストール先の安全確
 ; electron-builder stores InstallLocation here, not under the Uninstall key.
 ; test-scan.nsi overrides the key so it never touches a real installation.
 !define /ifndef SHIORI_LEGACY_INSTALL_KEY "Software\fc11dcfd-5d64-5cbf-b27c-f2b7456b5e1f"
+; "All users" installs are recorded here instead. The test overrides both.
+!define /ifndef SHIORI_LEGACY_MACHINE_ROOT HKLM
+!define /ifndef SHIORI_LEGACY_MACHINE_KEY "${SHIORI_LEGACY_INSTALL_KEY}"
+!define /ifndef SHIORI_ELEVATE_VERB "runas"
 !define SHIORI_RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 
 Var shioriScanBase
 Var shioriLegacyDir
+Var shioriLegacyAllUsers
 Var shioriRestoreStartup
 
 ; Run before MUI_PAGE_WELCOME / PageReinstall so an interactive upgrade aborts
@@ -29,6 +35,7 @@ Page custom shioriPreReinstallCheck
 
 Function shioriResolveLegacyDir
   StrCpy $shioriLegacyDir ""
+  StrCpy $shioriLegacyAllUsers "0"
   ClearErrors
   ReadRegStr $shioriLegacyDir HKCU "${SHIORI_LEGACY_INSTALL_KEY}" "InstallLocation"
   ClearErrors
@@ -37,8 +44,18 @@ Function shioriResolveLegacyDir
   ; missing folder as unsafe, so trusting a stale record would block every update.
   IfFileExists "$shioriLegacyDir\Uninstall Shiori.exe" doneLegacyResolve
 checkFallbackDir:
-  IfFileExists "$LOCALAPPDATA\Programs\Shiori\Uninstall Shiori.exe" 0 clearLegacyDir
+  IfFileExists "$LOCALAPPDATA\Programs\Shiori\Uninstall Shiori.exe" 0 checkAllUsersDir
   StrCpy $shioriLegacyDir "$LOCALAPPDATA\Programs\Shiori"
+  Goto doneLegacyResolve
+checkAllUsersDir:
+  ; The old 64-bit installer wrote to the 64-bit registry view.
+  SetRegView 64
+  ReadRegStr $shioriLegacyDir ${SHIORI_LEGACY_MACHINE_ROOT} "${SHIORI_LEGACY_MACHINE_KEY}" "InstallLocation"
+  SetRegView lastused
+  ClearErrors
+  StrCmp $shioriLegacyDir "" clearLegacyDir
+  IfFileExists "$shioriLegacyDir\Uninstall Shiori.exe" 0 clearLegacyDir
+  StrCpy $shioriLegacyAllUsers "1"
   Goto doneLegacyResolve
 clearLegacyDir:
   StrCpy $shioriLegacyDir ""
@@ -223,6 +240,32 @@ legacyWaitFailed:
   Goto ${failure}
 !macroend
 
+; An "all users" installation can only be removed with administrator rights, so
+; Windows asks once. ExecShellWait gives no exit code: check what is left instead.
+!macro shioriWaitForLegacyAllUsers success failure declined
+  InitPluginsDir
+  ClearErrors
+  CopyFiles /SILENT "$shioriLegacyDir\Uninstall Shiori.exe" "$PLUGINSDIR\Uninstall Shiori.exe"
+  IfErrors ${failure}
+  ExecShellWait "${SHIORI_ELEVATE_VERB}" "$PLUGINSDIR\Uninstall Shiori.exe" '/allusers /S /KEEP_APP_DATA --updated _?=$shioriLegacyDir'
+  IfErrors ${declined}
+  IfFileExists "$shioriLegacyDir\Shiori.exe" ${failure} ${success}
+!macroend
+
+; An automatic update must stay in the folder the user already had. Keep $INSTDIR when
+; the user picked it (wizard or /D=), when 2.0 is already there, or when the old folder
+; is only writable by administrators (every later update would ask for permission).
+!macro shioriKeepLegacyFolder requestedDir
+  IfSilent 0 shioriFolderDecided
+  StrCmp "${requestedDir}" "" 0 shioriFolderDecided
+  StrCmp $shioriLegacyAllUsers "1" shioriFolderDecided
+  StrCmp $INSTDIR $shioriLegacyDir shioriFolderDecided
+  IfFileExists "$INSTDIR\uninstall.exe" shioriFolderDecided
+  RMDir "$INSTDIR" ; only the empty default folder the installer has just created
+  StrCpy $INSTDIR $shioriLegacyDir
+shioriFolderDecided:
+!macroend
+
 !macro NSIS_HOOK_PREINSTALL
   ; 1. Protect user media inside target $INSTDIR
   StrCpy $shioriScanBase $INSTDIR
@@ -244,6 +287,8 @@ shioriInstCaptureCheckDone:
   ;    BEFORE Tauri creates its own shortcuts and Uninstall entry.
   Call shioriResolveLegacyDir
   StrCmp $shioriLegacyDir "" shioriLegacyCleanupDone
+  ; Without administrator rights 2.0 could not be written there after the removal.
+  StrCmp $shioriLegacyAllUsers "1" 0 +2
   StrCmp $shioriLegacyDir $INSTDIR shioriLegacyFailed
 
   StrCpy $shioriScanBase $shioriLegacyDir
@@ -262,13 +307,25 @@ shioriLegacyMediaSafe:
   Pop $R9
 
   IfFileExists "$shioriLegacyDir\Uninstall Shiori.exe" 0 shioriLegacyCleanupDone
+  ; Our working folder would keep the old folder from being removed.
+  SetOutPath $TEMP
   Call shioriDetectStartupBeforeLegacyUninstall
+  StrCmp $shioriLegacyAllUsers "1" shioriRemoveAllUsers
   ; Run a copy with _?= so ExecWait observes the real NSIS uninstaller.
   ; --updated selects electron-builder's rollback-on-busy path.
-  !insertmacro shioriWaitForLegacy shioriLegacyCleanupDone shioriLegacyFailed
+  !insertmacro shioriWaitForLegacy shioriLegacyRemoved shioriLegacyFailed
+shioriRemoveAllUsers:
+  !insertmacro shioriWaitForLegacyAllUsers shioriLegacyRemoved shioriLegacyFailed shioriLegacyDeclined
+shioriLegacyDeclined:
+  ; The user answered "No". Nothing was changed, so the old version still works.
+  RMDir "$INSTDIR"
+  Abort
 shioriLegacyFailed:
   MessageBox MB_OK|MB_ICONSTOP|MB_TOPMOST "$(SHIORI_UNSAFE_UPDATE)"
   Abort
+shioriLegacyRemoved:
+  !insertmacro shioriKeepLegacyFolder $CmdLineInstallDir
+  SetOutPath $INSTDIR
 shioriLegacyCleanupDone:
 !macroend
 
