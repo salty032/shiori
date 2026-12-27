@@ -238,10 +238,11 @@ impl CaptureTiming<'_> {
         }
         // A clock match may still show a neighbouring drawing. Equal
         // scores on a held drawing are not evidence against the time match.
-        let agrees = |q: usize, image: &[f64], score: f64| {
-            own[q.saturating_sub(1)..(q + 2).min(own.len())].iter().flatten()
+        let agrees_within = |span: usize, q: usize, image: &[f64], score: f64| {
+            own[q.saturating_sub(span)..(q + span + 1).min(own.len())].iter().flatten()
                 .all(|other| cosine_sim(image, other) <= score + DECIDE_MARGIN)
         };
+        let agrees = |q: usize, image: &[f64], score: f64| agrees_within(1, q, image, score);
         let compressed_landing = |row: &StoredFrame, q: usize| {
             let j = self.indices[q];
             row.after_seek && self.source.get(j + 1).is_some_and(|next|
@@ -268,7 +269,9 @@ impl CaptureTiming<'_> {
                     return None;
                 }
                 let score = cosine_sim(reference, image);
-                (score >= ROW_SIMILARITY && agrees(q, image, score)).then_some(i)
+                ((score >= ROW_SIMILARITY && agrees(q, image, score))
+                    || (score >= NOISY_SIMILARITY && agrees_within(NOISY_SPAN, q, image, score)))
+                    .then_some(i)
             });
             chosen.push(pick);
         }
@@ -498,6 +501,10 @@ const CLOCK_SIMILARITY: f64 = 0.90;
 /// patterns shrink differently in the browser and in the recording (0.87 on real YouTube anime).
 /// Only a picture of something else must fail; the one real case scored 0.36.
 const ROW_SIMILARITY: f64 = 0.70;
+/// Grain and noise score lower still, even for the right picture. Below `ROW_SIMILARITY` a picture
+/// counts only when none of this many frames on either side looks more like it.
+const NOISY_SIMILARITY: f64 = 0.50;
+const NOISY_SPAN: usize = 3;
 
 fn refine_by_thumbnails_with_neighbors(
     matches: &[StoredFrame],
@@ -1048,24 +1055,29 @@ mod tests {
         base64::engine::general_purpose::STANDARD.encode(bytes)
     }
 
-    #[test]
-    fn a_coarsely_shrunk_picture_at_the_right_time_is_not_a_missed_frame() {
+    // `blended` rows are recorded as a mix of the right picture and another one.
+    fn rows_blended_with(
+        blended: std::ops::Range<usize>,
+        other: impl Fn(usize) -> u8,
+        picture_percent: u16,
+        range: std::ops::Range<f64>,
+    ) -> Vec<StoredFrame> {
         let pictures: Vec<_> = (0..40).map(make_pattern).collect();
-        let grain = make_pattern(97);
         let recorded: Vec<Vec<u8>> = pictures.iter().enumerate().map(|(k, picture)| {
-            if k < 20 {
+            if !blended.contains(&k) {
                 return picture.clone();
             }
-            picture.iter().zip(&grain)
-                .map(|(&p, &g)| ((u16::from(p) * 6 + u16::from(g) * 4) / 10) as u8)
+            picture.iter().zip(&make_pattern(other(k)))
+                .map(|(&p, &g)| ((u16::from(p) * picture_percent
+                    + u16::from(g) * (100 - picture_percent)) / 100) as u8)
                 .collect()
         }).collect();
-        for k in 20..40 {
+        for k in blended {
             let score = cosine_sim(
                 &normalize_pixels(&pictures[k]).unwrap(),
                 &normalize_pixels(&recorded[k]).unwrap(),
             );
-            assert!((ROW_SIMILARITY..CLOCK_SIMILARITY).contains(&score), "{k}: {score}");
+            assert!(range.contains(&score), "{k}: {score}");
         }
         let source: Vec<_> = pictures.iter().enumerate().map(|(k, image)| SourceFrame {
             media_time: k as f64 * 0.04,
@@ -1076,8 +1088,38 @@ mod tests {
         }).collect();
         let drawn: Vec<_> = (0..40).map(|k| k as f64 * 40.0 + 10.0).collect();
         let rows = rematch_from_pictures(&source, &drawn, &recorded, true).unwrap().matches;
+        assert!(rows.iter().filter(|r| r.captured)
+            .all(|r| r.frame_index as i64 + 1 == r.presented_frames.unwrap()));
+        rows
+    }
+
+    fn rows_with_grain(picture_percent: u16, range: std::ops::Range<f64>) -> Vec<StoredFrame> {
+        rows_blended_with(20..40, |_| 97, picture_percent, range)
+    }
+
+    #[test]
+    fn a_coarsely_shrunk_picture_at_the_right_time_is_not_a_missed_frame() {
+        let rows = rows_with_grain(60, ROW_SIMILARITY..CLOCK_SIMILARITY);
         assert!(rows.iter().all(|r| r.captured));
-        assert!(rows.iter().all(|r| r.frame_index as i64 + 1 == r.presented_frames.unwrap()));
+    }
+
+    #[test]
+    fn a_noisy_picture_counts_when_no_nearby_frame_looks_more_like_it() {
+        let rows = rows_with_grain(45, NOISY_SIMILARITY..ROW_SIMILARITY);
+        // The last frame may be left off the table, but no row may be a missed frame.
+        assert!(rows.len() >= 39 && rows.iter().all(|r| r.captured));
+    }
+
+    #[test]
+    fn a_noisy_picture_that_looks_more_like_a_nearby_frame_is_still_missed() {
+        let rows = rows_blended_with(28..30, |k| k as u8 - 3, 45, NOISY_SIMILARITY..ROW_SIMILARITY);
+        assert!(rows.iter().all(|r| r.captured != (29..31).contains(&r.presented_frames.unwrap())));
+    }
+
+    #[test]
+    fn a_picture_of_something_else_is_still_a_missed_frame() {
+        let rows = rows_with_grain(20, -1.0..NOISY_SIMILARITY);
+        assert!(rows[21..].iter().all(|r| !r.captured));
     }
 
     #[test]
