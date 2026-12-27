@@ -227,6 +227,9 @@ pub struct ClipFrames {
     pub quality: Vec<u8>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub gaps: Vec<ClipGap>,
+    /// Pictures and source frames could not be confirmed to belong together (`StoredFrame`).
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub unconfirmed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]

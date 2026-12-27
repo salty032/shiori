@@ -175,6 +175,8 @@ export type ClipFrames_Deserialize = {
 	sourceBased: boolean,
 	quality: number[],
 	gaps?: ClipGap_Deserialize[],
+	/**  Pictures and source frames could not be confirmed to belong together (`StoredFrame`). */
+	unconfirmed?: boolean,
 };
 
 export type ClipFrames_Serialize = {
@@ -183,6 +185,8 @@ export type ClipFrames_Serialize = {
 	sourceBased: boolean,
 	quality: number[],
 	gaps?: ClipGap_Serialize[],
+	/**  Pictures and source frames could not be confirmed to belong together (`StoredFrame`). */
+	unconfirmed?: boolean,
 };
 
 export type ClipGap = ClipGap_Serialize | ClipGap_Deserialize;

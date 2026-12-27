@@ -366,6 +366,7 @@ impl CaptureTiming<'_> {
                 verified: super::frames::FrameVerify::Unknown,
                 misaligned: false,
                 after_seek,
+                unconfirmed: false,
                 presented_frames: frame.presented_frames,
                 anime_gap_missing: None,
             })
@@ -916,6 +917,17 @@ pub enum RematchRefinement {
     DisplayClock(super::display_clock::DisplayClock),
 }
 
+/// True when nothing in the recording showed how late its pictures are: the browser sent no
+/// reference pictures (DRM), and the clocks did not settle it either. The table then rests on an
+/// assumed delay and may be off by whole frames. `align_whole_recording` does not count as settled:
+/// on recordings with known answers and two pictures per frame, over half of its rows were wrong.
+pub fn is_unconfirmed(source: &[SourceFrame], refined: Option<&RematchRefinement>) -> bool {
+    if source.is_empty() || source.iter().any(|f| f.thumb.is_some()) {
+        return false;
+    }
+    !matches!(refined, Some(RematchRefinement::DisplayClock(clock)) if clock.is_certain())
+}
+
 pub struct RematchResult {
     pub matches: Vec<StoredFrame>,
     pub offset_ms: i64,
@@ -1066,6 +1078,7 @@ mod tests {
             verified: FrameVerify::Unknown,
             misaligned: false,
             after_seek: false,
+            unconfirmed: false,
             presented_frames: r.presented_frames,
             anime_gap_missing: None,
         }).collect();
@@ -1329,6 +1342,7 @@ mod tests {
                 verified: FrameVerify::Unknown,
                 misaligned: false,
                 after_seek: false,
+                unconfirmed: false,
                 presented_frames: None,
                 anime_gap_missing: None,
             },
@@ -1339,6 +1353,7 @@ mod tests {
                 verified: FrameVerify::Unknown,
                 misaligned: false,
                 after_seek: false,
+                unconfirmed: false,
                 presented_frames: None,
                 anime_gap_missing: None,
             },
@@ -1349,6 +1364,7 @@ mod tests {
                 verified: FrameVerify::Unknown,
                 misaligned: false,
                 after_seek: false,
+                unconfirmed: false,
                 presented_frames: None,
                 anime_gap_missing: None,
             },
@@ -1359,6 +1375,7 @@ mod tests {
                 verified: FrameVerify::Unknown,
                 misaligned: false,
                 after_seek: false,
+                unconfirmed: false,
                 presented_frames: None,
                 anime_gap_missing: None,
             },
@@ -1397,6 +1414,36 @@ mod tests {
                 assert_eq!(row.frame_index / 2, k, "thumbs={thumbs}");
             }
         }
+    }
+
+    #[test]
+    fn only_recordings_without_reference_pictures_and_without_a_settled_delay_are_unconfirmed() {
+        let recorded = |count: usize, jitter: [f64; 3], thumb: bool| {
+            let shown = |k: usize| 1000.0 + k as f64 * 1000.0 / 24.0 + jitter[k % 3]
+                + if jitter[1] == 0.0 { 0.0 } else { ((k * k * 7) % 11) as f64 * 0.4 };
+            let source: Vec<SourceFrame> = (0..count).map(|k| SourceFrame {
+                media_time: k as f64 / 24.0,
+                display_at: shown(k),
+                seek_id: None,
+                presented_frames: Some(k as i64),
+                thumb: thumb.then(|| b64(&make_pattern((k % 24) as u8))),
+            }).collect();
+            let drawn: Vec<f64> = (0..count).map(|k| shown(k) + 9.0).collect();
+            let pictures: Vec<_> = (0..count).map(|k| make_pattern((k % 24) as u8)).collect();
+            let result = rematch_from_pictures(&source, &drawn, &pictures, true);
+            is_unconfirmed(&source, result.as_ref().and_then(|r| r.refined.as_ref()))
+        };
+        let uneven = [0.0, 4.0, -3.0];
+        assert!(!recorded(96, uneven, false), "delay measured");
+        assert!(recorded(96, [0.0; 3], false), "even pace: whole frames unknown");
+        assert!(recorded(10, uneven, false), "too short to measure");
+        let aligned = RematchRefinement::WholeRecording { delay_ms: 22, moved: 0 };
+        assert!(is_unconfirmed(
+            &[SourceFrame { media_time: 0.0, display_at: 0.0, seek_id: None, presented_frames: None, thumb: None }],
+            Some(&aligned),
+        ));
+        assert!(!recorded(96, [0.0; 3], true), "reference pictures decide");
+        assert!(!is_unconfirmed(&[], None), "clip without reports has no table to doubt");
     }
 
     #[test]
@@ -1481,6 +1528,7 @@ mod tests {
                 verified: FrameVerify::Unknown,
                 misaligned: false,
                 after_seek: false,
+                unconfirmed: false,
                 presented_frames: Some(i as i64),
                 anime_gap_missing: None,
             })

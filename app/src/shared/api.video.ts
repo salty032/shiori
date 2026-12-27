@@ -130,6 +130,11 @@ export interface ClipFrames {
    * sourceBased が false のときは空（素材のコマ単位でないので抜けを数えられない）。
    */
   gaps?: ClipGap[]
+  /**
+   * 絵と素材のコマの対応を確認できていない録画か。控えの絵が無く、録画の遅れも割り出せなかったもの。
+   * 全体が 1 コマ以上ずれている可能性があるので、fps によらず「精度保証外」と出す。
+   */
+  unconfirmed?: boolean
 }
 
 export interface VideoApi {

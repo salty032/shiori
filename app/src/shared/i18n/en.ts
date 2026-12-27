@@ -293,6 +293,7 @@ export const en: Record<keyof typeof ja, string> = {
   'viewer.frameUnreliable': 'unreliable',
   'viewer.frameUnguaranteed': 'accuracy not guaranteed',
   'viewer.statusUnguaranteed': 'Frame accuracy is not guaranteed for sources above 30fps, because not every frame can be captured.',
+  'viewer.statusUnconfirmed': 'The match between these pictures and the source video’s frames has not been confirmed.',
   'viewer.statusLabelGap': 'gap',
   'viewer.statusMisaligned': 'Out of step with the original video from frame {from} on ({count} in all).',
   'viewer.statusMissingSevere': 'Missing from the recording: {count} of the {total} frames of the original video ({pct}%).',

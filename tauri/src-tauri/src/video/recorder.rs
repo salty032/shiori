@@ -29,7 +29,7 @@ use crate::video::frames::{
     find_frame_divergence, fit_source_period_ms, is_steady_sequence, match_frames,
     verify_frame_table, video_bitrate_for, SourceFrame, StoredFrame,
 };
-use crate::video::rematch::{rematch_from_pictures, RematchRefinement};
+use crate::video::rematch::{is_unconfirmed, rematch_from_pictures, RematchRefinement};
 use crate::win32::display::{
     display_at_point, enumerate_displays, find_browser_window_at_video, DipRect, PhysicalRect,
 };
@@ -1083,9 +1083,10 @@ pub fn verify_clip_frames(
                 Err(reason) => log_info(&format!("[frame-position] image {image_id}: skipped ({reason})")),
             }
         }
-        if let Some(rematched) =
-            rematch_from_pictures(source_frames, da, &decoded.signatures, true)
-        {
+        let rematched = rematch_from_pictures(source_frames, da, &decoded.signatures, true);
+        let unconfirmed =
+            is_unconfirmed(source_frames, rematched.as_ref().and_then(|r| r.refined.as_ref()));
+        if let Some(rematched) = rematched {
             match rematched.refined {
                 Some(RematchRefinement::Thumbnails { decided, moved, clock }) => {
                     log_info(&format!(
@@ -1149,6 +1150,14 @@ pub fn verify_clip_frames(
                 let counts = count_frame_table(&frames);
                 let _ = db.save_video_frames_and_counts(image_id, &frames, counts, None);
             }
+        }
+        if unconfirmed {
+            log_info(&format!("[frame-match] image {image_id}: delay not settled, pairing unconfirmed"));
+            for frame in &mut frames {
+                frame.unconfirmed = true;
+            }
+            let counts = count_frame_table(&frames);
+            let _ = db.save_video_frames_and_counts(image_id, &frames, counts, None);
         }
     }
 

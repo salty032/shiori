@@ -1407,6 +1407,7 @@ impl ShioriDb {
             source_based: false,
             quality: Vec::new(),
             gaps: Vec::new(),
+            unconfirmed: false,
         };
 
         let is_video = self
@@ -1762,6 +1763,7 @@ mod tests {
                 verified: FrameVerify::Unknown,
                 misaligned: false,
                 after_seek: false,
+                unconfirmed: false,
                 presented_frames: Some(1),
                 anime_gap_missing: None,
             },
@@ -1772,6 +1774,7 @@ mod tests {
                 verified: FrameVerify::Unknown,
                 misaligned: false,
                 after_seek: false,
+                unconfirmed: false,
                 presented_frames: Some(2),
                 anime_gap_missing: None,
             },
@@ -1782,6 +1785,7 @@ mod tests {
                 verified: FrameVerify::Unknown,
                 misaligned: false,
                 after_seek: false,
+                unconfirmed: false,
                 presented_frames: Some(6),
                 anime_gap_missing: None,
             },

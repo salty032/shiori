@@ -275,3 +275,13 @@ describe('clipStatus - 精度を保証しない素材', () => {
     expect(lines.map((l) => l.label)).toEqual(['viewer.frameUnguaranteed'])
   })
 })
+
+describe('絵とコマの対応を確認できていない録画', () => {
+  it('30fps 以下でも「精度保証外」とだけ出し、理由は fps ではなく対応の方を出す', () => {
+    const f = frames({ unconfirmed: true, quality: [FRAME_QUALITY.captured, FRAME_QUALITY.reused, FRAME_QUALITY.captured, FRAME_QUALITY.captured] })
+    const index = buildGapIndex(f)
+    const out = frameReadout({ gap: 0, estimatedFps: 24, kind: 'source', frames: f, index, idx: 1, unreliable: false, guaranteed: true }, tr)
+    expect(out?.text).toBe('viewer.frameIndex(cur=2,total=4) · viewer.frameUnguaranteed')
+    expect(clipStatus(f, index, tr, true).map((l) => l.text)).toEqual(['viewer.statusUnconfirmed'])
+  })
+})

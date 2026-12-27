@@ -186,6 +186,7 @@ pub fn pick(
                 verified: super::frames::FrameVerify::Unknown,
                 misaligned: false,
                 after_seek: j > first && starts_segment(&frames[j - 1], &frames[j]),
+                unconfirmed: false,
                 presented_frames: frames[j].presented_frames,
                 anime_gap_missing: None,
             }

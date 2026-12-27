@@ -338,6 +338,7 @@ export const ja = {
   'viewer.frameUnreliable': '要注意',
   'viewer.frameUnguaranteed': '精度保証外',
   'viewer.statusUnguaranteed': '30fps を超える素材は、すべてのコマを撮れないため、コマの精度を保証しません。',
+  'viewer.statusUnconfirmed': '絵と元の動画のコマの対応を確認できていません。',
   // 抜けが少ないクリップで、穴の直前のコマまで来たときだけ出る。**場所を指す注記。**
   // 壊れているのはこの境目だけで、残りの境目は無傷なので、クリップ全体は赤くしない。
   // **ビューアでは未取得と区別する。** 押した先で何が起きるかが違う——未取得は止まれて

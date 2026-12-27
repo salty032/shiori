@@ -115,6 +115,8 @@ export interface ClipStatusLine {
 
 export function clipStatus(frames: ClipFrames | null, index: GapIndex, tr: Translate['t'], guaranteed = true): ClipStatusLine[] {
   if (!frames || frames.pts.length === 0) return []
+  // 対応を確認できていない録画では、抜けや撮り逃しの数も当てにならないので数え上げない。
+  if (frames.unconfirmed) return [{ label: tr('viewer.frameUnguaranteed'), color: FRAME_COLOR.muted, text: tr('viewer.statusUnconfirmed') }]
   // 精度を保証しない素材（shared/frame-severity.ts の isPrecisionGuaranteed）では、問題を数え上げない。
   if (!guaranteed) return [{ label: tr('viewer.frameUnguaranteed'), color: FRAME_COLOR.muted, text: tr('viewer.statusUnguaranteed') }]
   const out: ClipStatusLine[] = []
@@ -282,9 +284,9 @@ export function frameReadout(input: FrameReadoutInput, tr: Translate['t']): Fram
     }
   }
 
-  // 精度を保証しない素材（30fps 超）では、要注意・撮り逃し・抜けのどれも出さず「精度保証外」とだけ出す。
-  // 抜けの中に居るときも同じ（番号は抜けを数えたまま）。
-  if (!guaranteed) {
+  // 精度を保証しない素材（30fps 超）と、対応を確認できていない録画では、要注意・撮り逃し・抜けの
+  // どれも出さず「精度保証外」とだけ出す。抜けの中に居るときも同じ（番号は抜けを数えたまま）。
+  if (!guaranteed || frames.unconfirmed) {
     return { cur, text: `${tr('viewer.frameIndex', params)} · ${tr('viewer.frameUnguaranteed')}`, color: FRAME_COLOR.muted }
   }
 

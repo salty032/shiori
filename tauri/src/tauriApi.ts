@@ -276,6 +276,7 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
         sourceBased: res.sourceBased,
         quality: res.quality as FrameQuality[],
         ...(res.gaps && res.gaps.length > 0 ? { gaps: res.gaps } : {}),
+        ...(res.unconfirmed ? { unconfirmed: true } : {}),
       }
     },
     getTimelineStrip: (imageId: number, count: number) => commands.getTimelineStrip(imageId, count),
