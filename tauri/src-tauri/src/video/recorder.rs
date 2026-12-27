@@ -1060,6 +1060,13 @@ pub fn verify_clip_frames(
 
     // Phase-2 picture rematch (thumbnails for non-DRM, whole-recording Viterbi DP for DRM)
     if let Some(da) = drawn_at {
+        #[cfg(debug_assertions)]
+        if std::env::var("SHIORI_POSITION_TEST").as_deref() == Ok("1") {
+            match super::position_test::score(source_frames, da, &decoded.signatures) {
+                Ok(result) => log_info(&format!("[frame-position] image {image_id}: {result}")),
+                Err(reason) => log_info(&format!("[frame-position] image {image_id}: skipped ({reason})")),
+            }
+        }
         if let Some(rematched) =
             rematch_from_pictures(source_frames, da, &decoded.signatures, true)
         {

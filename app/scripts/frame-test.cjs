@@ -2,6 +2,7 @@
 // Usage: node scripts/frame-test.cjs <command> [...]
 //   make [秒数=30]    各コマに答えを焼き込んだテスト動画を frame-test/ に作る
 //   serve [port=8790] frame-test/ を http://localhost で配る（dev.bat が起動時に立ち上げる）
+//   positions [port=8791] 同じ絵が続く区間にも採点用のコマ番号を追加し、専用ページを配る
 //   score [クリップ id ...] [--prod | --db パス] [--hours N] [--rematch] [--no-thumbs]
 //                     録画したテスト動画を、焼き込んだ答えで採点する
 //   diag <dir|file.json> [...]
@@ -13,7 +14,7 @@ const path = require('node:path')
 
 // better-sqlite3 は Electron の ABI でビルドされているので、素の Node なら Electron で起動し直す。
 // 出力はこちらで受けて書き直す。Electron がそのままコンソールへ書くと、PowerShell では日本語が化ける。
-if (!process.versions.electron) {
+if (!process.versions.electron && process.argv[2] !== 'positions') {
   const { spawn } = require('node:child_process')
   const electron = require('electron')
   const child = spawn(electron, [__filename, ...process.argv.slice(2)], {
@@ -157,7 +158,7 @@ function readBand(gray) {
 
 // ファイル内の実フレームを 1 枚ずつ読む。-fps_mode passthrough が無いと、可変フレームレートの
 // 録画で ffmpeg がフレームを複製し、添字がファイル内のフレーム番号とずれる（ffmpeg.ts と同じ理由）。
-function readBands(ffmpegPath, file) {
+function readBands(ffmpegPath, file, bottom = false) {
   return new Promise((resolve, reject) => {
     const frameBytes = SAMPLE_W * SAMPLE_H
     const out = []
@@ -165,7 +166,7 @@ function readBands(ffmpegPath, file) {
     let stderr = ''
     const proc = spawn(ffmpegPath, [
       '-hide_banner', '-loglevel', 'error', '-i', file, '-an', '-fps_mode', 'passthrough',
-      '-vf', `scale=${SAMPLE_W}:${SAMPLE_H}:flags=area,format=gray`, '-f', 'rawvideo', '-'
+      '-vf', `${bottom ? 'crop=iw:ih*0.06:0:ih*0.925,' : ''}scale=${SAMPLE_W}:${SAMPLE_H}:flags=area,format=gray`, '-f', 'rawvideo', '-'
     ])
     proc.stdout.on('data', (chunk) => {
       pending = pending.length ? Buffer.concat([pending, chunk]) : chunk
@@ -240,23 +241,26 @@ function renderFrame(buf, fpsCode, hold, sourceFrame) {
   drawNumber(buf, first === last ? String(first) : `${first}-${last}`, Math.floor(bandH + (H - bandH) / 2))
 }
 
-function fileName({ fpsCode, hold }) {
+function fileName({ fpsCode, hold, positions }) {
+  if (positions) return `positions-${FPS_CODES[fpsCode].label}fps.webm`
   return hold === 0
     ? `frames-${FPS_CODES[fpsCode].label}fps.mp4`
     : `frames-${FPS_CODES[fpsCode].label}fps-${HOLDS[hold].label}.mp4`
 }
 
-async function makeVideo(video, seconds) {
+async function makeVideo(video, seconds, directory = outDir) {
   const { num, den } = FPS_CODES[video.fpsCode]
   const frames = Math.round((seconds * num) / den)
-  const out = path.join(outDir, fileName(video))
+  const out = path.join(directory, fileName(video))
   // -allow_skip_frames 0: openh264 は既定でレート制御のためにフレームを捨てる。捨てられると
   // 答えのコマ自体が動画に無くなる。
   const proc = spawn(ffmpeg, [
     '-hide_banner', '-loglevel', 'error', '-y',
     '-f', 'rawvideo', '-pix_fmt', 'gray', '-s', `${W}x${H}`, '-framerate', `${num}/${den}`, '-i', '-',
-    '-c:v', 'libopenh264', '-b:v', '8M', '-allow_skip_frames', '0', '-pix_fmt', 'yuv420p',
-    '-movflags', '+faststart', out
+    ...(video.positions
+      ? ['-c:v', 'libvpx-vp9', '-deadline', 'realtime', '-cpu-used', '6', '-crf', '12', '-b:v', '0', '-g', '30']
+      : ['-c:v', 'libopenh264', '-b:v', '8M', '-allow_skip_frames', '0', '-movflags', '+faststart']),
+    '-pix_fmt', 'yuv420p', out
   ], { stdio: ['pipe', 'inherit', 'inherit'] })
   const closed = new Promise((resolve, reject) => {
     proc.on('error', reject)
@@ -265,6 +269,10 @@ async function makeVideo(video, seconds) {
   for (let i = 0; i < frames; i++) {
     const buf = Buffer.alloc(W * H)
     renderFrame(buf, video.fpsCode, video.hold, i)
+    if (video.positions) {
+      const bits = encode(video.fpsCode, i + 1)
+      bits.forEach((bit, x) => fillRect(buf, x * W / BITS, H - 64, W / BITS, 64, bit ? 255 : 0))
+    }
     if (!proc.stdin.write(buf)) await new Promise((resolve) => proc.stdin.once('drain', resolve))
   }
   proc.stdin.end()
@@ -278,13 +286,20 @@ async function makeVideo(video, seconds) {
       throw new Error(`${out}: frame ${i} reads ${JSON.stringify(band)}, expected ${want}`)
     }
   })
+  if (video.positions) {
+    const positions = await readBands(ffmpeg, out, true)
+    if (positions.length !== frames || positions.some((r, i) =>
+      !r || r.number !== i + 1 || r.hold !== 0 || r.fpsCode !== video.fpsCode)) {
+      throw new Error(`${out}: invalid position markers`)
+    }
+  }
   console.log(`${fileName(video)}: ${frames} frames, all readable`)
 }
 
-function writePage() {
-  const items = VIDEOS.map((v) => `<button data-src="${fileName(v)}">${fileName(v)}</button>`).join('\n    ')
+function writePage(videos = VIDEOS, directory = outDir) {
+  const items = videos.map((v) => `<button data-src="${fileName(v)}">${fileName(v)}</button>`).join('\n    ')
   // コントロールは映像の外に置く。映像に重なる UI は録画に写り込み、帯の読み取りを邪魔する。
-  fs.writeFileSync(path.join(outDir, 'index.html'), `<!doctype html>
+  fs.writeFileSync(path.join(directory, 'index.html'), `<!doctype html>
 <html lang="ja">
 <head>
 <meta charset="utf-8">
@@ -302,7 +317,7 @@ function writePage() {
     <button id="jank">詰まり: オフ</button>
     <span id="now"></span>
   </nav>
-  <video id="v" muted playsinline preload="auto"></video>
+  <video id="v" muted playsinline preload="auto" ${videos[0].positions ? 'loop' : ''}></video>
 <script>
   const v = document.getElementById('v')
   for (const b of document.querySelectorAll('button[data-src]')) {
@@ -344,9 +359,18 @@ async function make(argv) {
 // ==== serve
 // file:// で開かないのは、拡張の content script が http://localhost にしか足していないため。
 // Range に応じるのは、応じないと Chrome がシークできず、頭から再生し直すしかなくなるため。
-const TYPES = { '.html': 'text/html; charset=utf-8', '.mp4': 'video/mp4' }
+async function positions(argv) {
+  const directory = path.join(outDir, 'positions')
+  const videos = [{ fpsCode: 1, hold: 3, positions: true }, { fpsCode: 2, hold: 4, positions: true }]
+  fs.mkdirSync(directory, { recursive: true })
+  for (const video of videos) await makeVideo(video, 30, directory)
+  writePage(videos, directory)
+  serve([argv[0] ?? 8791], directory)
+}
 
-function serve(argv) {
+const TYPES = { '.html': 'text/html; charset=utf-8', '.mp4': 'video/mp4', '.webm': 'video/webm' }
+
+function serve(argv, directory = outDir) {
   const port = Number(argv[0] ?? 8790)
   if (!fs.existsSync(outDir)) {
     console.error(`${outDir} がありません。先に node scripts/frame-test.cjs make を実行してください。`)
@@ -354,8 +378,8 @@ function serve(argv) {
   }
   require('node:http').createServer((req, res) => {
     const name = decodeURIComponent(new URL(req.url, 'http://localhost').pathname).replace(/^\/+/, '') || 'index.html'
-    const file = path.normalize(path.join(outDir, name))
-    if (!file.startsWith(outDir + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
+    const file = path.normalize(path.join(directory, name))
+    if (!file.startsWith(directory + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
       res.writeHead(404).end()
       return
     }
@@ -377,12 +401,15 @@ function serve(argv) {
     fs.createReadStream(file).pipe(res)
   })
     // dev.bat を開き直すと前の配信がまだ残っていることがある。落とさずに一行だけ出す。
-    .on('error', (err) => console.log(`[frame-test] serve: ${err.message}`))
+    .on('error', (err) => {
+      console.log(`[frame-test] serve: ${err.message}`)
+      if (directory !== outDir) process.exitCode = 1
+    })
     .listen(port, '127.0.0.1', () => {
       console.log(`[frame-test] http://localhost:${port}/`)
       // 配れているときだけ控える。前の配信が残っていて listen に失敗した側は、控えも前の側に任せる
       // （2 つ動くと同じ録画を 2 回読む）。
-      keepAnswers()
+      if (directory === outDir) keepAnswers()
     })
 }
 
@@ -782,10 +809,10 @@ function diag(argv) {
   }
 }
 
-const COMMANDS = { make, serve, score, diag }
+const COMMANDS = { make, serve, positions, score, diag }
 const [command, ...rest] = process.argv.slice(2)
 if (!COMMANDS[command]) {
-  console.error('Usage: node scripts/frame-test.cjs <make|serve|score|diag> [...]')
+  console.error('Usage: node scripts/frame-test.cjs <make|serve|positions|score|diag> [...]')
   process.exit(1)
 }
 Promise.resolve(COMMANDS[command](rest)).catch((err) => { console.error(err); process.exit(1) })
