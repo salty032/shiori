@@ -128,8 +128,9 @@ export interface ShioriApi {
   onTaggerRetagProgress: (cb: (data: { current: number; total: number }) => void) => () => void
   onTaggerRetagDone: (cb: (data: { tagged: number; canceled: boolean }) => void) => () => void
   // missing がある = 元ファイルの無いものがあり、まだ何も書いていない（exportable は残りの数）。
-  // 残りだけ書き出すなら skipMissing を付けて呼び直す。旧 Electron 版は返さない。
-  shareExport: (options?: { skipMissing?: boolean }) => Promise<ShareExportResult>
+  // 残りだけ書き出すなら、利用者が了承した missing の数を agreedMissing に入れて呼び直す。
+  // その後さらに無くなっていたら、書かずに新しい数でまた missing を返す。旧 Electron 版は返さない。
+  shareExport: (options?: { agreedMissing?: number }) => Promise<ShareExportResult>
   // imagesExportCancel 同様、進行中の shareExport を中断する。
   shareExportCancel: () => Promise<void>
   shareImport: (mode: LibraryImportMode) => Promise<{ canceled: boolean; count?: number; errors?: string[] }>

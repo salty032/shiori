@@ -105,8 +105,8 @@ describe('SettingsModal', () => {
 
   it('元ファイルの無いものがあれば聞き、書き出すを選んだときだけ残りを書き出す', async () => {
     const p = props()
-    p.onShareExport = vi.fn(async (skipMissing?: boolean) =>
-      skipMissing ? { canceled: false, count: 120 } : { canceled: false, missing: 3, exportable: 120 })
+    p.onShareExport = vi.fn(async (agreedMissing?: number) =>
+      agreedMissing ? { canceled: false, count: 120 } : { canceled: false, missing: 3, exportable: 120 })
     const ui = render(<SettingsModal {...p} />)
     await act(async () => { fireEvent.click(ui.getByText('settings.tab.data')) })
     await act(async () => { fireEvent.click(ui.getByText('settings.exportLibrary')) })
@@ -119,8 +119,29 @@ describe('SettingsModal', () => {
     await act(async () => { fireEvent.click(ui.getByText('settings.exportLibrary')) })
     await act(async () => { fireEvent.click(ui.getByText('dialog.exportMissing.proceed')) })
     await vi.waitFor(() => expect(ui.getByText('toast.exported:120')).toBeTruthy())
-    expect(p.onShareExport).toHaveBeenLastCalledWith(true)
+    expect(p.onShareExport).toHaveBeenLastCalledWith(3)
     // 閉じる動きが終わるまで待つ（残すと、片付けた後に状態を変えて落ちる）。
+    await vi.waitFor(() => expect(ui.queryByText('dialog.exportMissing.libraryMessage')).toBeNull())
+  })
+
+  it('聞いている間にさらに無くなったら、書き出さずに新しい数でもう一度聞く', async () => {
+    const p = props()
+    p.onShareExport = vi.fn(async (agreedMissing?: number) =>
+      agreedMissing === 53 ? { canceled: false, count: 70 }
+        : agreedMissing ? { canceled: false, missing: 53, exportable: 70 }
+          : { canceled: false, missing: 3, exportable: 120 })
+    const ui = render(<SettingsModal {...p} />)
+    await act(async () => { fireEvent.click(ui.getByText('settings.tab.data')) })
+    await act(async () => { fireEvent.click(ui.getByText('settings.exportLibrary')) })
+    await act(async () => { fireEvent.click(ui.getByText('dialog.exportMissing.proceed')) })
+    await vi.waitFor(() => expect(p.onShareExport).toHaveBeenLastCalledWith(3))
+    // 前の確認が閉じる動きに巻き込まれて消えないこと。
+    await act(async () => { await new Promise((r) => setTimeout(r, 600)) })
+    expect(ui.getByText('dialog.exportMissing.libraryMessage')).toBeTruthy()
+    expect(ui.queryByText(/^toast\.exported/)).toBeNull()
+    await act(async () => { fireEvent.click(ui.getByText('dialog.exportMissing.proceed')) })
+    await vi.waitFor(() => expect(ui.getByText('toast.exported:70')).toBeTruthy())
+    expect(p.onShareExport).toHaveBeenLastCalledWith(53)
     await vi.waitFor(() => expect(ui.queryByText('dialog.exportMissing.libraryMessage')).toBeNull())
   })
 

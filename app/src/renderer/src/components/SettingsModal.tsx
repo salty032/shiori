@@ -34,7 +34,7 @@ type Props = {
   onTaggerCancelDownload: () => void
   onTaggerDelete: () => void
   onTaggerRetagAll: () => void
-  onShareExport: (skipMissing?: boolean) => Promise<ShareExportResult>
+  onShareExport: (agreedMissing?: number) => Promise<ShareExportResult>
   onShareImport: (mode: LibraryImportMode) => Promise<{ canceled: boolean; count?: number; errors?: string[] }>
   /** 「情報」タブから変更点モーダルを開く（設定画面自身は中身を持たない） */
   onShowWhatsNew: (entries: ReleaseNoteEntry[]) => void

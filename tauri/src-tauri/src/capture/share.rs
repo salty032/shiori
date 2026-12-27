@@ -577,6 +577,12 @@ fn find_missing_originals(
 
 /// Exports the entire library as a portable `shiori_export_<date>/` bundle (`images/`, `frames/`,
 /// `metadata.jsonl`). Direct port of `CH.shareExport` in `app/src/main/ipc/ipc-share.ts`.
+/// Whether the user still has to be asked before exporting: nothing would be left to write, or
+/// more originals are missing than the number the user agreed to leave out (0 = never asked).
+fn must_ask_about_missing(missing: usize, exportable: usize, agreed_missing: u32) -> bool {
+    missing > 0 && (exportable == 0 || missing > agreed_missing as usize)
+}
+
 pub fn run_share_export(
     app: &AppHandle,
     db: &ShioriDb,
@@ -584,7 +590,7 @@ pub fn run_share_export(
     busy: &BusyTasks,
     task: &ExclusiveTask,
     owner_hwnd: Option<isize>,
-    skip_missing: bool,
+    agreed_missing: u32,
 ) -> Result<ShareExportResult, String> {
     let canceled = || ShareExportResult {
         canceled: true,
@@ -598,9 +604,10 @@ pub fn run_share_export(
     };
 
     let settings = settings_store.get();
-    // Ask before writing anything. The caller retries with `skip_missing` once the user agrees.
+    // Ask before writing anything. The caller retries with the number the user agreed to
+    // leave out, and is asked again if more have gone missing since.
     let (missing, exportable) = find_missing_originals(db, &settings)?;
-    if !missing.is_empty() && (exportable == 0 || !skip_missing) {
+    if must_ask_about_missing(missing.len(), exportable, agreed_missing) {
         log_warn(&format!(
             "[share:export] {} original(s) unavailable, {exportable} exportable",
             missing.len()
@@ -1232,8 +1239,16 @@ mod tests {
         assert_eq!(content.lines().count(), 2);
         assert!(verify_metadata(&dir, &content).is_ok());
 
+        assert!(must_ask_about_missing(1, 2, 0));
+        assert!(!must_ask_about_missing(1, 2, 1));
+
         // Lost after the user agreed: this one was never part of the question.
         std::fs::remove_file(&files[2]).unwrap();
+        let (more, left) = find_missing_originals(&db, &settings).unwrap();
+        assert!(must_ask_about_missing(more.len(), left, 1));
+        assert!(!must_ask_about_missing(more.len(), left, 2));
+        assert!(must_ask_about_missing(3, 0, 3));
+        // Lost while the folder picker was open, after the last count: fail, never drop it.
         assert!(export_to(root.path(), &db, &settings, &run, &missing, |_| {}).is_err());
     }
 

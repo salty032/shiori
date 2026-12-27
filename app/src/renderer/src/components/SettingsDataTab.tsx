@@ -20,7 +20,7 @@ type Props = {
   storageFailed: boolean
   onStorageChanged: (storage: StorageInfo) => void
   onUpdateSetting: UpdateSetting
-  onShareExport: (skipMissing?: boolean) => Promise<ShareExportResult>
+  onShareExport: (agreedMissing?: number) => Promise<ShareExportResult>
   onShareImport: (mode: LibraryImportMode) => Promise<{ canceled: boolean; count?: number; errors?: string[] }>
 }
 
@@ -51,12 +51,12 @@ export default function SettingsDataTab(p: Props) {
   // 元ファイルの無いものがあり、残りだけ書き出すかを聞いている間。
   const [exportMissing, setExportMissing] = useState<{ missing: number; rest: number } | null>(null)
 
-  const runShareExport = async (skipMissing = false): Promise<void> => {
+  const runShareExport = async (agreedMissing = 0): Promise<void> => {
     setShareExporting(true)
     setShareExportStatus(null)
     useExportStore.getState().startExport('share')
     try {
-      const result = await p.onShareExport(skipMissing)
+      const result = await p.onShareExport(agreedMissing)
       if (result.canceled) {
         if (result.count != null) setShareExportStatus({ text: tp('settings.stoppedCount', result.count) })
         // count なし = フォルダ選択自体のキャンセル（無言、従来通り）
@@ -311,12 +311,14 @@ export default function SettingsDataTab(p: Props) {
       {/* 別のタブを見ている間は出さない（見えないまま Enter で確定してしまう）。 */}
       {p.active && exportMissing && (
         <ConfirmDialog
+          // 聞いている間にさらに減ると、閉じきる前に次の確認が来る。別の画面として出し直す。
+          key={exportMissing.missing}
           title={t('action.export')}
           message={t('dialog.exportMissing.libraryMessage', { missing: String(exportMissing.missing), rest: String(exportMissing.rest) })}
           confirmLabel={t('dialog.exportMissing.proceed')}
           // 閉じてから書き出す（onConfirm を待たせると、終わるまで確認画面が残る）。
-          onConfirm={() => { window.setTimeout(() => { void runShareExport(true) }, 0) }}
-          onClose={() => setExportMissing(null)}
+          onConfirm={() => { window.setTimeout(() => { void runShareExport(exportMissing.missing) }, 0) }}
+          onClose={() => setExportMissing((now) => (now === exportMissing ? null : now))}
         />
       )}
       {importPrompt && (
