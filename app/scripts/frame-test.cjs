@@ -14,7 +14,7 @@ const path = require('node:path')
 
 // better-sqlite3 は Electron の ABI でビルドされているので、素の Node なら Electron で起動し直す。
 // 出力はこちらで受けて書き直す。Electron がそのままコンソールへ書くと、PowerShell では日本語が化ける。
-if (!process.versions.electron && process.argv[2] !== 'positions') {
+if (require.main === module && !process.versions.electron && !['make', 'positions'].includes(process.argv[2])) {
   const { spawn } = require('node:child_process')
   const electron = require('electron')
   const child = spawn(electron, [__filename, ...process.argv.slice(2)], {
@@ -242,7 +242,7 @@ function renderFrame(buf, fpsCode, hold, sourceFrame) {
 }
 
 function fileName({ fpsCode, hold, positions }) {
-  if (positions) return `positions-${FPS_CODES[fpsCode].label}fps.webm`
+  if (positions) return `positions-${FPS_CODES[fpsCode].label}fps${hold === 0 ? '-1koma' : ''}.webm`
   return hold === 0
     ? `frames-${FPS_CODES[fpsCode].label}fps.mp4`
     : `frames-${FPS_CODES[fpsCode].label}fps-${HOLDS[hold].label}.mp4`
@@ -343,16 +343,26 @@ function writePage(videos = VIDEOS, directory = outDir) {
 `)
 }
 
+// frame-test/ には撮り直せない実測データもある。今回の出力名だけを置き換える。
+// 検証中の動画は配信せず、生成に失敗したら前回の動画とページを残す。
+async function generate(directory, videos, seconds, render = makeVideo) {
+  fs.mkdirSync(directory, { recursive: true })
+  const staging = fs.mkdtempSync(path.join(directory, '.generating-'))
+  const files = [...videos.map(fileName), 'index.html']
+  try {
+    for (const video of videos) await render(video, seconds, staging)
+    writePage(videos, staging)
+    for (const name of files) fs.renameSync(path.join(staging, name), path.join(directory, name))
+  } finally {
+    for (const name of files) fs.rmSync(path.join(staging, name), { force: true })
+    fs.rmdirSync(staging)
+  }
+}
+
 async function make(argv) {
   // 30 秒を超えると Shiori に取り込めない（MAX_IMPORT_VIDEO_SECONDS。著作権対策で緩めない）。
   const seconds = Number(argv[0] ?? 30)
-  // 前の版で作った動画（数字の意味が違うもの）を残すと、取り違えて見てしまう。
-  // 作った動画は全コマの帯を読み直して確かめる（makeVideo）。1 コマでも食い違ったら、採点の答えが
-  // 信用できないので止める。
-  fs.rmSync(outDir, { recursive: true, force: true })
-  fs.mkdirSync(outDir, { recursive: true })
-  for (const video of VIDEOS) await makeVideo(video, seconds)
-  writePage()
+  await generate(outDir, VIDEOS, seconds)
   console.log(`\n出力先: ${outDir}`)
 }
 
@@ -361,25 +371,28 @@ async function make(argv) {
 // Range に応じるのは、応じないと Chrome がシークできず、頭から再生し直すしかなくなるため。
 async function positions(argv) {
   const directory = path.join(outDir, 'positions')
-  const videos = [{ fpsCode: 1, hold: 3, positions: true }, { fpsCode: 2, hold: 4, positions: true }]
-  fs.mkdirSync(directory, { recursive: true })
-  for (const video of videos) await makeVideo(video, 30, directory)
-  writePage(videos, directory)
-  serve([argv[0] ?? 8791], directory)
+  const videos = [
+    { fpsCode: 1, hold: 3, positions: true },
+    { fpsCode: 2, hold: 4, positions: true },
+    { fpsCode: 1, hold: 0, positions: true },
+  ]
+  await generate(directory, videos, 30)
+  serve([argv[0] ?? 8791], directory, videos)
 }
 
 const TYPES = { '.html': 'text/html; charset=utf-8', '.mp4': 'video/mp4', '.webm': 'video/webm' }
 
-function serve(argv, directory = outDir) {
+function serve(argv, directory = outDir, videos = VIDEOS) {
   const port = Number(argv[0] ?? 8790)
   if (!fs.existsSync(outDir)) {
     console.error(`${outDir} がありません。先に node scripts/frame-test.cjs make を実行してください。`)
     process.exit(1)
   }
+  const allowed = new Set(['index.html', ...videos.map(fileName)])
   require('node:http').createServer((req, res) => {
-    const name = decodeURIComponent(new URL(req.url, 'http://localhost').pathname).replace(/^\/+/, '') || 'index.html'
-    const file = path.normalize(path.join(directory, name))
-    if (!file.startsWith(directory + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
+    const name = req.url.split('?')[0].slice(1) || 'index.html'
+    const file = path.join(directory, name)
+    if (!allowed.has(name) || !fs.existsSync(file) || !fs.lstatSync(file).isFile()) {
       res.writeHead(404).end()
       return
     }
@@ -809,6 +822,8 @@ function diag(argv) {
   }
 }
 
+module.exports = { generate }
+if (require.main !== module) return
 const COMMANDS = { make, serve, positions, score, diag }
 const [command, ...rest] = process.argv.slice(2)
 if (!COMMANDS[command]) {

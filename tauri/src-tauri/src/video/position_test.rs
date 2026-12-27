@@ -1,6 +1,7 @@
 //! Opt-in scoring for app/scripts/frame-test.cjs positions. Only the score is
 //! logged. The masked images and the second match never enter the library.
 use super::frames::SourceFrame;
+use super::gap_pictures::recover_unreported_frames;
 use super::rematch::{rematch_from_pictures, RematchRefinement};
 use base64::{engine::general_purpose::STANDARD, Engine};
 
@@ -61,8 +62,12 @@ pub(super) fn score(
     for image in &mut pictures {
         image[MASK_START..].fill(64);
     }
-    let result =
+    let mut result =
         rematch_from_pictures(&masked, drawn, &pictures, true).ok_or("no matching table")?;
+    // As in verify_clip_frames, recover before counting. Gap estimates and
+    // verification after this point only annotate rows, never reassign them.
+    // Keep the answer band masked here too, including on unreported frames.
+    let recovered = recover_unreported_frames(&mut result.matches, &pictures);
     let fps = (if rate == 1 { 24000.0 } else { 30000.0 }) / 1001.0;
     let expected = |time: f64| (time * fps).round() as u32 + 1;
     let mut correct = 0;
@@ -122,7 +127,7 @@ pub(super) fn score(
     };
     let unused = used.iter().filter(|&&u| !u).count();
     Ok(format!(
-        "fps={fps:.3} rows={} correct={correct} wrong={wrong} missing={missing} unused={unused} outside={outside} {clock}",
+        "fps={fps:.3} rows={} correct={correct} wrong={wrong} missing={missing} unused={unused} outside={outside} recovered={recovered} {clock}",
         result.matches.len()
     ))
 }
@@ -147,10 +152,8 @@ mod tests {
         assert_eq!(marker(&[]), None);
     }
 
-    #[test]
-    fn same_drawing_does_not_hide_swapped_positions() {
-        let mut images = [0x10001996, 0x10002d57, 0x1000311b, 0x100044dc].map(picture);
-        let source: Vec<_> = images
+    fn notifications(images: &[Vec<u8>]) -> Vec<SourceFrame> {
+        images
             .iter()
             .enumerate()
             .map(|(i, image)| {
@@ -163,7 +166,54 @@ mod tests {
                     thumb: Some(STANDARD.encode(image)),
                 }
             })
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn scores_recovered_picture_without_using_its_answer_band() {
+        let mut images = [
+            0x10001996, 0x10002d57, 0x1000311b, 0x100044dc, 0x1000589d, 0x10006c5e, 0x10007022,
+            0x100083e3, 0x100097a4, 0x1000ab65, 0x1000bf26, 0x1000c2ea,
+        ]
+        .map(picture);
+        for (seed, image) in images.iter_mut().enumerate() {
+            for (i, x) in image[..MASK_START].iter_mut().enumerate() {
+                *x = ((i * (seed * 13 + 7)) ^ (seed * 53)) as u8;
+            }
+        }
+        let mut source = notifications(&images);
+        let drawn: Vec<_> = source.iter().map(|f| f.display_at + 5.0).collect();
+        source.remove(5);
+        let baseline = score(&source, &drawn, &images).unwrap();
+        assert!(
+            baseline
+                .contains("rows=12 correct=12 wrong=0 missing=0 unused=0 outside=0 recovered=1"),
+            "{baseline}"
+        );
+
+        // Keep the picture, change only its label. The recovered row must
+        // still be chosen, and this time counted as wrong.
+        images[5][MASK_START..].copy_from_slice(&picture(0x1000589d)[MASK_START..]);
+        let wrong = score(&source, &drawn, &images).unwrap();
+        assert!(
+            wrong.contains("rows=12 correct=11 wrong=1 missing=0 unused=0 outside=0 recovered=1"),
+            "{wrong}"
+        );
+
+        // A different label alone cannot turn a held drawing into a new one.
+        images[5] = images[4].clone();
+        images[5][MASK_START..].copy_from_slice(&picture(0x10006c5e)[MASK_START..]);
+        let held = score(&source, &drawn, &images).unwrap();
+        assert!(
+            held.contains("rows=11 ") && held.contains("recovered=0 "),
+            "{held}"
+        );
+    }
+
+    #[test]
+    fn same_drawing_does_not_hide_swapped_positions() {
+        let mut images = [0x10001996, 0x10002d57, 0x1000311b, 0x100044dc].map(picture);
+        let source = notifications(&images);
         let drawn: Vec<_> = source.iter().map(|f| f.display_at + 5.0).collect();
         // With no transitions the time-only match omits one edge. Check that
         // the score accounts for it separately from the two swapped rows.
