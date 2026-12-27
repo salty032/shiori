@@ -15,7 +15,10 @@ use crate::video::frames::{
 // ── frame-thumbs.ts constants ──
 const CANDIDATE_SPAN: isize = 2;
 const DECIDE_MARGIN: f64 = 0.02;
-const SAME_PICTURE: f64 = 0.995;
+pub(super) const SAME_PICTURE: f64 = 0.995;
+/// Two browser pictures below this clearly differ. Kept apart from `SAME_PICTURE`: a change right at
+/// that line can fall on either side of it once recorded, and must not count as a repeated capture.
+const CLEAR_CHANGE: f64 = 0.99;
 
 // ── frame-align.ts constants ──
 const TIME_TOLERANCE_MS: f64 = 6.0;
@@ -42,7 +45,7 @@ pub fn decode_thumb(b64: Option<&str>) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD.decode(raw).ok()
 }
 
-fn normalize_pixels(pixels: &[u8]) -> Option<Vec<f64>> {
+pub(super) fn normalize_pixels(pixels: &[u8]) -> Option<Vec<f64>> {
     let n = pixels.len();
     if n == 0 {
         return None;
@@ -65,7 +68,7 @@ fn normalize_pixels(pixels: &[u8]) -> Option<Vec<f64>> {
     Some(out)
 }
 
-fn cosine_sim(a: &[f64], b: &[f64]) -> f64 {
+pub(super) fn cosine_sim(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
@@ -229,8 +232,8 @@ impl CaptureTiming<'_> {
                 }
             }
         }
-        for (i, owner) in owners.into_iter().enumerate() {
-            if let Some((j, d)) = owner {
+        for (i, owner) in owners.iter().enumerate() {
+            if let Some((j, d)) = *owner {
                 if picks[j].is_none_or(|(_, old)| d < old) {
                     picks[j] = Some((i, d));
                 }
@@ -274,6 +277,47 @@ impl CaptureTiming<'_> {
                     .then_some(i)
             });
             chosen.push(pick);
+        }
+        // Two captures can be almost equally near a frame's time, and grain blurs the comparison
+        // enough for the previous drawing to pass. When the browser showed a change but both rows
+        // hold the same recorded picture, one is wrong: take another capture of that frame's own
+        // interval, or call it missed.
+        let same_capture = |a: usize, b: usize| {
+            recorded[a].as_deref().zip(recorded[b].as_deref())
+                .is_some_and(|(a, b)| cosine_sim(a, b) >= SAME_PICTURE)
+        };
+        let other_capture = |q: usize, wrong: usize| {
+            let j = self.indices[q];
+            let reference = own[q].as_deref()?;
+            owners.iter().enumerate()
+                .filter(|(i, owner)| {
+                    owner.is_some_and(|(of, _)| of == j) && !same_capture(*i, wrong)
+                })
+                .filter_map(|(i, _)| {
+                    let image = recorded[i].as_deref()?;
+                    let score = cosine_sim(reference, image);
+                    (score >= NOISY_SIMILARITY && agrees_within(NOISY_SPAN, q, image, score))
+                        .then_some((i, score))
+                })
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(i, _)| i)
+        };
+        for k in 1..chosen.len() {
+            let q = first + k;
+            let (Some(p), Some(i)) = (chosen[k - 1], chosen[k]) else { continue };
+            let (Some(before), Some(after)) = (own[q - 1].as_deref(), own[q].as_deref()) else { continue };
+            if cosine_sim(before, after) >= CLEAR_CHANGE || !same_capture(p, i) {
+                continue;
+            }
+            if let Some(later) = other_capture(q, p).filter(|&n| n > p) {
+                chosen[k] = Some(later);
+            } else if let Some(earlier) = other_capture(q - 1, i).filter(|&n| n < i) {
+                chosen[k - 1] = Some(earlier);
+            } else {
+                let image = recorded[i].as_deref()?;
+                let wrong = if cosine_sim(image, before) >= cosine_sim(image, after) { k } else { k - 1 };
+                chosen[wrong] = None;
+            }
         }
         // Never let a reversed estimate move playback backwards.
         let mut last = None;
@@ -1164,6 +1208,88 @@ mod tests {
         assert!(rows[8].captured);
         assert_eq!(rows[8].frame_index, 9);
         assert_eq!(rows[9].frame_index, 10);
+    }
+
+    // Drawing 8 differs a little from drawing 7, and grain hides which of the two a capture shows.
+    // Drawing 7 was captured once more, slightly nearer to frame 8's time than drawing 8 itself.
+    fn rows_with_a_nearer_copy_of_the_previous_drawing(record_the_change: bool) -> Vec<StoredFrame> {
+        let mut pictures: Vec<_> = (0..32).map(make_pattern).collect();
+        let mut changed = pictures[7].clone();
+        for pixel in &mut changed[..8] {
+            *pixel = 255 - *pixel;
+        }
+        pictures[8] = changed;
+        let grain = |picture: &[u8]| -> Vec<u8> {
+            picture.iter().zip(&make_pattern(97))
+                .map(|(&p, &g)| ((u16::from(p) * 60 + u16::from(g) * 40) / 100) as u8)
+                .collect()
+        };
+        let source: Vec<_> = pictures.iter().enumerate().map(|(k, image)| SourceFrame {
+            media_time: k as f64 * 0.04,
+            display_at: k as f64 * 40.0,
+            presented_frames: Some(k as i64 + 1),
+            seek_id: None,
+            thumb: Some(b64(image)),
+        }).collect();
+        let mut recorded = pictures.clone();
+        recorded[7] = grain(&pictures[7]);
+        recorded[8] = grain(&pictures[if record_the_change { 8 } else { 7 }]);
+        let norm = |p: &[u8]| normalize_pixels(p).unwrap();
+        assert!(cosine_sim(&norm(&pictures[7]), &norm(&pictures[8])) < SAME_PICTURE);
+        assert_eq!(cosine_sim(&norm(&recorded[7]), &norm(&recorded[8])) < SAME_PICTURE, record_the_change);
+        let similarity = cosine_sim(&norm(&pictures[8]), &norm(&recorded[7]));
+        assert!(similarity >= ROW_SIMILARITY
+            && cosine_sim(&norm(&pictures[7]), &norm(&recorded[7])) <= similarity + DECIDE_MARGIN);
+        let mut drawn: Vec<_> = source.iter().map(|r| r.display_at + 6.0).collect();
+        drawn[8] += 10.0;
+        drawn.insert(8, source[8].display_at + 6.0 - 9.0);
+        recorded.insert(8, recorded[7].clone());
+        rematch_from_pictures(&source, &drawn, &recorded, true).unwrap().matches
+    }
+
+    #[test]
+    fn a_nearer_copy_of_the_previous_drawing_does_not_replace_the_change() {
+        let rows = rows_with_a_nearer_copy_of_the_previous_drawing(true);
+        let row = |n: i64| rows.iter().find(|r| r.presented_frames == Some(n)).unwrap();
+        assert_eq!((row(8).captured, row(8).frame_index), (true, 7));
+        assert_eq!((row(9).captured, row(9).frame_index), (true, 9));
+        assert_eq!((row(10).captured, row(10).frame_index), (true, 10));
+    }
+
+    #[test]
+    fn a_change_that_was_not_recorded_is_a_missed_frame() {
+        let rows = rows_with_a_nearer_copy_of_the_previous_drawing(false);
+        let missed: Vec<_> = rows.iter().filter(|r| !r.captured).map(|r| r.presented_frames.unwrap()).collect();
+        assert_eq!(missed, [9]);
+    }
+
+    #[test]
+    fn a_change_too_small_to_survive_recording_keeps_its_own_capture() {
+        let mut pictures: Vec<_> = (0..32).map(make_pattern).collect();
+        let shifted = |amount: u8| -> Vec<u8> {
+            pictures[7].iter().enumerate()
+                .map(|(i, &p)| if i % 2 == 0 { p.saturating_add(amount) } else { p.saturating_sub(amount) })
+                .collect()
+        };
+        let (shown, captured) = (shifted(9), shifted(6));
+        let similarity = |a: &[u8], b: &[u8]| {
+            cosine_sim(&normalize_pixels(a).unwrap(), &normalize_pixels(b).unwrap())
+        };
+        assert!((CLEAR_CHANGE..SAME_PICTURE).contains(&similarity(&pictures[7], &shown)));
+        assert!(similarity(&pictures[7], &captured) >= SAME_PICTURE);
+        pictures[8] = shown;
+        let source: Vec<_> = pictures.iter().enumerate().map(|(k, image)| SourceFrame {
+            media_time: k as f64 * 0.04,
+            display_at: k as f64 * 40.0,
+            presented_frames: Some(k as i64 + 1),
+            seek_id: None,
+            thumb: Some(b64(image)),
+        }).collect();
+        pictures[8] = captured;
+        let drawn: Vec<_> = source.iter().map(|r| r.display_at + 6.0).collect();
+        let rows = rematch_from_pictures(&source, &drawn, &pictures, true).unwrap().matches;
+        assert!(rows.iter().all(|r| r.captured
+            && r.frame_index as i64 + 1 == r.presented_frames.unwrap()));
     }
 
     #[test]
