@@ -30,6 +30,10 @@ if (size === 0) throw new Error('Empty installer')
 const fileName = basename(exePath)
 const releaseDate = new Date().toISOString()
 
+// Windows 10 cannot record without a visible capture border, so v2 recording does not
+// start there. v1.9.x reads this and stays as it is on anything older than Windows 11.
+const minimumSystemVersion = '10.0.22000'
+
 const yml = [
   `version: ${tauriConf.version}`,
   'files:',
@@ -39,6 +43,7 @@ const yml = [
   `path: ${fileName}`,
   `sha512: ${sha512}`,
   `releaseDate: '${releaseDate}'`,
+  `minimumSystemVersion: ${minimumSystemVersion}`,
   '',
 ].join('\n')
 

@@ -12,6 +12,9 @@ import { basename, join, resolve } from 'node:path'
 const require = createRequire(new URL('../../app/package.json', import.meta.url))
 const { NsisUpdater } = require('electron-updater/out/NsisUpdater')
 const { ElectronHttpExecutor } = require('electron-updater/out/electronHttpExecutor')
+// electron-updater asks this for the Windows version. The build machine's own version
+// must not decide the result.
+const os = require('node:os')
 const exe = resolve(process.argv[2])
 const feed = readFileSync(process.argv[3], 'utf8')
 const version = JSON.parse(readFileSync(new URL('../src-tauri/tauri.conf.json', import.meta.url))).version
@@ -75,6 +78,16 @@ try {
 
   // Simulate GitHub designating the candidate as latest, only on loopback.
   latest = version
+  // Windows 10 (last build) must keep v1.9.x: no offer and no download.
+  os.release = () => '10.0.19045'
+  const windows10 = await updater.checkForUpdates()
+  assert.equal(windows10.updateInfo.version, version)
+  assert.equal(windows10.isUpdateAvailable, false)
+  assert(!windows10.downloadPromise)
+  assert(!seen.some(p => p.endsWith('.exe')))
+
+  // The first Windows 11 build gets the update.
+  os.release = () => '10.0.22000'
   const offered = await updater.checkForUpdates()
   assert.equal(offered.updateInfo.version, version)
   assert.equal(offered.updateInfo.files[0].size, bytes.length)
