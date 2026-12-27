@@ -16,6 +16,15 @@ export type FramesVerifiedColumn =
   | 'anime_missing_frames'
 export type FramesVerified = { id: number } & { [K in FramesVerifiedColumn]-?: NonNullable<ImageRow[K]> | null }
 
+// ライブラリ全体の書き出し（shareExport）の結果。
+export interface ShareExportResult {
+  canceled: boolean
+  count?: number
+  path?: string
+  missing?: number
+  exportable?: number
+}
+
 // 選択の書き出し（exportImages）の結果。**途中で欠けた書き出しを残さない**（ipc-images.ts）。
 export type ExportImagesResult =
   // フォルダ選択の取り消し（count なし）か、中止ボタン（count あり＝そこまで書いた）。
@@ -118,7 +127,9 @@ export interface ShioriApi {
   taggerRetagCancel: () => Promise<void>
   onTaggerRetagProgress: (cb: (data: { current: number; total: number }) => void) => () => void
   onTaggerRetagDone: (cb: (data: { tagged: number; canceled: boolean }) => void) => () => void
-  shareExport: () => Promise<{ canceled: boolean; count?: number; path?: string }>
+  // missing がある = 元ファイルの無いものがあり、まだ何も書いていない（exportable は残りの数）。
+  // 残りだけ書き出すなら skipMissing を付けて呼び直す。旧 Electron 版は返さない。
+  shareExport: (options?: { skipMissing?: boolean }) => Promise<ShareExportResult>
   // imagesExportCancel 同様、進行中の shareExport を中断する。
   shareExportCancel: () => Promise<void>
   shareImport: (mode: LibraryImportMode) => Promise<{ canceled: boolean; count?: number; errors?: string[] }>

@@ -102,4 +102,35 @@ describe('SettingsModal', () => {
     expect(ui.getByText('toast.exported:3')).toBeTruthy()
     expect(p.onShareExport).toHaveBeenCalledTimes(1)
   })
+
+  it('元ファイルの無いものがあれば聞き、書き出すを選んだときだけ残りを書き出す', async () => {
+    const p = props()
+    p.onShareExport = vi.fn(async (skipMissing?: boolean) =>
+      skipMissing ? { canceled: false, count: 120 } : { canceled: false, missing: 3, exportable: 120 })
+    const ui = render(<SettingsModal {...p} />)
+    await act(async () => { fireEvent.click(ui.getByText('settings.tab.data')) })
+    await act(async () => { fireEvent.click(ui.getByText('settings.exportLibrary')) })
+    expect(ui.getByText('dialog.exportMissing.libraryMessage')).toBeTruthy()
+    expect(p.onShareExport).toHaveBeenCalledTimes(1)
+    await act(async () => { fireEvent.click(ui.getByText('action.cancel')) })
+    await vi.waitFor(() => expect(ui.queryByText('dialog.exportMissing.libraryMessage')).toBeNull())
+    expect(p.onShareExport).toHaveBeenCalledTimes(1)
+
+    await act(async () => { fireEvent.click(ui.getByText('settings.exportLibrary')) })
+    await act(async () => { fireEvent.click(ui.getByText('dialog.exportMissing.proceed')) })
+    await vi.waitFor(() => expect(ui.getByText('toast.exported:120')).toBeTruthy())
+    expect(p.onShareExport).toHaveBeenLastCalledWith(true)
+    // 閉じる動きが終わるまで待つ（残すと、片付けた後に状態を変えて落ちる）。
+    await vi.waitFor(() => expect(ui.queryByText('dialog.exportMissing.libraryMessage')).toBeNull())
+  })
+
+  it('書き出せるものが 1 枚も無ければ、聞かずに失敗を出す', async () => {
+    const p = props()
+    p.onShareExport = vi.fn(async () => ({ canceled: false, missing: 3, exportable: 0 }))
+    const ui = render(<SettingsModal {...p} />)
+    await act(async () => { fireEvent.click(ui.getByText('settings.tab.data')) })
+    await act(async () => { fireEvent.click(ui.getByText('settings.exportLibrary')) })
+    expect(ui.getByText('settings.exportFailed')).toBeTruthy()
+    expect(ui.queryByText('dialog.exportMissing.libraryMessage')).toBeNull()
+  })
 })

@@ -44,7 +44,7 @@ export const commands = {
 	trimVideo: (imageId: number, inSec: number | null, outSec: number | null, removeAudio: boolean, wholeClip: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<TrimVideoResult_Serialize>("trim_video", { imageId, inSec, outSec, removeAudio, wholeClip }, options),
 	exportImages: (imageIds: number[], skipMissing: boolean, options?: InvokeOptions) => __TAURI_INVOKE<ExportImagesResult_Serialize>("export_images", { imageIds, skipMissing }, options),
 	imagesExportCancel: (options?: InvokeOptions) => __TAURI_INVOKE<void>("images_export_cancel", undefined, options),
-	shareExport: (options?: InvokeOptions) => __TAURI_INVOKE<ShareExportResult_Serialize>("share_export", undefined, options),
+	shareExport: (skipMissing: boolean, options?: InvokeOptions) => __TAURI_INVOKE<ShareExportResult_Serialize>("share_export", { skipMissing }, options),
 	shareExportCancel: (options?: InvokeOptions) => __TAURI_INVOKE<void>("share_export_cancel", undefined, options),
 	shareImport: (mode: LibraryImportMode, options?: InvokeOptions) => __TAURI_INVOKE<ShareImportResult_Serialize>("share_import", { mode }, options),
 	shareImportCancel: (options?: InvokeOptions) => __TAURI_INVOKE<void>("share_import_cancel", undefined, options),
@@ -485,12 +485,18 @@ export type ShareExportResult = ShareExportResult_Serialize | ShareExportResult_
 
 export type ShareExportResult_Deserialize = {
 	canceled: boolean,
+	/**  Set together with `exportable` when nothing was written because originals are missing. */
+	missing?: number | null,
+	exportable?: number | null,
 	count?: number | null,
 	path?: string | null,
 };
 
 export type ShareExportResult_Serialize = {
 	canceled: boolean,
+	/**  Set together with `exportable` when nothing was written because originals are missing. */
+	missing?: number,
+	exportable?: number,
 	count?: number,
 	path?: string,
 };

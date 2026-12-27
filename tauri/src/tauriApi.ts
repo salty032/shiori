@@ -365,10 +365,11 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
       await commands.cancelCaptureMove()
     },
     onCaptureMoveProgress,
-    shareExport: async () => {
-      const res = await commands.shareExport()
+    shareExport: async (options?: { skipMissing?: boolean }) => {
+      const res = await commands.shareExport(options?.skipMissing === true)
       return {
         canceled: res.canceled,
+        ...(res.missing !== undefined ? { missing: res.missing, exportable: res.exportable ?? 0 } : {}),
         ...(res.count !== undefined ? { count: res.count } : {}),
         ...(res.path !== undefined ? { path: res.path } : {}),
       }

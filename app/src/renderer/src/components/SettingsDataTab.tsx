@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import type { Settings, StorageInfo, LibraryImportMode } from '../types'
 import type { UpdateSetting } from '../hooks/useSettings'
 import type { ChooseCaptureRootResult } from '../../../shared/types'
+import type { ShareExportResult } from '../../../shared/api'
 import ConfirmDialog from './ConfirmDialog'
 import ChoiceDialog from './ChoiceDialog'
 import { space } from '../styles'
@@ -19,7 +20,7 @@ type Props = {
   storageFailed: boolean
   onStorageChanged: (storage: StorageInfo) => void
   onUpdateSetting: UpdateSetting
-  onShareExport: () => Promise<{ canceled: boolean; count?: number; path?: string }>
+  onShareExport: (skipMissing?: boolean) => Promise<ShareExportResult>
   onShareImport: (mode: LibraryImportMode) => Promise<{ canceled: boolean; count?: number; errors?: string[] }>
 }
 
@@ -47,6 +48,34 @@ export default function SettingsDataTab(p: Props) {
   const [movePrompt, setMovePrompt] = useState<{ path: string; count: number; bytes: number } | null>(null)
   // インポートの読み込み方を聞いている間。
   const [importPrompt, setImportPrompt] = useState(false)
+  // 元ファイルの無いものがあり、残りだけ書き出すかを聞いている間。
+  const [exportMissing, setExportMissing] = useState<{ missing: number; rest: number } | null>(null)
+
+  const runShareExport = async (skipMissing = false): Promise<void> => {
+    setShareExporting(true)
+    setShareExportStatus(null)
+    useExportStore.getState().startExport('share')
+    try {
+      const result = await p.onShareExport(skipMissing)
+      if (result.canceled) {
+        if (result.count != null) setShareExportStatus({ text: tp('settings.stoppedCount', result.count) })
+        // count なし = フォルダ選択自体のキャンセル（無言、従来通り）
+      } else if (result.missing != null) {
+        if (result.exportable) setExportMissing({ missing: result.missing, rest: result.exportable })
+        else setShareExportStatus({ text: t('settings.exportFailed'), error: true })
+      } else {
+        setShareExportStatus({ text: tp('toast.exported', result.count ?? 0) })
+      }
+    } catch (err) {
+      console.error('[settings] share export failed', err)
+      setShareExportStatus({ text: t('settings.exportFailed'), error: true })
+    } finally {
+      setShareExporting(false)
+      // 通常は onExportProgress 側（current>=total）でクリアされるが、途中キャンセル・
+      // 進捗が1件も届かない失敗ケースの保険としてここでも念のためクリアする。
+      useExportStore.getState().clearExport()
+    }
+  }
 
   const showCaptureRootResult = async (result: ChooseCaptureRootResult): Promise<void> => {
     if (result.ok) {
@@ -215,28 +244,7 @@ export default function SettingsDataTab(p: Props) {
               <span style={s.label}>{t('action.export')}</span>
               <span style={s.hint}>{t('settings.exportHint')}</span>
             </div>
-            <button style={s.addBtn} disabled={shareExporting || otherExportActive} onClick={async () => {
-              setShareExporting(true)
-              setShareExportStatus(null)
-              useExportStore.getState().startExport('share')
-              try {
-                const result = await p.onShareExport()
-                if (result.canceled) {
-                  if (result.count != null) setShareExportStatus({ text: tp('settings.stoppedCount', result.count) })
-                  // count なし = フォルダ選択自体のキャンセル（無言、従来通り）
-                } else {
-                  setShareExportStatus({ text: tp('toast.exported', result.count ?? 0) })
-                }
-              } catch (err) {
-                console.error('[settings] share export failed', err)
-                setShareExportStatus({ text: t('settings.exportFailed'), error: true })
-              } finally {
-                setShareExporting(false)
-                // 通常は onExportProgress 側（current>=total）でクリアされるが、途中キャンセル・
-                // 進捗が1件も届かない失敗ケースの保険としてここでも念のためクリアする。
-                useExportStore.getState().clearExport()
-              }
-            }}>
+            <button style={s.addBtn} disabled={shareExporting || otherExportActive} onClick={() => { void runShareExport() }}>
               {shareExporting ? t('settings.exporting') : t('settings.exportLibrary')}
             </button>
           </div>
@@ -298,6 +306,17 @@ export default function SettingsDataTab(p: Props) {
           // 閉じてから移す（移動は分単位かかるので、確認画面を開いたまま待たせない。進み具合は設定画面に出る）。
           onConfirm={() => { const path = movePrompt.path; window.setTimeout(() => { void window.api.moveCaptureRoot(path).then(showCaptureRootResult) }, 0) }}
           onClose={() => setMovePrompt(null)}
+        />
+      )}
+      {/* 別のタブを見ている間は出さない（見えないまま Enter で確定してしまう）。 */}
+      {p.active && exportMissing && (
+        <ConfirmDialog
+          title={t('action.export')}
+          message={t('dialog.exportMissing.libraryMessage', { missing: String(exportMissing.missing), rest: String(exportMissing.rest) })}
+          confirmLabel={t('dialog.exportMissing.proceed')}
+          // 閉じてから書き出す（onConfirm を待たせると、終わるまで確認画面が残る）。
+          onConfirm={() => { window.setTimeout(() => { void runShareExport(true) }, 0) }}
+          onClose={() => setExportMissing(null)}
         />
       )}
       {importPrompt && (

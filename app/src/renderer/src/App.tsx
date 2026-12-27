@@ -760,7 +760,7 @@ export default function App({ firstRun = true }: { firstRun?: boolean }) {
             onTaggerDelete={confirmTaggerDelete}
             onTaggerRetagAll={() => window.api.taggerRetagAll()}
 
-            onShareExport={() => window.api.shareExport()}
+            onShareExport={(skipMissing) => window.api.shareExport(skipMissing ? { skipMissing: true } : undefined)}
             onShareImport={async (mode) => {
               const result = await window.api.shareImport(mode)
               // shareImport は capture:done を送らないため、成功しても取り込み内容が

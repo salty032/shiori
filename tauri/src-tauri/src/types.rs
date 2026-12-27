@@ -419,6 +419,11 @@ pub struct ExportImagesResult {
 #[serde(rename_all = "camelCase")]
 pub struct ShareExportResult {
     pub canceled: bool,
+    /// Set together with `exportable` when nothing was written because originals are missing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exportable: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub count: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]

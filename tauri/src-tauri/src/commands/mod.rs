@@ -684,6 +684,7 @@ pub fn images_export_cancel(state: State<'_, AppState>) {
 pub async fn share_export(
     app: AppHandle,
     state: State<'_, AppState>,
+    skip_missing: bool,
 ) -> Result<ShareExportResult, String> {
     let db = state.db.clone();
     let settings = state.settings.clone();
@@ -691,7 +692,7 @@ pub async fn share_export(
     let task = state.share_export_task.clone();
     let hwnd = main_window_hwnd(&app);
     tauri::async_runtime::spawn_blocking(move || {
-        run_share_export(&app, &db, &settings, &busy, &task, hwnd)
+        run_share_export(&app, &db, &settings, &busy, &task, hwnd, skip_missing)
     })
     .await
     .map_err(|e| format!("Share export task failed: {e}"))?

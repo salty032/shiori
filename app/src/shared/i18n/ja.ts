@@ -33,6 +33,7 @@ export const ja = {
   'dialog.moveCaptures.proceed': '移動する',
   // 書き出しを途中で欠けさせないため、元ファイルの無い画像があれば書く前に聞く（ipc-images.ts）。
   'dialog.exportMissing.message': '{missing}枚は元ファイルが無いので書き出せません。残りの{rest}枚を書き出しますか？',
+  'dialog.exportMissing.libraryMessage': '{missing}枚は元ファイルが無いので書き出せません。残りの{rest}枚を書き出しますか？',
   'dialog.exportMissing.proceed': '書き出す',
   'dialog.importFolder': 'インポートするフォルダを選択',
   // 同じエクスポートを、PC を移したときは自分のものとして、人からもらったときは受け取ったものとして読む。

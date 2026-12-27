@@ -11,6 +11,7 @@ use crate::db::tags::normalize_new_tag_name;
 use crate::db::timesheet::sanitize_timesheet_json_max_frame;
 use crate::db::ShioriDb;
 use crate::system::busy::{BusyTaskKind, BusyTasks};
+use crate::system::diag_log::log_warn;
 use crate::system::paths::{capture_file_name, is_image_ext, is_video_ext, MAX_MEDIA_FILE_BYTES};
 use crate::system::settings::SettingsStore;
 use crate::system::tasks::{
@@ -553,6 +554,27 @@ fn verify_metadata(dir: &Path, content: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// IDs whose original cannot be read now, and the number of items that can be exported.
+fn find_missing_originals(
+    db: &ShioriDb,
+    settings: &crate::types::Settings,
+) -> Result<(HashSet<i64>, usize), String> {
+    let bases = db
+        .paths
+        .canonicalize_allowed_bases(&db.paths.allowed_media_bases(settings));
+    let items = db.list_image_paths()?;
+    let missing: HashSet<i64> = items
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|&id| {
+            !db.resolve_media_path_canonical(id, "media", &bases)
+                .is_some_and(|p| p.is_file())
+        })
+        .collect();
+    let exportable = items.len() - missing.len();
+    Ok((missing, exportable))
+}
+
 /// Exports the entire library as a portable `shiori_export_<date>/` bundle (`images/`, `frames/`,
 /// `metadata.jsonl`). Direct port of `CH.shareExport` in `app/src/main/ipc/ipc-share.ts`.
 pub fn run_share_export(
@@ -562,30 +584,45 @@ pub fn run_share_export(
     busy: &BusyTasks,
     task: &ExclusiveTask,
     owner_hwnd: Option<isize>,
+    skip_missing: bool,
 ) -> Result<ShareExportResult, String> {
+    let canceled = || ShareExportResult {
+        canceled: true,
+        missing: None,
+        exportable: None,
+        count: None,
+        path: None,
+    };
     let Some(run) = task.try_begin(Some((busy, BusyTaskKind::Export))) else {
-        return Ok(ShareExportResult {
-            canceled: true,
-            count: None,
-            path: None,
-        });
+        return Ok(canceled());
     };
 
     let settings = settings_store.get();
+    // Ask before writing anything. The caller retries with `skip_missing` once the user agrees.
+    let (missing, exportable) = find_missing_originals(db, &settings)?;
+    if !missing.is_empty() && (exportable == 0 || !skip_missing) {
+        log_warn(&format!(
+            "[share:export] {} original(s) unavailable, {exportable} exportable",
+            missing.len()
+        ));
+        return Ok(ShareExportResult {
+            canceled: false,
+            missing: Some(missing.len() as i32),
+            exportable: Some(exportable as i32),
+            count: None,
+            path: None,
+        });
+    }
     let title = match settings.language {
         Lang::Ja => "エクスポート先フォルダを選択",
         Lang::En => "Choose a folder to export to",
     };
     let Some(parent_dir) = pick_folder_dialog(title, None, owner_hwnd) else {
-        return Ok(ShareExportResult {
-            canceled: true,
-            count: None,
-            path: None,
-        });
+        return Ok(canceled());
     };
     run.clear_cancel();
 
-    export_to(&parent_dir, db, &settings, &run, |event| {
+    export_to(&parent_dir, db, &settings, &run, &missing, |event| {
         let _ = app.emit("shiori://export-progress", event);
     })
 }
@@ -595,6 +632,8 @@ fn export_to(
     db: &ShioriDb,
     settings: &crate::types::Settings,
     run: &crate::system::tasks::ExclusiveTaskRun,
+    // Only what the user agreed to leave out. Anything else that goes missing still fails.
+    skip: &HashSet<i64>,
     progress: impl Fn(ProgressEvent),
 ) -> Result<ShareExportResult, String> {
     let dest_dir = create_unique_export_dir(parent_dir, now_ms())?;
@@ -603,7 +642,8 @@ fn export_to(
     std::fs::create_dir_all(&images_dir).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&frames_dir).map_err(|e| e.to_string())?;
 
-    let items = db.list_images_for_export()?;
+    let mut items = db.list_images_for_export()?;
+    items.retain(|(item, _)| !skip.contains(&item.id.0));
     let allowed_bases = db.paths.allowed_media_bases(settings);
     let total = items.len();
 
@@ -700,6 +740,8 @@ fn export_to(
 
     Ok(ShareExportResult {
         canceled,
+        missing: None,
+        exportable: None,
         count: Some(count),
         path: Some(dest_dir.to_string_lossy().to_string()),
     })
@@ -1116,7 +1158,7 @@ mod tests {
         src.save_timesheet(id, r#"[[1,"A"]]"#).unwrap();
         let settings = crate::types::Settings::default();
         let run = ExclusiveTask::default().try_begin(None).unwrap();
-        let export = || export_to(root.path(), &src, &settings, &run, |_| {});
+        let export = || export_to(root.path(), &src, &settings, &run, &HashSet::new(), |_| {});
         let bundle = PathBuf::from(export().unwrap().path.unwrap());
         let import = || {
             import_from(
@@ -1153,6 +1195,46 @@ mod tests {
         );
         std::fs::remove_file(file).unwrap();
         assert!(export().is_err());
+    }
+
+    #[test]
+    fn missing_originals_are_counted_first_and_only_agreed_ones_are_left_out() {
+        let root = tempfile::tempdir().unwrap();
+        let mut paths =
+            crate::system::paths::AppPaths::resolve_from(&root.path().join("src"), false, None, false)
+                .unwrap();
+        paths.ensure_initialized().unwrap();
+        std::fs::create_dir_all(&paths.captures_dir).unwrap();
+        let db = ShioriDb::open(paths).unwrap();
+        let settings = crate::types::Settings::default();
+        let files: Vec<PathBuf> = (0..3)
+            .map(|n| db.paths.captures_dir.join(format!("cap_{n}.png")))
+            .collect();
+        let ids: Vec<i64> = files
+            .iter()
+            .map(|file| {
+                std::fs::write(file, b"image").unwrap();
+                db.insert_image(&file.to_string_lossy(), NOW, None, None, None, None, None, "image", None)
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(find_missing_originals(&db, &settings).unwrap(), (HashSet::new(), 3));
+
+        std::fs::remove_file(&files[1]).unwrap();
+        let (missing, exportable) = find_missing_originals(&db, &settings).unwrap();
+        assert_eq!((&missing, exportable), (&HashSet::from([ids[1]]), 2));
+
+        let run = ExclusiveTask::default().try_begin(None).unwrap();
+        let done = export_to(root.path(), &db, &settings, &run, &missing, |_| {}).unwrap();
+        assert_eq!(done.count, Some(2));
+        let dir = PathBuf::from(done.path.unwrap());
+        let content = std::fs::read_to_string(dir.join("metadata.jsonl")).unwrap();
+        assert_eq!(content.lines().count(), 2);
+        assert!(verify_metadata(&dir, &content).is_ok());
+
+        // Lost after the user agreed: this one was never part of the question.
+        std::fs::remove_file(&files[2]).unwrap();
+        assert!(export_to(root.path(), &db, &settings, &run, &missing, |_| {}).is_err());
     }
 
     #[test]

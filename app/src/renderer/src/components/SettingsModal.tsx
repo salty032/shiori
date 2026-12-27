@@ -3,6 +3,7 @@ import type { Settings, ExtensionTimecode, StorageInfo, LibraryImportMode } from
 import type { UpdateSetting } from '../hooks/useSettings'
 import { space } from '../styles'
 import { XIcon } from './Icon'
+import type { ShareExportResult } from '../../../shared/api'
 import SettingsDataTab from './SettingsDataTab'
 import { s } from './settingsStyles'
 import { useModal } from '../hooks/useModal'
@@ -33,7 +34,7 @@ type Props = {
   onTaggerCancelDownload: () => void
   onTaggerDelete: () => void
   onTaggerRetagAll: () => void
-  onShareExport: () => Promise<{ canceled: boolean; count?: number; path?: string }>
+  onShareExport: (skipMissing?: boolean) => Promise<ShareExportResult>
   onShareImport: (mode: LibraryImportMode) => Promise<{ canceled: boolean; count?: number; errors?: string[] }>
   /** 「情報」タブから変更点モーダルを開く（設定画面自身は中身を持たない） */
   onShowWhatsNew: (entries: ReleaseNoteEntry[]) => void

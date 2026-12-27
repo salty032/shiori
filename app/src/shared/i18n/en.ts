@@ -44,6 +44,7 @@ export const en: Record<keyof typeof ja, string> = {
     'If you stop it or it fails, the save location and your records stay as they were.',
   'dialog.moveCaptures.proceed': 'Move',
   'dialog.exportMissing.message': '{missing} of the selected images can’t be exported because their original files are missing. Export the other {rest}?',
+  'dialog.exportMissing.libraryMessage': '{missing} images can’t be exported because their original files are missing. Export the other {rest}?',
   'dialog.exportMissing.proceed': 'Export',
   'dialog.importFolder': 'Choose a folder to import',
   'dialog.importLibrary.title': 'Import library',
