@@ -2,6 +2,8 @@ pub mod ffmpeg;
 pub mod frames;
 pub mod held_frames;
 #[cfg(debug_assertions)]
+mod frame_diag;
+#[cfg(debug_assertions)]
 mod position_test;
 pub mod recorder;
 pub mod rematch;

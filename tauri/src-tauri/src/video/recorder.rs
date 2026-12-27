@@ -1065,6 +1065,18 @@ pub fn verify_clip_frames(
     // Phase-2 picture rematch (thumbnails for non-DRM, whole-recording Viterbi DP for DRM)
     if let Some(da) = drawn_at {
         #[cfg(debug_assertions)]
+        match super::frame_diag::write(&db.paths.data_dir, &super::frame_diag::Recording {
+            image_id,
+            drawn_at: da,
+            pts: &decoded.pts,
+            table,
+            source: source_frames,
+            video_path,
+        }) {
+            Ok(file) => log_info(&format!("[frame-diag] image {image_id}: {}", file.display())),
+            Err(err) => log_warn(&format!("[frame-diag] image {image_id}: not saved ({err})")),
+        }
+        #[cfg(debug_assertions)]
         if std::env::var("SHIORI_POSITION_TEST").as_deref() == Ok("1") {
             match super::position_test::score(source_frames, da, &decoded.signatures) {
                 Ok(result) => log_info(&format!("[frame-position] image {image_id}: {result}")),
