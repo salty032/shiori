@@ -1264,6 +1264,12 @@ pub fn verify_clip_frames(
         }
     }
 
+    let recovered = super::gap_pictures::recover_unreported_frames(&mut frames, &decoded.signatures);
+    if recovered > 0 {
+        log_info(&format!(
+            "[frame-gap] image {image_id}: {recovered} unreported frame(s) found in the recording"
+        ));
+    }
     let (with_gaps, _) = apply_anime_gap_estimates(&frames, &decoded.signatures, &decoded.pts);
     let counts = count_frame_table(&with_gaps);
     if counts.uncaptured == 0 {

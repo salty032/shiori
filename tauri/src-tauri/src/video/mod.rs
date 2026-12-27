@@ -1,6 +1,7 @@
 pub mod display_clock;
 pub mod ffmpeg;
 pub mod frames;
+mod gap_pictures;
 pub mod held_frames;
 #[cfg(debug_assertions)]
 mod frame_diag;
