@@ -38,6 +38,10 @@
         "installMode": "currentUser",
         "languages": ["Japanese", "English"],
         "displayLanguageSelector": false,
+        "customLanguageFiles": {
+          "Japanese": "nsis/Japanese.nsh",
+          "English": "nsis/English.nsh"
+        },
         "compression": "lzma",
         "installerIcon": "icons/icon.ico",
         "installerHooks": "nsis/hooks.nsh"
