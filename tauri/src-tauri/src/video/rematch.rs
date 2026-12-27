@@ -893,9 +893,27 @@ fn align_whole_recording(
     })
 }
 
+/// Without reference pictures only the clocks can tell which picture belongs to which frame.
+/// Oversampled recordings stay with `align_whole_recording`: several pictures per frame have no
+/// single delay.
+fn match_by_display_clock(
+    source: &[SourceFrame],
+    drawn_at: &[f64],
+    period_ms: f64,
+) -> Option<(Vec<StoredFrame>, super::display_clock::DisplayClock)> {
+    if period_ms >= median_interval(drawn_at, false) * MIN_OVERSAMPLE_RATIO_FOR_ALIGN {
+        return None;
+    }
+    let frames = collapse_duplicate_reports(source);
+    let clock = super::display_clock::measure(&frames, drawn_at, period_ms)?;
+    let matches = super::display_clock::pick(&frames, drawn_at, period_ms, clock.delay_ms);
+    (!matches.is_empty()).then_some((matches, clock))
+}
+
 pub enum RematchRefinement {
     Thumbnails { decided: usize, moved: usize, clock: Option<ClockReport> },
     WholeRecording { delay_ms: i64, moved: usize },
+    DisplayClock(super::display_clock::DisplayClock),
 }
 
 pub struct RematchResult {
@@ -965,6 +983,11 @@ pub fn rematch_from_pictures(
             moved: r.moved,
             clock: r.clock,
         });
+    } else if let Some((picked, clock)) =
+        match_by_display_clock(source, drawn_at, rematched.source_period_ms)
+    {
+        matches = picked;
+        refined = Some(RematchRefinement::DisplayClock(clock));
     } else if let Some(r) = align_whole_recording(
         &matches,
         &rematched.source_indices,
@@ -981,7 +1004,7 @@ pub fn rematch_from_pictures(
         });
     }
 
-    if !matches!(refined, Some(RematchRefinement::Thumbnails { .. }))
+    if !matches!(refined, Some(RematchRefinement::Thumbnails { .. } | RematchRefinement::DisplayClock(_)))
         && matches.windows(2).any(|w| w[0].frame_index == w[1].frame_index)
     {
         super::held_frames::spread_held_frames(&mut matches, signatures, drawn_at);
@@ -1421,7 +1444,7 @@ mod tests {
 
         let res = rematch_from_pictures(&source, &drawn_at, &signatures, true).expect("rematch");
         assert!(
-            res.refined.is_none(),
+            !matches!(res.refined, Some(RematchRefinement::WholeRecording { .. })),
             "1:1 WGC capture must not invoke oversampled Viterbi DP aligner"
         );
         let uncaptured = res.matches.iter().filter(|m| !m.captured).count();

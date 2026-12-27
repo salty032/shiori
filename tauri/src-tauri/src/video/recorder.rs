@@ -1117,6 +1117,12 @@ pub fn verify_clip_frames(
                         "[frame-align] image {image_id}: delay {delay_ms}ms, {moved} row(s) moved"
                     ));
                 }
+                Some(RematchRefinement::DisplayClock(clock)) => {
+                    log_info(&format!(
+                        "[display-clock] image {image_id}: delay={:.1}ms certain={} lead={:.2} concentration={:.2}",
+                        clock.delay_ms, clock.is_certain(), clock.lead, clock.concentration
+                    ));
+                }
                 None => {}
             }
             // A stall can change only capture status. Compare in recording order:
