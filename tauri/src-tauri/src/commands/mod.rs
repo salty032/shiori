@@ -563,7 +563,17 @@ pub async fn start_image_drag(
     let raw_ids: Vec<i64> = ids.into_iter().map(|v| v.0).collect();
     let db = state.db.clone();
     let bases = db.paths.allowed_media_bases(&state.settings.get());
+    drag_images_out(app, db, raw_ids, bases).await.inspect_err(|err| {
+        crate::system::diag_log::log_error(&format!("[drag] could not start: {err}"));
+    })
+}
 
+async fn drag_images_out(
+    app: AppHandle,
+    db: ShioriDb,
+    raw_ids: Vec<i64>,
+    bases: Vec<PathBuf>,
+) -> Result<DragResult, String> {
     let staged = tauri::async_runtime::spawn_blocking(move || stage_drag_files(&db, &raw_ids, &bases))
         .await
         .map_err(|e| format!("Failed to stage drag files: {e}"))??;

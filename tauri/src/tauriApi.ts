@@ -317,11 +317,10 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
             dragTruncated.emit({ requested: res.requested, copied: res.copied })
           }
         })
-        .catch((err) => {
-          notice.emit({
-            level: 'error',
-            message: `ドラッグ開始に失敗しました: ${String(err)}`,
-          })
+        .catch(() => {
+          // Nothing was handed over: App.tsx shows toast.dragFailed in the user's language.
+          // The backend logs the reason.
+          dragTruncated.emit({ requested: ids.length, copied: 0 })
         })
         .finally(() => {
           // Clear useSelection's selfDragRef even if the user dropped outside Shiori and immediately

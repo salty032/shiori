@@ -11,7 +11,10 @@ vi.mock('../../app/src/renderer/src/utils', () => ({ setMediaUrlResolver: vi.fn(
 vi.mock('../src/bindings', () => ({
   commands: {
     bootInfo: async () => ({ settings: { language: 'ja' }, pendingNotices: [], dbFound: true }),
-    startImageDrag: async () => ({ requested: 1, copied: 0 }),
+    startImageDrag: async (ids: number[]) => {
+      if (ids.length > 1) throw new Error('DoDragDrop returned HRESULT 0x80004005')
+      return { requested: 1, copied: 0 }
+    },
   },
   tauriEvents: {
     dragEnter: { listen: vi.fn() },
@@ -48,4 +51,14 @@ it('reports a drag when none of the requested files could be staged', async () =
   window.api.onImagesDragTruncated(report)
   window.api.startImageDrag([1])
   await vi.waitFor(() => expect(report).toHaveBeenCalledWith({ requested: 1, copied: 0 }))
+})
+
+it('reports a drag that failed to start the same way, without the internal error', async () => {
+  const report = vi.fn()
+  const notice = vi.fn()
+  window.api.onImagesDragTruncated(report)
+  window.api.onAppNotice(notice)
+  window.api.startImageDrag([1, 2])
+  await vi.waitFor(() => expect(report).toHaveBeenCalledWith({ requested: 2, copied: 0 }))
+  expect(notice).not.toHaveBeenCalled()
 })
