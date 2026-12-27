@@ -257,7 +257,9 @@ function reportFrame(now, meta, video) {
   const bmpPromise = createImageBitmap(vf, {
     resizeWidth: THUMB_SIZE,
     resizeHeight: THUMB_SIZE,
-    resizeQuality: 'low',
+    // 'low' は点を飛ばして拾うので、細い線や模様の多い絵が別の絵になり、撮れているコマまで撮り逃しになる。
+    // 'medium' は全体をならす。1080p で 1 枚あたり 1〜2ms 増えるだけ（ハードウェアアクセラレーション OFF で実測）。
+    resizeQuality: 'medium',
   })
     .catch(() => null)
     .finally(() => {
