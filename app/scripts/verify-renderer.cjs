@@ -25,7 +25,9 @@ let win
 
 async function run() {
   execFileSync(join(base, 'resources', 'ffmpeg.exe'), [
-    '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=320x180:r=24',
+    // コマごとに明るさを変え、見えている絵が何枚目かを読めるようにする。
+    '-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i',
+    'color=c=black:s=320x180:r=24,format=yuv420p,geq=lum=20+9*N:cb=128:cr=128',
     '-t', '1', '-c:v', 'libvpx-vp9', mediaPath,
   ], { windowsHide: true })
   const manifest = { items: [{ file: 'clip.webm', mediaType: 'video', title: 'Renderer smoke clip',
@@ -128,7 +130,11 @@ async function run() {
 //
 // 表は 24fps・1 秒の動画（全 24 枚）に対する作り物。6 行目は撮り逃し（5 行目と同じ絵・同じ時刻）、
 // 10 行目（9 枚目）の後ろに 2 コマの抜けがあることにする（10・11 枚目は表に出てこない）。
-// 押すたびに、映すためにシークした先が何枚目かを記録する（シーク先は各コマの真ん中）。
+//
+// トリミング画面は、押すたびに動画の位置が何枚目かを記録する（シーク先は各コマの真ん中）。
+// ビューアは先読みした絵を <canvas> で先に見せ、動画の位置は手が止まってから合わせる（VideoPlayer.tsx の
+// VIDEO_SYNC_DEBOUNCE_MS）。押した直後の動画の位置は古いままで正しいので、**見えている絵**を読み、
+// 動画の位置は手を止めた後に 1 回だけ確かめる。
 async function checkFrameStepping(evaluate, until, click, mouseClick) {
   const rows = [0, 1, 2, 3, 4, 5, 5, 6, 7, 8, 9, ...Array.from({ length: 12 }, (_, i) => 12 + i)]
   await evaluate(`void (window.api.getClipFrames = async () => ({
@@ -152,6 +158,33 @@ async function checkFrameStepping(evaluate, until, click, mouseClick) {
     }
     return seen
   }
+  // 見えている絵（<canvas> が出ていればそれ、無ければ動画）の明るさ。
+  const brightness = `(() => {
+    const v = ${video}
+    const overlay = v.parentElement.querySelector('canvas')
+    const shown = overlay && overlay.width > 0 && getComputedStyle(overlay).visibility !== 'hidden' ? overlay : v
+    const probe = document.createElement('canvas')
+    probe.width = probe.height = 8
+    const context = probe.getContext('2d')
+    context.drawImage(shown, 0, 0, 8, 8)
+    return context.getImageData(4, 4, 1, 1).data[0]
+  })()`
+  async function pressVisible(action, times, levels) {
+    const seen = []
+    for (let i = 0; i < times; i++) {
+      await evaluate(action)
+      await until(`!${video}.seeking`)
+      await new Promise((resolve) => setTimeout(resolve, 60))
+      const level = await evaluate(brightness)
+      seen.push(levels.reduce((best, l, f) => (Math.abs(l - level) < Math.abs(levels[best] - level) ? f : best), 0))
+    }
+    return seen
+  }
+  async function expectSettled(what, frame) {
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    await until(`!${video}.seeking`)
+    expectFrames(what, [await evaluate(shownFrame)], [frame])
+  }
   function expectFrames(what, actual, expected) {
     if (JSON.stringify(actual) !== JSON.stringify(expected)) {
       throw new Error(`${what}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`)
@@ -162,13 +195,24 @@ async function checkFrameStepping(evaluate, until, click, mouseClick) {
   await evaluate(`document.querySelector('[data-img-id="1"]').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`)
   await until(`document.querySelectorAll('video').length === 2`)
   await new Promise((resolve) => setTimeout(resolve, 300))
-  // ビューアは開くと流れ始めるので、止めて先頭へ戻してから押す。
-  await evaluate(`(() => { const v = ${video}; v.pause(); v.currentTime = 0 })()`)
+  // ビューアは開くと流れ始めるので、止める。各コマの明るさを控え、先頭へ戻してから押す。
+  await evaluate(`${video}.pause()`)
+  const levels = []
+  for (let f = 0; f < 24; f++) {
+    await evaluate(`void (${video}.currentTime = ${(f + 0.5) / 24})`)
+    await until(`!${video}.seeking`)
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    levels.push(await evaluate(brightness))
+  }
+  if (levels.some((l, f) => f > 0 && l - levels[f - 1] < 5)) throw new Error(`frames are not distinguishable: ${levels}`)
+  await evaluate(`void (${video}.currentTime = 0)`)
   await until(`!${video}.seeking`)
   await new Promise((resolve) => setTimeout(resolve, 100))
   // ビューア：撮り逃しの行では同じ絵のまま 1 つ進み、9 枚目の後ろの抜けでは 2 回止まる。
-  expectFrames('viewer .', await press(key('window', '.'), 13), [1, 2, 3, 4, 5, 5, 6, 7, 8, 9, 9, 9, 12])
-  expectFrames('viewer ,', await press(key('window', ','), 4), [9, 9, 9, 8])
+  expectFrames('viewer .', await pressVisible(key('window', '.'), 13, levels), [1, 2, 3, 4, 5, 5, 6, 7, 8, 9, 9, 9, 12])
+  await expectSettled('viewer . settled', 12)
+  expectFrames('viewer ,', await pressVisible(key('window', ','), 4, levels), [9, 9, 9, 8])
+  await expectSettled('viewer , settled', 8)
   await evaluate(key('window', 'Escape'))
   await new Promise((resolve) => setTimeout(resolve, 180))
 
