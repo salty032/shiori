@@ -164,6 +164,7 @@ function normalizePortMessage(msg) {
     const presentedFrames = boundedNumber(msg.presentedFrames, 0, MAX_PRESENTED_FRAMES)
     const out = { type: 'frame', mediaTime, displayAt }
     if (presentedFrames != null) out.presentedFrames = presentedFrames
+    if (Number.isSafeInteger(msg.seekId) && msg.seekId >= 0) out.seekId = msg.seekId
     // 診断用の時刻（content-frames.js の reportFrame 参照）。ここで落とすと app まで届かない。
     const presentedAt = boundedNumber(msg.presentedAt, 0, MAX_EPOCH_MS)
     const calledAt = boundedNumber(msg.calledAt, 0, MAX_EPOCH_MS)

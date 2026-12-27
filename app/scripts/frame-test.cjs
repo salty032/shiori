@@ -595,15 +595,21 @@ async function scoreClip(row, rematch, noThumbs) {
   // 合わなくても注記ありの扱い。
   const unknownGaps = [...index.gaps].filter(([, g]) => !g.known).map(([at]) => at)
   const firstUnknown = unknownGaps.length ? Math.min(...unknownGaps) : Infinity
-  const src0 = srcOf(usable[0].mediaTime)
+  // 素材時刻はシークで飛ぶ。絵は元の時刻で照合し、番号は区間ごとの尺を足す。
+  let offset = -srcOf(usable[0].mediaTime)
+  const srcs = []
   usable.forEach((f, i) => {
-    if (sourceFrameNo(i, index.gapBefore) === srcOf(f.mediaTime) - src0 + 1) return
+    const src = srcOf(f.mediaTime)
+    if (i && (f.afterSeek || f.mediaTime < usable[i - 1].mediaTime)) {
+      offset = srcs[i - 1] + 1 - src
+    }
+    srcs.push(src + offset)
+    if (sourceFrameNo(i, index.gapBefore) === srcs[i] + 1) return
     if (i > firstUnknown) result.numberWarned.push(i)
     else result.numberSilent.push(i)
   })
 
-  const srcs = usable.map((f) => srcOf(f.mediaTime))
-  result.span = srcs[srcs.length - 1] - src0 + 1
+  result.span = srcs[srcs.length - 1] + 1
   result.noRow = result.span - new Set(srcs).size
   result.duplicated = srcs.length - new Set(srcs).size
   result.clipRed = clipRed

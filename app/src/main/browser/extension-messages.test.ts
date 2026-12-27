@@ -105,7 +105,7 @@ const FROM_EXTENSION: { [K in ExtensionMessage['type']]: Required<Extract<Extens
   },
   ping: { type: 'ping' },
   frame: {
-    type: 'frame', mediaTime: 12.512, displayAt: 1_700_000_000_000, presentedFrames: 4321,
+    type: 'frame', seekId: 3, mediaTime: 12.512, displayAt: 1_700_000_000_000, presentedFrames: 4321,
     presentedAt: 1_700_000_000_004, calledAt: 1_700_000_000_009,
     thumb: `${'A'.repeat(FRAME_THUMB_BASE64_LENGTH - 2)}==`
   },
@@ -128,6 +128,32 @@ it('別画面で表示中の動画は対象にし、裏タブと最小化した�
   for (const bg of [loadBackground(99), loadBackground(42, 'minimized')]) {
     expect(bg.relay(42, sample)).toEqual({ type: 'tab-hidden', tabId: 42 })
   }
+})
+
+it('シーク後のコマ通知が1件落ちても再生区間の番号が中継される', async () => {
+  const send = new Function(`
+    let pendingFrameSeek = null, confirmedFrameTime = 3.17, measuredFrameDur = 0.042
+    let frameSeekId = 0, reportingFrames = true, epochBase = 1000, thumbChain = Promise.resolve()
+    const port = {}, pendingThumbs = 1, MAX_PENDING_THUMBS = 1
+    const sent = [], postFrameMsg = m => sent.push(m)
+    ${extractFunction(contentJs, 'onFrameSeeking')}
+    ${extractFunction(contentJs, 'advanceFrameSeek')}
+    ${extractFunction(contentJs, 'reportFrame')}
+    return async () => {
+      onFrameSeeking({ currentTarget: { currentTime: 8.25 } })
+      for (const mediaTime of [3.212, 8.217, 8.258]) {
+        advanceFrameSeek(mediaTime)
+        reportFrame(1, { mediaTime }, {})
+      }
+      await thumbChain
+      return sent
+    }
+  `)()
+  const frames = await send()
+  expect(frames[1].seekId).toBe(1)
+  expect([frames[0], frames[2]].map(msg => background.relay(42, msg))).toMatchObject([
+    { mediaTime: 3.212, seekId: 0 }, { mediaTime: 8.258, seekId: 1 }
+  ])
 })
 
 it('スクショの終了後もリプレイのコマ通知を続ける', () => {

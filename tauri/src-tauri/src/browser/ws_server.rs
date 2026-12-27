@@ -99,6 +99,7 @@ pub enum ExtensionMessage {
         media_time: f64,
         display_at: f64,
         presented_frames: Option<f64>,
+        seek_id: Option<u64>,
         presented_at: Option<f64>,
         called_at: Option<f64>,
         thumb: Option<String>,
@@ -623,6 +624,7 @@ fn parse_client_message(raw: &str, client: u64) -> Option<ExtensionMessage> {
                 media_time,
                 display_at,
                 presented_frames,
+                seek_id: obj.get("seekId").and_then(Value::as_u64),
                 presented_at,
                 called_at,
                 thumb,
@@ -717,6 +719,16 @@ mod tests {
             Some("https://evil.example"),
             &allow
         ));
+    }
+
+    #[test]
+    fn frame_seek_id_is_optional_and_preserved() {
+        for (field, expected) in [("", None), (r#","seekId":0"#, Some(0)), (r#","seekId":3"#, Some(3))] {
+            let raw = format!(r#"{{"type":"frame","displayAt":123456,"mediaTime":1{field}}}"#);
+            let Some(ExtensionMessage::Frame { seek_id, .. }) = parse_client_message(&raw, 1)
+                else { panic!("invalid frame") };
+            assert_eq!(seek_id, expected);
+        }
     }
 
     #[test]

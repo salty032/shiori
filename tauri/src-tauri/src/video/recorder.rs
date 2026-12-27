@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,7 +26,7 @@ use crate::video::ffmpeg::{
 };
 use crate::video::frames::{
     apply_anime_gap_estimates, check_table_against_file, count_frame_table,
-    find_frame_divergence, fit_grid_period_ms, is_steady_sequence, match_frames,
+    find_frame_divergence, fit_source_period_ms, is_steady_sequence, match_frames,
     verify_frame_table, video_bitrate_for, SourceFrame, StoredFrame,
 };
 use crate::video::rematch::{rematch_from_pictures, RematchRefinement};
@@ -383,6 +382,7 @@ impl VideoRecorder {
                         media_time,
                         display_at,
                         presented_frames,
+                        seek_id,
                         thumb,
                         ..
                     })) => {
@@ -401,6 +401,7 @@ impl VideoRecorder {
                                 media_time,
                                 display_at,
                                 presented_frames: presented_frames.map(|v| v.round() as i64),
+                                seek_id,
                                 thumb,
                             });
                         }
@@ -876,8 +877,7 @@ impl VideoRecorder {
             }
 
             let source_fps = if source_frames.len() >= 20 {
-                let mt: Vec<f64> = source_frames.iter().map(|f| f.media_time).collect();
-                fit_grid_period_ms(&mt).and_then(|p| {
+                fit_source_period_ms(&source_frames).and_then(|p| {
                     let fps = 1000.0 / p;
                     if (1.0..=240.0).contains(&fps) {
                         Some((fps * 1000.0).round() / 1000.0)
@@ -1064,10 +1064,30 @@ pub fn verify_clip_frames(
             rematch_from_pictures(source_frames, da, &decoded.signatures, true)
         {
             match rematched.refined {
-                Some(RematchRefinement::Thumbnails { decided, moved }) => {
+                Some(RematchRefinement::Thumbnails { decided, moved, clock }) => {
                     log_info(&format!(
                         "[frame-thumbs] image {image_id}: {decided} row(s) decided by thumbnails, {moved} moved"
                     ));
+                    if let Some(report) = clock {
+                        let max_shift = report.sections.iter().flatten()
+                            .map(|ms| (ms - report.delay_ms).abs())
+                            .max_by(f64::total_cmp)
+                            .map_or_else(|| "-".to_string(), |ms| format!("{ms:.1}"));
+                        let sections = report.sections.map(|value| {
+                            value.map_or_else(|| "-".to_string(), |ms| format!("{ms:.1}"))
+                        });
+                        let drift = report.drift.map(|flag| match flag {
+                            Some(true) => "suspect",
+                            Some(false) => "none",
+                            None => "unknown",
+                        });
+                        log_info(&format!(
+                            "[frame-clock] image {image_id}: delay={:.1}ms samples={} fifths_ms=[{}] max_shift_ms={max_shift} drift_by_fifth=[{}] recovered_edges={}",
+                            report.delay_ms, report.samples, sections.join(","), drift.join(","), report.recovered
+                        ));
+                    } else {
+                        log_info(&format!("[frame-clock] image {image_id}: drift_by_fifth=unavailable"));
+                    }
                 }
                 Some(RematchRefinement::WholeRecording { delay_ms, moved }) => {
                     log_info(&format!(
@@ -1076,24 +1096,26 @@ pub fn verify_clip_frames(
                 }
                 None => {}
             }
-            let before: HashMap<u64, usize> = table
-                .iter()
-                .map(|f| (f.media_time.to_bits(), f.frame_index))
-                .collect();
-            let moved = rematched
+            // A stall can change only capture status. Compare in recording order:
+            // the same media time can occur again after a seek.
+            let changed = rematched
                 .matches
                 .iter()
-                .filter(|m| before.get(&m.media_time.to_bits()) != Some(&m.frame_index))
+                .zip(table)
+                .filter(|(a, b)| {
+                    a.media_time != b.media_time || a.frame_index != b.frame_index
+                        || a.captured != b.captured
+                })
                 .count();
             log_info(&format!(
-                "[frame-match] image {image_id}: re-picked by picture at {}ms (candidates {}..{}ms); {} of {} row(s) moved",
+                "[frame-match] image {image_id}: re-picked by picture at {}ms (candidates {}..{}ms); {} of {} paired row(s) changed",
                 rematched.offset_ms,
                 rematched.tied_range_ms.0,
                 rematched.tied_range_ms.1,
-                moved,
-                rematched.matches.len()
+                changed,
+                rematched.matches.len().min(table.len())
             ));
-            if moved > 0 || rematched.matches.len() != table.len() {
+            if changed > 0 || rematched.matches.len() != table.len() {
                 frames = rematched.matches;
                 let counts = count_frame_table(&frames);
                 let _ = db.save_video_frames_and_counts(image_id, &frames, counts, None);

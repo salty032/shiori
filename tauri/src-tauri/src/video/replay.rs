@@ -21,7 +21,7 @@ use crate::video::ffmpeg::{
     detect_recording_encoder, mux_video_and_pcm_audio, remux_video_only, RecordingEncoder,
 };
 use crate::video::frames::{
-    count_frame_table, fit_grid_period_ms, match_frames, video_bitrate_for, SourceFrame,
+    count_frame_table, fit_source_period_ms, match_frames, video_bitrate_for, SourceFrame,
 };
 use crate::video::recorder::{resolve_video_output_size, verify_clip_frames};
 use crate::win32::display::{
@@ -899,6 +899,7 @@ impl ReplayManager {
                         media_time,
                         display_at,
                         presented_frames,
+                        seek_id,
                         thumb,
                         ..
                     }) => {
@@ -922,6 +923,7 @@ impl ReplayManager {
                                 media_time,
                                 display_at,
                                 presented_frames: presented_frames.map(|v| v.round() as i64),
+                                seek_id,
                                 thumb,
                             });
                             let cutoff = display_at - 38_000.0;
@@ -1472,9 +1474,7 @@ impl ReplayManager {
             };
 
             let duration_sec = ((snap.win_end_epoch_ms - snap.win_start_epoch_ms) / 1000.0).max(0.1);
-            let source_media_times: Vec<f64> =
-                source_frames.iter().map(|f| f.media_time).collect();
-            let source_fps = fit_grid_period_ms(&source_media_times)
+            let source_fps = fit_source_period_ms(&source_frames)
                 .map(|p| 1000.0 / p)
                 .or_else(|| frame_dur_ms.filter(|&d| d > 0.0).map(|d| 1000.0 / d));
 

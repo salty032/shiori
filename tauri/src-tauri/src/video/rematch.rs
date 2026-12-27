@@ -73,6 +73,31 @@ pub struct ThumbRefineResult {
     pub matches: Vec<StoredFrame>,
     pub moved: usize,
     pub decided: usize,
+    clock: Option<ClockReport>,
+}
+
+#[derive(Debug)]
+pub struct ClockReport {
+    pub delay_ms: f64,
+    pub samples: usize,
+    pub sections: [Option<f64>; 5],
+    pub drift: [Option<bool>; 5],
+    pub recovered: usize,
+    edge_delays: [f64; 2],
+}
+
+// Diagnostic hint only. A sparse section can have a pair of matching
+// transitions even when there are too few samples for a section median.
+fn section_drift(samples: &[f64], median: f64, period: f64) -> Option<bool> {
+    if samples.len() < 2 {
+        return None;
+    }
+    let threshold = period / 3.0;
+    Some(samples.windows(2).any(|pair| {
+        let a = pair[0] - median;
+        let b = pair[1] - median;
+        (a >= threshold && b >= threshold) || (a <= -threshold && b <= -threshold)
+    }))
 }
 
 /// Refines time-matched `StoredFrame` rows against source-frame 32×32 grayscale thumbnails.
@@ -84,22 +109,404 @@ pub fn refine_by_thumbnails(
     thumbs: &HashMap<u64, String>,
     signatures: &[Vec<u8>],
 ) -> ThumbRefineResult {
-    refine_by_thumbnails_with_neighbors(matches, thumbs, signatures, &[], &[])
+    let ordered: Vec<_> = matches.iter().map(|m| thumbs.get(&m.media_time.to_bits()).map(String::as_str)).collect();
+    refine_by_thumbnails_with_neighbors(matches, &ordered, signatures, &[], &[], None)
 }
+
+struct CaptureTiming<'a> {
+    source: &'a [SourceFrame],
+    indices: &'a [usize],
+    drawn: &'a [f64],
+    offset: f64,
+    period: f64,
+}
+
+impl CaptureTiming<'_> {
+    // Measure this recording's display-to-capture delay from picture transitions.
+    // Matching both sides avoids treating every copy of a held drawing as a clock.
+    fn measured_delay(
+        &self,
+        own: &[Option<Vec<f64>>],
+        recorded: &[Option<Vec<f64>>],
+    ) -> Option<ClockReport> {
+        let mut delays = Vec::new();
+        let mut sections: [Vec<f64>; 5] = Default::default();
+        for (k, pair) in own.windows(2).enumerate() {
+            let (Some(a), Some(b)) = (&pair[0], &pair[1]) else { continue };
+            if cosine_sim(a, b) >= SAME_PICTURE {
+                continue;
+            }
+            let display = self.source[self.indices[k + 1]].display_at;
+            let lo = self.drawn.partition_point(|&t| t < display - 100.0).max(1);
+            let hi = self.drawn.partition_point(|&t| t <= display + 200.0);
+            let mut found = None;
+            for i in lo..hi {
+                let (Some(x), Some(y)) = (&recorded[i - 1], &recorded[i]) else { continue };
+                let score = cosine_sim(a, x).min(cosine_sim(b, y));
+                if score < CLOCK_SIMILARITY || cosine_sim(x, y) >= SAME_PICTURE
+                    || score - cosine_sim(a, y).max(cosine_sim(b, x)) < DECIDE_MARGIN
+                {
+                    continue;
+                }
+                if found.is_some() {
+                    found = None;
+                    break;
+                }
+                found = Some(i);
+            }
+            if let Some(i) = found {
+                let delay = self.drawn[i] - display;
+                delays.push(delay);
+                // Five equal spans of elapsed time, not five groups of pictures.
+                // These are diagnostics only and never alter candidate selection.
+                let duration = self.drawn[self.drawn.len() - 1] - self.drawn[0];
+                if duration > 0.0 {
+                    let part = ((self.drawn[i] - self.drawn[0]) * 5.0 / duration) as usize;
+                    sections[part.min(4)].push(delay);
+                }
+            }
+        }
+        if delays.len() < 3 {
+            return None;
+        }
+        let edge_delays = [0, delays.len() - 3].map(|start| {
+            let mut sample = [delays[start], delays[start + 1], delays[start + 2]];
+            sample.sort_by(f64::total_cmp);
+            sample[1]
+        });
+        let mid = delays.len() / 2;
+        let median = *delays.select_nth_unstable_by(mid, f64::total_cmp).1;
+        // A dispersed set of transitions cannot establish a single clock.
+        let close = delays.iter().filter(|&&d| (d - median).abs() < self.period / 2.0).count();
+        (close >= 3 && close * 2 > delays.len()).then(|| ClockReport {
+            delay_ms: median,
+            samples: delays.len(),
+            // Inspect consecutive samples before selecting medians reorders them.
+            drift: sections.each_ref().map(|s| section_drift(s, median, self.period)),
+            sections: sections.map(|mut values| {
+                let mid = values.len() / 2;
+                (values.len() >= 3).then(|| *values.select_nth_unstable_by(mid, f64::total_cmp).1)
+            }),
+            recovered: 0,
+            edge_delays,
+        })
+    }
+
+    fn select_by_clock(
+        &self,
+        rows: &mut Vec<StoredFrame>,
+        own: &[Option<Vec<f64>>],
+        signatures: &[Vec<u8>],
+        cache: &mut HashMap<usize, Option<Vec<f64>>>,
+        first: usize,
+    ) -> Option<(usize, ClockReport)> {
+        if own.iter().any(Option::is_none)
+            || self.drawn.windows(2).any(|w| w[1] < w[0])
+        {
+            return None;
+        }
+        let recorded: Vec<_> = signatures.iter().enumerate().map(|(i, pixels)| {
+            cache.remove(&i).unwrap_or_else(|| normalize_pixels(pixels))
+        }).collect();
+        let mut report = self.measured_delay(own, &recorded)?;
+        let delay = report.delay_ms;
+        // Assign each capture only once, including notifications beyond the trim.
+        let mut picks = vec![None; self.source.len()];
+        // Display estimates can coincide or briefly reverse at a seek. Search
+        // the ordered capture clock instead of assuming ordered estimates.
+        let mut owners = vec![None; self.drawn.len()];
+        let half = self.period / 2.0;
+        for (j, frame) in self.source.iter().enumerate() {
+            let target = frame.display_at + delay;
+            let start = self.drawn.partition_point(|&t| t <= target - half);
+            for (i, &t) in self.drawn.iter().enumerate().skip(start) {
+                if t >= target + half {
+                    break;
+                }
+                let d = (t - target).abs();
+                if owners[i].is_none_or(|(_, old)| d < old) {
+                    owners[i] = Some((j, d));
+                }
+            }
+        }
+        for (i, owner) in owners.into_iter().enumerate() {
+            if let Some((j, d)) = owner {
+                if picks[j].is_none_or(|(_, old)| d < old) {
+                    picks[j] = Some((i, d));
+                }
+            }
+        }
+        // A clock match may still show a neighbouring drawing. Equal
+        // scores on a held drawing are not evidence against the time match.
+        let agrees = |q: usize, image: &[f64], score: f64| {
+            own[q.saturating_sub(1)..(q + 2).min(own.len())].iter().flatten()
+                .all(|other| cosine_sim(image, other) <= score + DECIDE_MARGIN)
+        };
+        let compressed_landing = |row: &StoredFrame, q: usize| {
+            let j = self.indices[q];
+            row.after_seek && self.source.get(j + 1).is_some_and(|next|
+                next.display_at - self.source[j].display_at < half)
+        };
+        let mut chosen = Vec::with_capacity(rows.len());
+        for (k, row) in rows.iter().enumerate() {
+            let q = first + k;
+            let j = self.indices[q];
+            let reference = own[q].as_deref()?;
+            let pick = picks[j].and_then(|(i, _)| {
+                let image = recorded[i].as_deref()?;
+                // A compressed seek landing is ambiguous when the next
+                // notification shows the same drawing. The old time match
+                // is not independent evidence that the landing was captured.
+                if compressed_landing(row, q)
+                    && own.get(q + 1).and_then(Option::as_deref)
+                        .is_some_and(|next| cosine_sim(reference, next) >= SAME_PICTURE)
+                    && !picks[j + 1].is_some_and(|(next, _)| {
+                        next > i && recorded[next].as_deref().is_some_and(|other|
+                            cosine_sim(reference, other) >= CLOCK_SIMILARITY)
+                    })
+                {
+                    return None;
+                }
+                let score = cosine_sim(reference, image);
+                (score >= CLOCK_SIMILARITY && agrees(q, image, score)).then_some(i)
+            });
+            chosen.push(pick);
+        }
+        // Never let a reversed estimate move playback backwards.
+        let mut last = None;
+        for pick in &mut chosen {
+            if let Some(i) = *pick {
+                if last.is_some_and(|prev| prev >= i) {
+                    *pick = None;
+                } else {
+                    last = Some(i);
+                }
+            }
+        }
+        let accepted = chosen.iter().flatten().count();
+        if accepted * 2 <= rows.len() {
+            return None;
+        }
+        // A fast seek can compress several display times into one capture
+        // interval. Retain a confirmed picture at a drawing change if it fits
+        // between the timed picks, even when one neighbour repeats the drawing.
+        let mut next = recorded.len();
+        let mut prior: Vec<_> = chosen.iter().flatten().copied().collect();
+        for (k, row) in rows.iter().enumerate().rev() {
+            if let Some(i) = chosen[k] {
+                prior.pop();
+                next = i;
+                continue;
+            }
+            let i = row.frame_index;
+            let q = first + k;
+            if !row.captured || i >= next || q == 0 || q + 1 == own.len() {
+                continue;
+            }
+            let Some(image) = recorded[i].as_deref() else { continue };
+            let score = cosine_sim(image, own[q].as_deref()?);
+            if score >= CLOCK_SIMILARITY
+                && agrees(q, image, score)
+                && [q - 1, q + 1].iter().any(|&neighbor| {
+                    (neighbor == q + 1 || !compressed_landing(row, q))
+                        && own[neighbor].as_deref().is_some_and(|other|
+                            score - cosine_sim(image, other) >= DECIDE_MARGIN)
+                })
+                && prior.last().is_none_or(|&prev| prev < i)
+            {
+                chosen[k] = Some(i);
+                next = i;
+            }
+        }
+        let mut previous = chosen.iter().flatten().next().copied()?;
+        let mut moved = 0;
+        for (row, pick) in rows.iter_mut().zip(chosen) {
+            let index = pick.unwrap_or(previous);
+            moved += usize::from(row.frame_index != index || row.captured != pick.is_some());
+            row.frame_index = index;
+            row.captured = pick.is_some();
+            previous = index;
+        }
+        // The initial time match trimmed the table using a different delay.
+        // Only add an adjacent notification backed by the unused file edge.
+        let begin = self.indices[first];
+        let end = self.indices[first + rows.len() - 1];
+        let edge = |j: usize, i: usize, edge_delay: f64| -> Option<StoredFrame> {
+            let frame = self.source.get(j)?;
+            let (candidate, distance) = picks[j]?;
+            // Veto an extension if the three closest transitions disagree
+            // with the recording-wide clock. Do not retime the existing rows.
+            let edge_distance = (self.drawn[i] - (frame.display_at + edge_delay)).abs();
+            if candidate != i || edge_distance >= half || self.source.iter().enumerate().any(|(k, other)| {
+                k != j && ((self.drawn[i] - (other.display_at + delay)).abs() <= distance
+                    || (self.drawn[i] - (other.display_at + edge_delay)).abs() <= edge_distance)
+            }) {
+                return None;
+            }
+            let thumb = normalize_pixels(&decode_thumb(frame.thumb.as_deref())?)?;
+            let image = recorded[i].as_deref()?;
+            if thumb.len() != image.len() || cosine_sim(&thumb, image) < CLOCK_SIMILARITY {
+                return None;
+            }
+            let after_seek = j > 0 && super::frames::starts_segment(&self.source[j - 1], frame);
+            if after_seek {
+                if let Some(next) = self.source.get(j + 1) {
+                    if next.display_at - frame.display_at < half {
+                        let other = normalize_pixels(&decode_thumb(next.thumb.as_deref())?)?;
+                        if other.len() != thumb.len() || cosine_sim(&thumb, &other) >= SAME_PICTURE {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Some(StoredFrame {
+                media_time: frame.media_time,
+                frame_index: i,
+                captured: true,
+                verified: super::frames::FrameVerify::Unknown,
+                misaligned: false,
+                after_seek,
+                presented_frames: frame.presented_frames,
+                anime_gap_missing: None,
+            })
+        };
+        if begin > 0 && rows[0].frame_index > 0 {
+            if let Some(head) = edge(begin - 1, 0, report.edge_delays[0]) {
+                rows.insert(0, head);
+                report.recovered += 1;
+            }
+        }
+        let last = recorded.len() - 1;
+        if rows[rows.len() - 1].frame_index < last {
+            if let Some(tail) = edge(end + 1, last, report.edge_delays[1]) {
+                rows.push(tail);
+                report.recovered += 1;
+            }
+        }
+        Some((moved, report))
+    }
+
+    // Time matching can put the last visible row just inside a recording
+    // stall. A good thumbnail alone cannot distinguish it from the following
+    // missed rows. Require a distinct recording for each row, with the same
+    // local timing as the preceding, visually distinct drawing.
+    fn recover_before_stall(
+        &self,
+        rows: &mut [StoredFrame],
+        own: &[Option<Vec<f64>>],
+        signatures: &[Vec<u8>],
+    ) -> usize {
+        let mut recovered = 0;
+        for k in 1..rows.len() {
+            if rows[k].captured || !rows[k - 1].captured {
+                continue;
+            }
+            let last = rows[k].frame_index;
+            if last + 1 >= self.drawn.len()
+                || self.drawn[last + 1] - self.drawn[last] <= 2.0 * self.period
+            {
+                continue;
+            }
+            let mut base = k - 1;
+            while base > 0 && rows[base].frame_index == last {
+                base -= 1;
+            }
+            let first = rows[base].frame_index;
+            if !rows[base].captured
+                || last.checked_sub(first) != Some(k - base)
+                || k - base > CANDIDATE_SPAN as usize + 1
+            {
+                continue;
+            }
+            let (Some(reference), Some(recorded), Some(target)) = (
+                own[base].as_ref(),
+                normalize_pixels(&signatures[first]),
+                own[k].as_ref(),
+            )
+            else {
+                continue;
+            };
+            let display = |j: usize| self.source[self.indices[j]].display_at;
+            let delay = self.drawn[first] - display(base);
+            let confirmed = (base + 1..=k).all(|j| {
+                let i = first + (j - base);
+                let prev = &rows[j - 1];
+                let row = &rows[j];
+                let consecutive = prev.presented_frames.zip(row.presented_frames)
+                    .is_some_and(|(a, b)| a.checked_add(1) == Some(b));
+                if row.after_seek
+                    || !prev.captured
+                    || !consecutive
+                    || signatures_differ(&signatures[i], &signatures[last])
+                    || ((row.media_time - prev.media_time) * 1000.0 - self.period).abs() > self.period * 0.1
+                    || (display(j) - display(j - 1) - self.period).abs() >= self.period / 2.0
+                    || (self.drawn[i] - display(j) - delay).abs() >= self.period / 2.0
+                    || !self.allows(j, i)
+                {
+                    return false;
+                }
+                let (Some(thumb), Some(image)) =
+                    (own[j].as_ref(), normalize_pixels(&signatures[i]))
+                else {
+                    return false;
+                };
+                let rival = cosine_sim(reference, &image).max(cosine_sim(thumb, &recorded));
+                let score = cosine_sim(thumb, &image);
+                let neighbors = &own[j.saturating_sub(CANDIDATE_SPAN as usize)
+                    ..own.len().min(j + CANDIDATE_SPAN as usize + 1)];
+                cosine_sim(thumb, target) >= SAME_PICTURE
+                    && cosine_sim(reference, thumb) < SAME_PICTURE
+                    && score > rival + DECIDE_MARGIN
+                    && cosine_sim(reference, &recorded) > rival + DECIDE_MARGIN
+                    && neighbors.iter().flatten().all(|other| {
+                        cosine_sim(thumb, other) >= SAME_PICTURE
+                            || score > cosine_sim(other, &image) + DECIDE_MARGIN
+                    })
+            });
+            if confirmed {
+                for (offset, row) in rows[base + 1..=k].iter_mut().enumerate() {
+                    row.frame_index = first + 1 + offset;
+                    row.captured = true;
+                }
+                recovered += k - base;
+            }
+        }
+        recovered
+    }
+
+    // Two adjacent file indices can be hundreds of ms apart. Across a stall,
+    // compare candidates to the actual display interval (including pauses).
+    fn allows(&self, row: usize, candidate: usize) -> bool {
+        let i = self.indices[row];
+        let start = self.source[i].display_at + self.offset;
+        let end = self.source.get(i + 1)
+            .map_or(start + self.period, |next| next.display_at + self.offset);
+        let t = self.drawn[candidate];
+        if t >= start - self.period && t <= end + self.period {
+            return true;
+        }
+        let anchor = self.drawn.partition_point(|&time| time < start);
+        let lo = candidate.min(anchor.saturating_sub(1));
+        let hi = candidate.max(anchor.min(self.drawn.len() - 1));
+        !self.drawn[lo..=hi].windows(2).any(|w| w[1] - w[0] > 2.0 * self.period)
+    }
+}
+
+const CLOCK_SIMILARITY: f64 = 0.90;
 
 fn refine_by_thumbnails_with_neighbors(
     matches: &[StoredFrame],
-    thumbs: &HashMap<u64, String>,
+    thumbs: &[Option<&str>],
     signatures: &[Vec<u8>],
     leading_neighbors: &[Vec<f64>],
     trailing_neighbors: &[Vec<f64>],
+    timing: Option<&CaptureTiming<'_>>,
 ) -> ThumbRefineResult {
     let sig_len = signatures.first().map(|s| s.len()).unwrap_or(0);
-    let own: Vec<Option<Vec<f64>>> = matches
+    let own: Vec<Option<Vec<f64>>> = thumbs
         .iter()
-        .map(|m| {
-            let b64 = thumbs.get(&m.media_time.to_bits()).map(String::as_str);
-            let t = decode_thumb(b64)?;
+        .map(|b64| {
+            let t = decode_thumb(*b64)?;
             if t.len() == sig_len {
                 normalize_pixels(&t)
             } else {
@@ -172,6 +579,9 @@ fn refine_by_thumbnails_with_neighbors(
         let cur = out[k].frame_index;
 
         let mut margin_at = |c: usize| -> f64 {
+            if timing.is_some_and(|clock| !clock.allows(k, c)) {
+                return f64::NEG_INFINITY;
+            }
             let s_opt = sig_cache
                 .entry(c)
                 .or_insert_with(|| signatures.get(c).and_then(|s| normalize_pixels(s)))
@@ -234,6 +644,10 @@ fn refine_by_thumbnails_with_neighbors(
         }
     }
 
+    if let Some(clock) = timing {
+        moved += clock.recover_before_stall(&mut out, &own, signatures);
+    }
+
     // Trim pre-recording boundary ghosts: if row 0 is uncaptured at frame 0 while the next row
     // actually occupies frame 0, row 0 finished before recording captured its first frame.
     while out.len() > 1
@@ -244,6 +658,7 @@ fn refine_by_thumbnails_with_neighbors(
         out.remove(0);
     }
 
+    let trimmed_front = matches.len() - out.len();
     // Trim post-recording boundary ghosts: if the final row is uncaptured at the last encoded
     // frame while the preceding row already occupies that final frame, recording stopped before it.
     let last_sig_idx = signatures.len().saturating_sub(1);
@@ -259,10 +674,24 @@ fn refine_by_thumbnails_with_neighbors(
         }
     }
 
+    let mut report = None;
+    if let Some(clock) = timing {
+        if let Some((changes, measurement)) = clock.select_by_clock(
+            &mut out, &own, signatures, &mut sig_cache, trimmed_front,
+        ) {
+            moved += changes;
+            report = Some(measurement);
+        } else if out.windows(2).any(|w| w[0].frame_index == w[1].frame_index) {
+            let display: Vec<_> = clock.indices[trimmed_front..trimmed_front + out.len()]
+                .iter().map(|&i| clock.source[i].display_at).collect();
+            super::held_frames::spread_with_timing(&mut out, signatures, clock.drawn, Some(&display));
+        }
+    }
     ThumbRefineResult {
         matches: out,
         moved,
         decided,
+        clock: report,
     }
 }
 
@@ -389,8 +818,9 @@ fn run_viterbi_align(
 
 /// Whole-recording Viterbi DP alignment for DRM streams without source thumbnails.
 /// Direct port of `alignWholeRecording` in `app/src/main/video/frame-align.ts`.
-pub fn align_whole_recording(
+fn align_whole_recording(
     rows: &[StoredFrame],
+    source_indices: &[usize],
     source: &[SourceFrame],
     drawn_at: &[f64],
     changed: &[bool],
@@ -437,18 +867,10 @@ pub fn align_whole_recording(
     for (i, &f) in best_align.frame_of.iter().enumerate() {
         captures_of.entry(f).or_default().push(i);
     }
-    let frame_of_time: HashMap<u64, usize> = frames
-        .iter()
-        .enumerate()
-        .map(|(k, f)| (f.media_time.to_bits(), k))
-        .collect();
-
     let mut moved = 0usize;
     let mut matches: Vec<StoredFrame> = Vec::with_capacity(rows.len());
-    for row in rows {
-        let list = frame_of_time
-            .get(&row.media_time.to_bits())
-            .and_then(|k| captures_of.get(k));
+    for (row, k) in rows.iter().zip(source_indices) {
+        let list = captures_of.get(k);
         let prev_fi = matches.last().map(|p| p.frame_index);
         let mut next = row.clone();
         if let Some(indices) = list {
@@ -472,7 +894,7 @@ pub fn align_whole_recording(
 }
 
 pub enum RematchRefinement {
-    Thumbnails { decided: usize, moved: usize },
+    Thumbnails { decided: usize, moved: usize, clock: Option<ClockReport> },
     WholeRecording { delay_ms: i64, moved: usize },
 }
 
@@ -504,9 +926,9 @@ pub fn rematch_from_pictures(
 
     if use_thumbs && source.iter().any(|f| f.thumb.is_some()) {
         let sig_len = signatures.first().map(|s| s.len()).unwrap_or(0);
-        let thumbs: HashMap<u64, String> = source
-            .iter()
-            .filter_map(|f| f.thumb.as_ref().map(|t| (f.media_time.to_bits(), t.clone())))
+        let source = collapse_duplicate_reports(source);
+        let thumbs: Vec<_> = rematched.source_indices.iter()
+            .map(|&i| source[i].thumb.as_deref())
             .collect();
         let decode_norm = |sf: &SourceFrame| -> Option<Vec<f64>> {
             let raw = decode_thumb(sf.thumb.as_deref())?;
@@ -517,47 +939,35 @@ pub fn rematch_from_pictures(
             }
         };
         let span = CANDIDATE_SPAN as usize;
-        let leading_neighbors: Vec<Vec<f64>> = matches
-            .first()
-            .and_then(|first| {
-                source
-                    .iter()
-                    .position(|s| s.media_time.to_bits() == first.media_time.to_bits())
-            })
-            .map(|pos| {
-                let start = pos.saturating_sub(span);
-                source[start..pos].iter().filter_map(decode_norm).collect()
-            })
-            .unwrap_or_default();
-        let trailing_neighbors: Vec<Vec<f64>> = matches
-            .last()
-            .and_then(|last| {
-                source
-                    .iter()
-                    .rposition(|s| s.media_time.to_bits() == last.media_time.to_bits())
-            })
-            .map(|pos| {
-                let end = (pos + 1 + span).min(source.len());
-                source[(pos + 1)..end]
-                    .iter()
-                    .filter_map(decode_norm)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let first = *rematched.source_indices.first()?;
+        let end = rematched.source_indices.last()? + 1;
+        let leading_neighbors: Vec<_> = source[first.saturating_sub(span)..first]
+            .iter().filter_map(decode_norm).collect();
+        let trailing_neighbors: Vec<_> = source[end..(end + span).min(source.len())]
+            .iter().filter_map(decode_norm).collect();
         let r = refine_by_thumbnails_with_neighbors(
             &matches,
             &thumbs,
             signatures,
             &leading_neighbors,
             &trailing_neighbors,
+            Some(&CaptureTiming {
+                source: &source,
+                indices: &rematched.source_indices,
+                drawn: drawn_at,
+                offset: rematched.offset_ms as f64,
+                period: rematched.source_period_ms,
+            }),
         );
         matches = r.matches;
         refined = Some(RematchRefinement::Thumbnails {
             decided: r.decided,
             moved: r.moved,
+            clock: r.clock,
         });
     } else if let Some(r) = align_whole_recording(
         &matches,
+        &rematched.source_indices,
         source,
         drawn_at,
         &changed,
@@ -571,6 +981,11 @@ pub fn rematch_from_pictures(
         });
     }
 
+    if !matches!(refined, Some(RematchRefinement::Thumbnails { .. }))
+        && matches.windows(2).any(|w| w[0].frame_index == w[1].frame_index)
+    {
+        super::held_frames::spread_held_frames(&mut matches, signatures, drawn_at);
+    }
     Some(RematchResult {
         matches,
         offset_ms: rematched.offset_ms,
@@ -592,6 +1007,279 @@ mod tests {
 
     fn b64(bytes: &[u8]) -> String {
         base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    #[test]
+    fn a_similar_previous_picture_must_not_replace_a_confirmed_change() {
+        let mut pictures: Vec<_> = (0..32).map(make_pattern).collect();
+        let mut changed = pictures[7].clone();
+        for pixel in &mut changed[..36] {
+            *pixel = 255 - *pixel;
+        }
+        pictures[8] = changed.clone();
+        pictures[9] = changed;
+        let own: Vec<_> = pictures.iter().map(|p| normalize_pixels(p)).collect();
+        let similarity = cosine_sim(own[7].as_ref().unwrap(), own[8].as_ref().unwrap());
+        assert!((CLOCK_SIMILARITY..1.0 - DECIDE_MARGIN).contains(&similarity));
+        let source: Vec<_> = pictures.iter().enumerate().map(|(k, image)| SourceFrame {
+            media_time: k as f64 * 0.04,
+            display_at: k as f64 * 40.0,
+            presented_frames: Some(k as i64 + 1),
+            seek_id: None,
+            thumb: Some(b64(image)),
+        }).collect();
+        let mut drawn: Vec<_> = source.iter().map(|r| r.display_at + 6.0).collect();
+        drawn[8] += 14.0;
+        drawn.insert(8, source[8].display_at + 6.0);
+        pictures.insert(8, pictures[7].clone());
+        let indices: Vec<_> = (0..source.len()).collect();
+        let clock = CaptureTiming {
+            source: &source, indices: &indices, drawn: &drawn, offset: 22.0, period: 40.0,
+        };
+        let mut rows: Vec<_> = source.iter().enumerate().map(|(k, r)| StoredFrame {
+            media_time: r.media_time,
+            frame_index: k + usize::from(k >= 8),
+            captured: true,
+            verified: FrameVerify::Unknown,
+            misaligned: false,
+            after_seek: false,
+            presented_frames: r.presented_frames,
+            anime_gap_missing: None,
+        }).collect();
+        clock.select_by_clock(&mut rows, &own, &pictures, &mut HashMap::new(), 0).unwrap();
+        assert!(rows[8].captured);
+        assert_eq!(rows[8].frame_index, 9);
+        assert_eq!(rows[9].frame_index, 10);
+    }
+
+    #[test]
+    fn held_positions_follow_each_recordings_measured_delay() {
+        let pictures: Vec<_> = (0..72).map(|k| make_pattern(k / 6)).collect();
+        let source: Vec<_> = pictures.iter().enumerate().map(|(k, image)| SourceFrame {
+            media_time: k as f64 * 0.04,
+            display_at: k as f64 * 40.0,
+            presented_frames: Some(k as i64 + 1),
+            seek_id: None,
+            thumb: Some(b64(image)),
+        }).collect();
+        for delay in [4.0, 34.0, 54.0] {
+            let drawn: Vec<_> = source.iter().map(|r| r.display_at + delay).collect();
+            let result = rematch_from_pictures(&source, &drawn, &pictures, true).unwrap();
+            assert_eq!(result.matches.len(), source.len(), "delay {delay}");
+            for row in result.matches {
+                let index = row.presented_frames.unwrap() as usize - 1;
+                assert!(row.captured, "missing {index} at delay {delay}");
+                assert_eq!(row.frame_index, index, "delay {delay}");
+            }
+        }
+    }
+
+    #[test]
+    fn edges_require_unique_timing_and_matching_thumbnails() {
+        let pictures: Vec<_> = (0..32).map(make_pattern).collect();
+        let source: Vec<_> = pictures.iter().enumerate().map(|(k, image)| SourceFrame {
+            media_time: k as f64 * 0.04,
+            display_at: k as f64 * 40.0,
+            presented_frames: Some(k as i64 + 1),
+            seek_id: Some(0),
+            thumb: Some(b64(image)),
+        }).collect();
+        let drawn: Vec<_> = source.iter().map(|r| r.display_at + 6.0).collect();
+        let own: Vec<_> = pictures[1..31].iter().map(|p| normalize_pixels(p)).collect();
+        let indices: Vec<_> = (1..31).collect();
+        let original = match_frames_detailed(&source, &drawn, None).unwrap();
+        for case in 0..5 {
+            let mut src = source.clone();
+            let mut times = drawn.clone();
+            let mut captured = pictures.clone();
+            match case {
+                1 => src[31].thumb = src[25].thumb.clone(),
+                2 => {
+                    let mut rival = src[31].clone();
+                    rival.presented_frames = Some(33);
+                    src.push(rival);
+                }
+                3 => {
+                    src[31].seek_id = Some(1);
+                    let mut next = src[31].clone();
+                    next.display_at += 10.0;
+                    next.presented_frames = Some(33);
+                    src.push(next);
+                }
+                4 => {
+                    // Capture stopped one frame early after a 40 ms delay
+                    // increase. The last two notifications show the same image.
+                    src[31].thumb = src[30].thumb.clone();
+                    times.pop();
+                    captured.pop();
+                    for t in &mut times[24..] {
+                        *t += 40.0;
+                    }
+                }
+                _ => {}
+            }
+            let clock = CaptureTiming {
+                source: &src, indices: &indices, drawn: &times, offset: 22.0, period: 40.0,
+            };
+            let mut rows: Vec<_> = indices.iter().map(|&k| {
+                let mut row = original.matches[0].clone();
+                row.media_time = src[k].media_time;
+                row.frame_index = k;
+                row.presented_frames = src[k].presented_frames;
+                row
+            }).collect();
+            let (_, report) = clock.select_by_clock(
+                &mut rows, &own, &captured, &mut HashMap::new(), 0,
+            ).unwrap();
+            assert_eq!(report.recovered, if case == 0 { 2 } else { 1 });
+            assert_eq!(rows[0].presented_frames, Some(1));
+            assert_eq!(rows.last().unwrap().presented_frames, Some(if case == 0 { 32 } else { 31 }));
+        }
+    }
+
+    #[test]
+    fn drift_requires_two_consecutive_shifts_in_the_same_direction() {
+        assert_eq!(section_drift(&[32.0], 5.0, 30.0), None);
+        assert_eq!(section_drift(&[20.0, -10.0], 5.0, 30.0), Some(false));
+        assert_eq!(section_drift(&[20.0, 5.0, 20.0], 5.0, 30.0), Some(false));
+        assert_eq!(section_drift(&[15.0, 16.0], 5.0, 30.0), Some(true));
+        assert_eq!(section_drift(&[-6.0, -7.0], 5.0, 30.0), Some(true));
+        assert_eq!(section_drift(&[15.0, 16.0], 5.0, 60.0), Some(false));
+    }
+
+    #[test]
+    fn delay_report_shows_a_late_change_without_changing_the_median() {
+        let source: Vec<_> = (0..50).map(|k| SourceFrame {
+            media_time: k as f64 * 0.04,
+            display_at: k as f64 * 40.0,
+            presented_frames: Some(k + 1),
+            seek_id: None,
+            thumb: None,
+        }).collect();
+        let drawn: Vec<_> = source.iter().enumerate().map(|(k, r)| {
+            r.display_at + if k < 40 { 5.0 } else { 25.0 }
+        }).collect();
+        let images: Vec<_> = (0..50).map(|k| normalize_pixels(&make_pattern(k))).collect();
+        let indices: Vec<_> = (0..50).collect();
+        let clock = CaptureTiming {
+            source: &source, indices: &indices, drawn: &drawn, offset: 22.0, period: 40.0,
+        };
+        let report = clock.measured_delay(&images, &images).unwrap();
+        assert_eq!(report.delay_ms, 5.0);
+        assert_eq!(report.drift, [Some(false), Some(false), Some(false), Some(false), Some(true)]);
+        assert_eq!(report.sections, [Some(5.0), Some(5.0), Some(5.0), Some(5.0), Some(25.0)]);
+    }
+
+    #[test]
+    fn a_single_drawing_cannot_establish_a_delay() {
+        let own = vec![normalize_pixels(&make_pattern(1)); 8];
+        let clock = CaptureTiming {
+            source: &[], indices: &[], drawn: &[], offset: 22.0, period: 40.0,
+        };
+        assert!(clock.measured_delay(&own, &own).is_none());
+    }
+
+    #[test]
+    fn missing_seek_landing_is_not_proven_by_the_next_identical_picture() {
+        let pictures: Vec<_> = (0..48).map(|k| make_pattern(k / 2)).collect();
+        let source: Vec<_> = pictures.iter().enumerate().map(|(k, image)| SourceFrame {
+            media_time: k as f64 * 0.04 + if k >= 24 { 10.0 } else { 0.0 },
+            display_at: k as f64 * 40.0 - if k > 24 { 30.0 } else { 0.0 },
+            presented_frames: Some(k as i64 + 1),
+            seek_id: Some(u64::from(k >= 24)),
+            thumb: Some(b64(image)),
+        }).collect();
+        let mut captured = pictures.clone();
+        captured.remove(24);
+        for delay in [4.0, 34.0] {
+            let mut drawn: Vec<_> = source.iter().map(|r| r.display_at + delay).collect();
+            drawn.remove(24);
+            let result = rematch_from_pictures(&source, &drawn, &captured, true).unwrap();
+            let seek = result.matches.iter().position(|r| r.after_seek).unwrap();
+            assert!(!result.matches[seek].captured);
+            assert!(result.matches[seek + 1].captured);
+            assert_eq!(result.matches[seek + 1].frame_index, 24);
+        }
+    }
+
+    #[test]
+    fn last_recording_before_stall_needs_independent_timing_and_picture_evidence() {
+        let sig = vec![make_pattern(1), make_pattern(2), make_pattern(2), make_pattern(3)];
+        let source: Vec<_> = (0..5).map(|i| SourceFrame {
+            media_time: i as f64 * 0.04,
+            display_at: i as f64 * 40.0,
+            presented_frames: Some(i + 1),
+            seek_id: None,
+            thumb: None,
+        }).collect();
+        let initial = crate::video::frames::decode_frames(
+            "[[0,0,1,0,0,1],[0.04,2,1,0,0,2],[0.08,2,0,0,0,3],[0.12,2,0,0,0,4],[0.16,2,0,0,0,5]]"
+        ).unwrap();
+        for case in 0..8 {
+            let mut rows = initial.clone();
+            let mut own: Vec<_> = [0, 1, 1, 1, 3].iter().map(|&i| normalize_pixels(&sig[i])).collect();
+            let mut drawn = [5.0, 45.0, 85.0, 330.0];
+            let mut recorded = sig.clone();
+            match case {
+                1 => rows[2].after_seek = true,
+                2 => rows[1].presented_frames = None,
+                3 => drawn[2] = 59.0,
+                4 => drawn[3] = 125.0,
+                5 => own[2] = None,
+                6 => recorded[1] = make_pattern(3),
+                7 => recorded[1..3].fill(make_pattern(3)),
+                _ => {}
+            }
+            let timing = CaptureTiming {
+                source: &source, indices: &[0, 1, 2, 3, 4], drawn: &drawn,
+                offset: 30.0, period: 40.0,
+            };
+            let moved = timing.recover_before_stall(&mut rows, &own, &recorded);
+            if case == 0 {
+                assert_eq!(moved, 2);
+                assert_eq!(rows[1].frame_index, 1);
+                assert_eq!(rows[2].frame_index, 2);
+                assert!(rows[2].captured);
+                // Same drawing continues during the stall, without another recording.
+                assert!(!rows[3].captured);
+            } else {
+                assert_eq!(moved, 0, "case {case}");
+                assert!(!rows[2].captured);
+                assert_eq!(rows[1].frame_index, 2);
+            }
+        }
+    }
+
+    #[test]
+    fn thumbnail_match_after_a_stall_cannot_hide_a_missed_frame() {
+        // Row 2 has a perfect visual match at the next file index, but that
+        // image was recorded much later. A real pause extends the interval.
+        let sig = vec![make_pattern(1), make_pattern(2), make_pattern(3)];
+        let mut source: Vec<_> = (0..4).map(|i| SourceFrame {
+            media_time: i as f64 * 0.04,
+            display_at: i as f64 * 40.0,
+            presented_frames: Some(i + 1),
+            seek_id: None,
+            thumb: None,
+        }).collect();
+        let rows = crate::video::frames::decode_frames(
+            "[[0,0,1],[0.04,0,0],[0.08,2,1]]"
+        ).unwrap();
+        let images: Vec<_> = sig.iter().map(|s| b64(s)).collect();
+        let thumbs: Vec<_> = images.iter().map(|s| Some(s.as_str())).collect();
+        for (next, expected) in [(80.0, false), (840.0, true)] {
+            source[2].display_at = next;
+            source[3].display_at = next + 40.0;
+            let timing = CaptureTiming {
+                source: &source, indices: &[0, 1, 2], drawn: &[30.0, 810.0, 870.0],
+                offset: 30.0, period: 40.0,
+            };
+            let result = refine_by_thumbnails_with_neighbors(
+                &rows, &thumbs, &sig, &[], &[], Some(&timing),
+            );
+            assert_eq!(result.matches[1].captured, expected);
+            assert_eq!(result.matches[1].frame_index, usize::from(expected));
+        }
     }
 
     #[test]
@@ -617,6 +1305,7 @@ mod tests {
                 captured: true,
                 verified: FrameVerify::Unknown,
                 misaligned: false,
+                after_seek: false,
                 presented_frames: None,
                 anime_gap_missing: None,
             },
@@ -626,6 +1315,7 @@ mod tests {
                 captured: true,
                 verified: FrameVerify::Unknown,
                 misaligned: false,
+                after_seek: false,
                 presented_frames: None,
                 anime_gap_missing: None,
             },
@@ -635,6 +1325,7 @@ mod tests {
                 captured: true,
                 verified: FrameVerify::Unknown,
                 misaligned: false,
+                after_seek: false,
                 presented_frames: None,
                 anime_gap_missing: None,
             },
@@ -644,6 +1335,7 @@ mod tests {
                 captured: true,
                 verified: FrameVerify::Unknown,
                 misaligned: false,
+                after_seek: false,
                 presented_frames: None,
                 anime_gap_missing: None,
             },
@@ -662,12 +1354,36 @@ mod tests {
     }
 
     #[test]
+    fn replaying_the_same_media_times_keeps_both_passes_in_order() {
+        // Two passes through 24 source frames, sampled twice per frame.
+        let source: Vec<_> = (0..48).map(|k| SourceFrame {
+            media_time: (k % 24) as f64 / 24.0,
+            display_at: 1000.0 + k as f64 * 1000.0 / 24.0,
+            presented_frames: Some(k + 1),
+            seek_id: None,
+            thumb: Some(b64(&make_pattern((k % 24) as u8))),
+        }).collect();
+        let drawn: Vec<_> = (0..96).map(|k| 1022.0 + k as f64 * 1000.0 / 48.0).collect();
+        let pictures: Vec<_> = (0..96).map(|k| make_pattern((k / 2 % 24) as u8)).collect();
+        for thumbs in [false, true] {
+            let result = rematch_from_pictures(&source, &drawn, &pictures, thumbs).unwrap();
+            assert!(result.refined.is_some());
+            assert_eq!(result.matches.len(), 48);
+            assert!(result.matches[24].after_seek);
+            for (k, row) in result.matches.iter().enumerate() {
+                assert_eq!(row.frame_index / 2, k, "thumbs={thumbs}");
+            }
+        }
+    }
+
+    #[test]
     fn align_whole_recording_skips_60fps_sources() {
         let period_ms = 1000.0 / 59.94;
         let source: Vec<SourceFrame> = (0..10)
             .map(|k| SourceFrame {
                 media_time: (k as f64) * period_ms / 1000.0,
                 display_at: 1000.0 + (k as f64) * period_ms,
+                seek_id: None,
                 presented_frames: Some(k as i64),
                 thumb: None,
             })
@@ -675,10 +1391,9 @@ mod tests {
         let drawn_at: Vec<f64> = (0..10).map(|i| 1000.0 + (i as f64) * 19.0).collect();
         let changed = vec![true; 10];
         let rows = match_frames_detailed(&source, &drawn_at, Some(&changed))
-            .unwrap()
-            .matches;
+            .unwrap();
         assert!(
-            align_whole_recording(&rows, &source, &drawn_at, &changed, (0, 20), period_ms).is_none()
+            align_whole_recording(&rows.matches, &rows.source_indices, &source, &drawn_at, &changed, (0, 20), period_ms).is_none()
         );
     }
 
@@ -693,6 +1408,7 @@ mod tests {
             .map(|k| SourceFrame {
                 media_time: (k as f64) * period_ms / 1000.0,
                 display_at: 10_000.0 + (k as f64) * period_ms,
+                seek_id: None,
                 presented_frames: Some(k as i64),
                 thumb: None,
             })
@@ -741,13 +1457,15 @@ mod tests {
                 captured: true,
                 verified: FrameVerify::Unknown,
                 misaligned: false,
+                after_seek: false,
                 presented_frames: Some(i as i64),
                 anime_gap_missing: None,
             })
             .collect();
 
         let trailing = vec![normalize_pixels(&p4).unwrap()];
-        let res = refine_by_thumbnails_with_neighbors(&initial, &thumbs, &signatures, &[], &trailing);
+        let ordered: Vec<_> = initial.iter().map(|m| thumbs.get(&m.media_time.to_bits()).map(String::as_str)).collect();
+        let res = refine_by_thumbnails_with_neighbors(&initial, &ordered, &signatures, &[], &trailing, None);
 
         // Pre-start ghost p0 is trimmed; remaining rows p1, p2, p3 map 1:1 to frames 0, 1, 2
         assert_eq!(res.matches.len(), 3);

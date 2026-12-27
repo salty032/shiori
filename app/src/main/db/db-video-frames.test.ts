@@ -22,6 +22,8 @@ import {
   markVideoFramesUnusable, type StoredFrame
 } from './db-video-frames'
 
+import { findClipGaps } from '../video/frame-gaps'
+
 const frames: StoredFrame[] = [
   { mediaTime: 0, frameIndex: 0, captured: true, verified: 'unknown' },
   { mediaTime: 0.0417083, frameIndex: 2, captured: true, verified: 'unknown' },
@@ -29,6 +31,16 @@ const frames: StoredFrame[] = [
 ]
 
 describe('フレーム表の直列化', () => {
+  it('シーク境界は保存後も抜けに数えず、その後の通知欠落は残す', () => {
+    const rows = [0, 1, 122, 123, 127, 128].map((n, i) => ({
+      ...frames[0], mediaTime: n / 24, frameIndex: i, presentedFrames: i < 4 ? i : i + 3,
+      ...(i === 2 ? { afterSeek: true } : {})
+    }))
+    const saved = decodeFrames(encodeFrames(rows))!
+    expect(saved).toEqual(rows)
+    expect(findClipGaps(saved)).toEqual([{ afterIndex: 3, missing: 3, measured: true, animeMissing: 3 }])
+  })
+
   it('保存した内容をそのまま読み戻せる', () => {
     expect(decodeFrames(encodeFrames(frames))).toEqual(frames)
   })

@@ -95,6 +95,8 @@ struct SourceFrameIn {
     display_at: f64,
     #[serde(rename = "presentedFrames")]
     presented_frames: Option<i64>,
+    #[serde(rename = "seekId")]
+    seek_id: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -258,6 +260,7 @@ fn run_probe(req: ProbeRequest) -> Result<Value, String> {
                     media_time: s.media_time,
                     display_at: s.display_at,
                     presented_frames: s.presented_frames,
+                    seek_id: s.seek_id,
                     thumb: None,
                 })
                 .collect();

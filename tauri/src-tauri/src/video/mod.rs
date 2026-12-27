@@ -1,5 +1,6 @@
 pub mod ffmpeg;
 pub mod frames;
+pub mod held_frames;
 pub mod recorder;
 pub mod rematch;
 pub mod replay;

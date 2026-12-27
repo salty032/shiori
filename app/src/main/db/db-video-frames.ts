@@ -51,6 +51,8 @@ export interface StoredFrame {
    * 推定行を `video_frames` へ挿入すると再集計で抜け自体が消えるため、行数は増やさない。
    */
   animeGapMissing?: number | null
+  /** Tauri がシーク後の先頭行にだけ保存する境界。 */
+  afterSeek?: boolean
 }
 
 // 直列化時のコード。文字列をそのまま並べると1クリップ千数百要素ぶん嵩む。
@@ -72,7 +74,7 @@ const VERIFY_NAME: FrameVerify[] = ['unknown', 'same', 'changed']
 export function encodeFrames(frames: StoredFrame[]): string {
   return JSON.stringify(frames.map((f) => [
     f.mediaTime, f.frameIndex, f.captured ? 1 : 0, VERIFY_CODE[f.verified ?? 'unknown'], f.misaligned ? 1 : 0,
-    f.presentedFrames ?? -1, f.animeGapMissing ?? -1
+    f.presentedFrames ?? -1, f.animeGapMissing ?? -1, ...(f.afterSeek ? [1] : [])
   ]))
 }
 
@@ -207,6 +209,7 @@ export function decodeFrames(data: string): StoredFrame[] | null {
     out.push({
       mediaTime, frameIndex, captured: captured === 1, verified,
       ...(misaligned ? { misaligned } : {}),
+      ...(item[7] === 1 ? { afterSeek: true } : {}),
       ...(presentedFrames == null ? {} : { presentedFrames }),
       ...(animeGapMissing == null ? {} : { animeGapMissing })
     })

@@ -34,8 +34,27 @@ let stepStartedFrom = null
 // 常時 rVFC ループ: lastFrameTime の追従と、再生中のフレーム間隔の実測を兼ねる
 let frameTrackId = null
 let frameTrackVideo = null
+// 番号を毎回添える。シーク直後の通知が落ちても次の通知で境界が分かる。
+let frameSeekId = 0
+let pendingFrameSeek = null
+function onFrameSeeking(event) {
+  pendingFrameSeek = { from: confirmedFrameTime, to: event.currentTarget.currentTime }
+}
+
+// seeking の後に、直前の絵の rVFC が遅れて届くことがある。
+// シーク先に近いコマを受け取るまで、直前の区間の番号を使う。
+function advanceFrameSeek(mediaTime) {
+  if (!pendingFrameSeek) return
+  const { from, to } = pendingFrameSeek
+  if (from != null && Math.abs(mediaTime - to) > (measuredFrameDur ?? 0.05) &&
+      Math.abs(mediaTime - from) < Math.abs(mediaTime - to)) return
+  pendingFrameSeek = null
+  frameSeekId++
+}
 let frameDiffs = []
 function stopFrameTracker() {
+  pendingFrameSeek = null
+  frameTrackVideo?.removeEventListener('seeking', onFrameSeeking)
   if (frameTrackVideo && frameTrackId !== null) {
     try { frameTrackVideo.cancelVideoFrameCallback(frameTrackId) } catch {}
     // 録画中にここで止まる＝その瞬間からコマ通知が途切れる。黙って穴を開けると、
@@ -67,11 +86,13 @@ function startFrameTracker(video) {
   if (frameTrackVideo === video) return
   stopFrameTracker()
   frameTrackVideo = video
+  video.addEventListener('seeking', onFrameSeeking)
   let prev = null
   const onFrame = (now, meta) => {
     if (frameTrackVideo !== video || !document.contains(video)) { stopFrameTracker(); return }
     // 次の rVFC を最初に登録する。後ろの通知処理でわずかに時間がかかっても次の合成フレームを逃さない。
     frameTrackId = video.requestVideoFrameCallback(onFrame)
+    advanceFrameSeek(meta.mediaTime)
     lastFrameTime = meta.mediaTime
     lastFrameTimeEstimated = false
     confirmedFrameTime = meta.mediaTime
@@ -208,7 +229,7 @@ function postFrameMsg(msg) {
 function reportFrame(now, meta, video) {
   if (!reportingFrames || !port) return
   const display = Number.isFinite(meta.expectedDisplayTime) ? meta.expectedDisplayTime : now
-  const msg = { type: 'frame', mediaTime: meta.mediaTime, displayAt: epochBase + display }
+  const msg = { type: 'frame', seekId: frameSeekId, mediaTime: meta.mediaTime, displayAt: epochBase + display }
   if (Number.isFinite(meta.presentedFrames)) msg.presentedFrames = meta.presentedFrames
   // 表示予定の時刻（expectedDisplayTime）は 60Hz の画面で書き換えの刻みと合わなかった。どの時刻が
   // 実際に画面へ出た時刻に近いかを比べるため、合成へ回した時刻とコールバックの時刻も送る（診断用）。

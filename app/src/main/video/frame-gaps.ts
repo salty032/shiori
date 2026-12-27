@@ -25,6 +25,7 @@ export interface FrameGap {
 /** frameGaps の入力。コマ表（StoredFrame）と録画直後の突き合わせ結果の両方が満たす形。 */
 export interface GapSample {
   mediaTime: number
+  afterSeek?: boolean
   presentedFrames?: number | null
 }
 
@@ -57,6 +58,7 @@ export function frameGaps(samples: readonly GapSample[]): FrameGap[] {
   if (!(median > 0)) return []
   const gaps: FrameGap[] = []
   for (let i = 0; i < diffs.length; i++) {
+    if (samples[i + 1].afterSeek || diffs[i] < 0) continue
     const estimated = Math.round(diffs[i] / median) - 1
     const from = samples[i].presentedFrames
     const to = samples[i + 1].presentedFrames

@@ -43,7 +43,7 @@ export type ExtensionMessage =
   // thumb はそのコマの絵（32x32 の白黒を base64 にしたもの）。録画の画像と絵で照合して、どの画像が
   // このコマかを決める（frame-thumbs.ts）。DRM の動画など絵が読めないときは null。
   | {
-    type: 'frame'; mediaTime: number; displayAt: number; presentedFrames: number | null
+    type: 'frame'; seekId?: number; mediaTime: number; displayAt: number; presentedFrames: number | null
     presentedAt: number | null; calledAt: number | null; thumb: string | null
   }
   // 録画中にコマ通知が途切れたことの知らせ（値は持たない）。配信ページ側の rVFC ループは
@@ -232,7 +232,11 @@ export function parseExtensionMessage(raw: string): ExtensionMessage | null {
       /^[A-Za-z0-9+/]+=*$/.test(msg.thumb) ? msg.thumb : null
     return mediaTime == null || displayAt == null
       ? null
-      : { type: 'frame', mediaTime, displayAt, presentedFrames, presentedAt, calledAt, thumb }
+      : {
+          type: 'frame', mediaTime, displayAt, presentedFrames, presentedAt, calledAt, thumb,
+          ...(typeof msg.seekId === 'number' && Number.isSafeInteger(msg.seekId) && msg.seekId >= 0
+            ? { seekId: msg.seekId } : {})
+        }
   }
   if (msg.type !== 'timecode') return null
 
