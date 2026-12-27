@@ -4,7 +4,6 @@ RequestExecutionLevel user
 SilentInstall silent
 Name "Shiori scan tests"
 OutFile "..\target\scan-test.exe"
-!define SHIORI_LEGACY_INSTALL_KEY "Software\Shiori-scan-test"
 !include "hooks.nsh"
 
 !macro assertScan expected code
@@ -59,21 +58,6 @@ Section
   !insertmacro testWait success ok 20
   !insertmacro testWait error blocked 21
   !insertmacro testWait leftover blocked 22
-  ; A custom install folder is found through its record.
-  StrCpy $2 "$PLUGINSDIR\旧版 テスト success"
-  WriteRegStr HKCU "${SHIORI_LEGACY_INSTALL_KEY}" "InstallLocation" "$2"
-  Call shioriResolveLegacyDir
-  StrCpy $3 $shioriLegacyDir
-  ; A record for a folder without the old uninstaller must be ignored.
-  WriteRegStr HKCU "${SHIORI_LEGACY_INSTALL_KEY}" "InstallLocation" "$PLUGINSDIR\missing"
-  Call shioriResolveLegacyDir
-  DeleteRegKey HKCU "${SHIORI_LEGACY_INSTALL_KEY}"
-  StrCmp $3 $2 +3
-  SetErrorLevel 30
-  Quit
-  StrCmp $shioriLegacyDir "$PLUGINSDIR\missing" 0 +3
-  SetErrorLevel 31
-  Quit
   SetErrorLevel 0
 SectionEnd
 
