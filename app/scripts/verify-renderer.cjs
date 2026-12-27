@@ -216,6 +216,33 @@ async function checkFrameStepping(evaluate, until, click, mouseClick) {
   await evaluate(key('window', 'Escape'))
   await new Promise((resolve) => setTimeout(resolve, 180))
 
+  // 番号のコマが使っていない絵で止まってから、1 コマ進めて戻る。戻ったら、使っている方の絵が出る。
+  // 1 コマにつき絵が 2 枚ある録画に見立て、表は偶数枚目だけを使う（番号 3 は 6 枚目。7 枚目で止める）。
+  // 表は止めた後に渡す（先に渡すと、止める前に作った正しい絵が残っていて確かめられない）。
+  await evaluate(`void (() => {
+    const original = window.api.getClipFrames
+    const pts = Array.from({ length: 12 }, (_, k) => (2 * k) / 24)
+    window.api.getClipFrames = () => new Promise((resolve) => {
+      window.releaseSmokeFrames = () => {
+        window.api.getClipFrames = original
+        resolve({ pts, dur: pts.map(() => 1 / 24), sourceBased: true, quality: pts.map(() => 0), gaps: [] })
+      }
+    })
+  })()`)
+  await evaluate(`document.querySelector('[data-img-id="1"]').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`)
+  await until(`document.querySelectorAll('video').length === 2 && Boolean(window.releaseSmokeFrames)`)
+  await until(`${video}.readyState >= 2`)
+  await evaluate(`void (${video}.pause(), ${video}.currentTime = 7.5 / 24)`)
+  await until(`!${video}.seeking`)
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  await evaluate(`window.releaseSmokeFrames()`)
+  await new Promise((resolve) => setTimeout(resolve, 300))
+  expectFrames('viewer . from an unused picture', await pressVisible(key('window', '.'), 1, levels), [8])
+  expectFrames('viewer , back to the used picture', await pressVisible(key('window', ','), 1, levels), [6])
+  await expectSettled('viewer , back settled', 6)
+  await evaluate(key('window', 'Escape'))
+  await new Promise((resolve) => setTimeout(resolve, 180))
+
   // 閉じた Escape で選択も外れるので、選び直して詳細パネルのボタンから開く。選択は本物のマウス操作でしか動かない。
   await mouseClick('[data-img-id="1"]')
   await until(`[...document.querySelectorAll('button')].some(b => b.textContent.trim() === '動画を編集')`)

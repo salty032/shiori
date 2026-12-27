@@ -66,7 +66,8 @@ export class FramePrefetcher {
 
   /**
    * すでに画面に映っている <video> の絵をそのままキャッシュへ取り込む（シーク不要）。
-   * 一時停止したコマやシーク直後のコマを覚えておくと、1 コマ進んで戻る操作が即座に当たる。
+   * コマ送りで着いた絵を覚えておくと、1 コマ進んで戻る操作が即座に当たる。
+   * 渡してよいのは row の絵のシーク先に居るときだけ（VideoPlayer.tsx の seedLanded）。
    */
   seed(row: number, video: HTMLVideoElement): void {
     if (this.disposed || this.bitmaps.has(row) || this.inFlight.has(row)) return

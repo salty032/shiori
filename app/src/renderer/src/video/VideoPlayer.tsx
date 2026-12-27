@@ -8,6 +8,7 @@ import { useFramePosition } from './useFramePosition'
 import { useFramePlay } from './useFramePlay'
 import { FramePrefetcher, drawFrameOverlay, frameCacheBudget, rowsAround, syncFrameOverlayGeometry } from './framePrefetch'
 import { frameSeekSec } from './frameStep'
+import { FRAME_EPS } from './frameTable'
 import { watchVideoFrames } from './videoFrameCallback'
 import { font, radius, weight } from '../styles'
 import type { ClipFrames } from '../../../shared/api.video'
@@ -196,11 +197,19 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
     const v = videoRef.current
     const frames = framesRef.current
     if (!v || !v.paused || v.seeking || !frames || frames.pts.length === 0) return
-    const row = currentFrameIdx()
-    const pre = ensurePrefetcher()
-    if (!pre) return
-    pre.seed(row, v)
-    warmAround(row, dir)
+    // **いま映っている絵は覚えない。** 止めた位置の絵は、その番号のコマが使っている絵とは限らない（seedLanded）。
+    warmAround(currentFrameIdx(), dir)
+  }
+
+  // シークで着いた絵を row の絵として覚える。**row の絵のシーク先ちょうどに居るときだけ。**
+  // 録画ファイルには素材 1 コマにつき絵が複数あり、使っていない方は次のコマの絵のことがある
+  // （useFramePosition の snapToShownFrame）。それを覚えると、進めて戻ったときに番号と違う絵が出る。
+  function seedLanded(row: number, v: HTMLVideoElement): void {
+    const frames = framesRef.current
+    if (!frames || frames.pts.length === 0) return
+    const limit = isFinite(v.duration) ? v.duration : Number.MAX_SAFE_INTEGER
+    if (Math.abs(v.currentTime - frameSeekSec(frames, row, stepSecRef.current, limit)) >= FRAME_EPS) return
+    ensurePrefetcher()?.seed(row, v)
   }
 
   function flushPendingSync(applyTarget: boolean): void {
@@ -380,7 +389,7 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
       const landedRow = activeSeekRowRef.current ?? currentFrameIdx()
       activeSeekRowRef.current = null
       const pre = ensurePrefetcher()
-      pre?.seed(landedRow, v)
+      seedLanded(landedRow, v)
       const pendingMiss = pendingMissSeekRef.current
       if (pendingMiss) {
         pendingMissSeekRef.current = null
