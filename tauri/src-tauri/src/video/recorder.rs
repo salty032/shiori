@@ -1013,7 +1013,7 @@ impl VideoRecorder {
 }
 
 /// A crashed save must reach the user the same way as a failed one: nothing was saved either way.
-fn finalize_outcome<T, E: std::fmt::Display>(
+pub(super) fn finalize_outcome<T, E: std::fmt::Display>(
     task: Result<Result<T, String>, E>,
 ) -> Result<T, String> {
     task.unwrap_or_else(|err| Err(format!("finalize task failed: {err}")))

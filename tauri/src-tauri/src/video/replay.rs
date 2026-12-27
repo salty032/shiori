@@ -23,7 +23,7 @@ use crate::video::ffmpeg::{
 use crate::video::frames::{
     count_frame_table, fit_source_period_ms, match_frames, video_bitrate_for, SourceFrame,
 };
-use crate::video::recorder::{resolve_video_output_size, verify_clip_frames};
+use crate::video::recorder::{finalize_outcome, resolve_video_output_size, verify_clip_frames};
 use crate::win32::display::{
     display_at_point, enumerate_displays, find_browser_window_at_video, DipRect, PhysicalRect,
 };
@@ -1531,8 +1531,8 @@ impl ReplayManager {
         })
         .await;
 
-        match save_res {
-            Ok(Ok(clip)) => {
+        match finalize_outcome(save_res) {
+            Ok(clip) => {
                 let _ = app.emit(
                     "shiori://capture",
                     CaptureDoneEvent {
@@ -1596,7 +1596,7 @@ impl ReplayManager {
                     );
                 }
             }
-            Ok(Err(err)) => {
+            Err(err) => {
                 log_error(&format!("[replay] save failed: {err}"));
                 bridge.send_watching_notice(
                     &app,
@@ -1607,9 +1607,6 @@ impl ReplayManager {
                     },
                     false,
                 );
-            }
-            Err(err) => {
-                log_error(&format!("[replay] save task failed: {err}"));
             }
         }
     }
