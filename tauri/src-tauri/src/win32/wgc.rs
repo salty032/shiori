@@ -388,6 +388,32 @@ fn resolve_wgc_monitor(
     Ok((primary, false))
 }
 
+/// windows-capture refuses to start when a custom interval is requested on a Windows without
+/// that setting (before build 26100), so leave the interval to Windows there. The border setting
+/// must not get the same treatment: its default draws a border around the browser on screen.
+#[cfg(windows)]
+fn capture_interval(supported: bool) -> windows_capture::settings::MinimumUpdateIntervalSettings {
+    use windows_capture::settings::MinimumUpdateIntervalSettings;
+    if supported {
+        MinimumUpdateIntervalSettings::Custom(MIN_CAPTURE_INTERVAL)
+    } else {
+        MinimumUpdateIntervalSettings::Default
+    }
+}
+
+#[cfg(windows)]
+fn supported_capture_interval() -> windows_capture::settings::MinimumUpdateIntervalSettings {
+    use windows_capture::graphics_capture_api::GraphicsCaptureApi;
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    capture_interval(*SUPPORTED.get_or_init(|| {
+        let supported = GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false);
+        if !supported {
+            log_warn("[wgc] this Windows has no capture update interval setting; using its default");
+        }
+        supported
+    }))
+}
+
 /// Captures a single frame of a monitor via Windows Graphics Capture (WGC).
 /// Refuses to guess among multiple monitors if `device_name` does not match (matching `capture.ts:361`).
 #[cfg(windows)]
@@ -634,7 +660,7 @@ pub fn run_wgc_recording(
     use windows_capture::graphics_capture_api::InternalCaptureControl;
     use windows_capture::settings::{
         ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
-        MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+        SecondaryWindowSettings, Settings,
     };
     use windows_capture::window::Window;
 
@@ -932,7 +958,7 @@ pub fn run_wgc_recording(
         CursorCaptureSettings::WithoutCursor,
         DrawBorderSettings::WithoutBorder,
         SecondaryWindowSettings::Default,
-        MinimumUpdateIntervalSettings::Custom(MIN_CAPTURE_INTERVAL),
+        supported_capture_interval(),
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
         make_flags(Some(wt)),
@@ -1205,7 +1231,7 @@ pub fn start_wgc_replay_stream(
     use windows_capture::graphics_capture_api::InternalCaptureControl;
     use windows_capture::settings::{
         ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
-        MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+        SecondaryWindowSettings, Settings,
     };
     use windows_capture::window::Window;
 
@@ -1419,7 +1445,7 @@ pub fn start_wgc_replay_stream(
         CursorCaptureSettings::WithoutCursor,
         DrawBorderSettings::WithoutBorder,
         SecondaryWindowSettings::Default,
-        MinimumUpdateIntervalSettings::Custom(MIN_CAPTURE_INTERVAL),
+        supported_capture_interval(),
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
         make_flags(Some(wt)),
@@ -1533,6 +1559,13 @@ pub fn start_wgc_replay_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_interval_is_left_to_windows_when_unsupported() {
+        use windows_capture::settings::MinimumUpdateIntervalSettings as I;
+        assert_eq!(capture_interval(false), I::Default);
+        assert_eq!(capture_interval(true), I::Custom(MIN_CAPTURE_INTERVAL));
+    }
 
     #[test]
     fn ebml_vint_encodes_1_to_4_bytes() {
