@@ -69,6 +69,12 @@ mod tests {
     }
 }
 
+/// Whether the user still has to be asked before exporting: nothing would be left to write, or
+/// more originals are missing than the number the user agreed to leave out (0 = never asked).
+pub(crate) fn must_ask_about_missing(missing: usize, exportable: usize, agreed_missing: u32) -> bool {
+    missing > 0 && (exportable == 0 || missing > agreed_missing as usize)
+}
+
 /// Exports selected images/videos to a user-chosen folder, with pre-flight missing-file check,
 /// optional H.264 MP4 transcoding (`libopenh264`, skipping clips already encoded in H.264),
 /// live progress/cancel, and all-or-nothing rollback on write failure.
@@ -83,7 +89,7 @@ pub fn run_export_images(
     task: &ExclusiveTask,
     owner_hwnd: Option<isize>,
     image_ids: Vec<i64>,
-    skip_missing: bool,
+    agreed_missing: u32,
 ) -> ExportImagesResult {
     let canceled_empty = || ExportImagesResult {
         canceled: true,
@@ -111,7 +117,7 @@ pub fn run_export_images(
     let allowed_bases = db.paths.allowed_media_bases(&settings);
 
     let mut ready: Vec<(ImageRow, PathBuf)> = Vec::new();
-    let mut missing: i32 = 0;
+    let mut missing: usize = 0;
     for id in ids {
         let img = db.get_image(id).ok().flatten();
         let src = img
@@ -127,11 +133,11 @@ pub fn run_export_images(
         }
     }
 
-    if missing > 0 && (ready.is_empty() || !skip_missing) {
+    if must_ask_about_missing(missing, ready.len(), agreed_missing) {
         return ExportImagesResult {
             canceled: false,
             count: None,
-            missing: Some(missing),
+            missing: Some(missing as i32),
             exportable: Some(ready.len() as i32),
             write_failed: None,
             truncated: None,

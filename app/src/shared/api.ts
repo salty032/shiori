@@ -41,8 +41,9 @@ export interface ShioriApi {
   listAllImages: (query: ImageQuery) => Promise<ImageRow[]>
   listSites: () => Promise<string[]>
   listAllTags: (includeAi?: boolean) => Promise<TagWithCount[]>
-  // skipMissing: 元ファイルの無い画像を除いて書き出す（missing が返ったあと、画面で利用者が選んだとき）。
-  exportImages: (imageIds: number[], options?: { skipMissing?: boolean }) => Promise<ExportImagesResult>
+  // agreedMissing: 元ファイルの無い画像を除いて書き出すと利用者が了承した数（missing で返った数）。
+  // その後さらに無くなっていたら、書かずに新しい数でまた missing を返す。
+  exportImages: (imageIds: number[], options?: { agreedMissing?: number }) => Promise<ExportImagesResult>
   // 進行中の imagesExport を中断する（数百枚規模のコピーが分単位になりうるため）。
   // count が届いている exportImages の戻り値と canceled: true の組み合わせで
   // 「途中まで書き出し済み」を判別する（フォルダ選択自体のキャンセルは count なし）。

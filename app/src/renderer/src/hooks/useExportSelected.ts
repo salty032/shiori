@@ -7,7 +7,8 @@
 // 形式を渡さない——main が書き出しの直前に設定を読む。
 //
 // **書き出しを途中で欠けさせない**（ipc-images.ts）。元ファイルの無い画像があれば何も書かずに
-// 戻ってくるので、残りを書き出すかここで聞く。書き出し先に保存できなければ、書いた分も消えて戻る。
+// 戻ってくるので、残りを書き出すかここで聞く。聞いている間にさらに無くなったら、新しい枚数で聞き直す。
+// 書き出し先に保存できなければ、書いた分も消えて戻る。
 import type { ShowToast } from './useToast'
 import type { ConfirmDialogState } from './useConfirmActions'
 import { useExportStore } from '../stores/exportStore'
@@ -21,7 +22,7 @@ export interface UseExportSelectedOptions {
 }
 
 export function useExportSelected({ getDefaultIds, showToast, setConfirmDialog }: UseExportSelectedOptions) {
-  async function run(ids: number[], skipMissing: boolean): Promise<void> {
+  async function run(ids: number[], agreedMissing: number): Promise<void> {
     // export:progress チャンネル・中止ボタンは images/share の1系統しかないため、共有書き出しが
     // 進行中に選択エクスポートを始めると進捗・中止が混線する（B-6）。片方が完了するまで待たせる。
     if (useExportStore.getState().exportKind !== null) {
@@ -30,7 +31,7 @@ export function useExportSelected({ getDefaultIds, showToast, setConfirmDialog }
     }
     useExportStore.getState().startExport('images')
     try {
-      const result = await window.api.exportImages(ids, skipMissing ? { skipMissing: true } : undefined)
+      const result = await window.api.exportImages(ids, agreedMissing ? { agreedMissing } : undefined)
       if (result.canceled) {
         // count がある = 中止ボタンでの途中キャンセル。ない = フォルダ選択自体のキャンセル（無言）。
         if (result.count != null) showToast(tp('toast.exportStopped', result.count), 'warning')
@@ -42,7 +43,7 @@ export function useExportSelected({ getDefaultIds, showToast, setConfirmDialog }
             title: t('action.export'),
             message: t('dialog.exportMissing.message', { missing: String(result.missing), rest: String(result.exportable) }),
             confirmLabel: t('dialog.exportMissing.proceed'),
-            onConfirm: () => { void run(ids, true) },
+            onConfirm: () => { void run(ids, result.missing) },
           })
         }
       } else if ('writeFailed' in result) {
@@ -73,6 +74,6 @@ export function useExportSelected({ getDefaultIds, showToast, setConfirmDialog }
       showToast(t('toast.exportNothingSelected'), 'warning')
       return
     }
-    await run(ids, false)
+    await run(ids, 0)
   }
 }

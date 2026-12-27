@@ -3,7 +3,7 @@ import { useVirtualizer } from '@tanstack/react-virtual'
 import { buildTimeline, computeGridLayout, createSoftScroller, revealSoftly } from './utils'
 import { s, color, space, THUMB_CHROME } from './styles'
 import SettingsModal from './components/SettingsModal'
-import ConfirmDialog from './components/ConfirmDialog'
+import ConfirmDialogSlot from './components/ConfirmDialogSlot'
 import WhatsNewModal from './components/WhatsNewModal'
 import type { ReleaseNoteEntry } from '../../shared/releaseNotes'
 import SetupGuideModal from './components/SetupGuideModal'
@@ -832,12 +832,7 @@ export default function App({ firstRun = true }: { firstRun?: boolean }) {
         />
       )}
 
-      {confirmDialog && (
-        <ConfirmDialog
-          {...confirmDialog}
-          onClose={() => setConfirmDialog(null)}
-        />
-      )}
+      <ConfirmDialogSlot dialog={confirmDialog} setDialog={setConfirmDialog} />
 
       {whatsNew && (
         <WhatsNewModal entries={whatsNew} onClose={() => setWhatsNew(null)} />

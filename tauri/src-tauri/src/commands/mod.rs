@@ -657,7 +657,7 @@ pub async fn export_images(
     app: AppHandle,
     state: State<'_, AppState>,
     image_ids: Vec<JsInt>,
-    skip_missing: bool,
+    agreed_missing: u32,
 ) -> Result<ExportImagesResult, String> {
     let db = state.db.clone();
     let settings = state.settings.clone();
@@ -667,7 +667,7 @@ pub async fn export_images(
     let hwnd = main_window_hwnd(&app);
     let ids: Vec<i64> = image_ids.into_iter().map(|v| v.0).collect();
     tauri::async_runtime::spawn_blocking(move || {
-        run_export_images(&app, &db, &settings, &ffmpeg, &busy, &task, hwnd, ids, skip_missing)
+        run_export_images(&app, &db, &settings, &ffmpeg, &busy, &task, hwnd, ids, agreed_missing)
     })
     .await
     .map_err(|e| format!("Export task failed: {e}"))

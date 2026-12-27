@@ -102,7 +102,7 @@ describe('images:export', () => {
   it('全部の元ファイルが無ければ、除いて書き出す指示があっても何も書かない', async () => {
     addImage(1, false)
 
-    expect(await exportImages([1], { skipMissing: true })).toEqual({ canceled: false, missing: 1, exportable: 0 })
+    expect(await exportImages([1], { agreedMissing: 1 })).toEqual({ canceled: false, missing: 1, exportable: 0 })
     expect(openDialogMock).not.toHaveBeenCalled()
   })
 
@@ -111,9 +111,19 @@ describe('images:export', () => {
     addImage(2, false)
     addImage(3, true)
 
-    const result = await exportImages([1, 2, 3], { skipMissing: true })
+    const result = await exportImages([1, 2, 3], { agreedMissing: 1 })
     expect(result).toMatchObject({ canceled: false, count: 2 })
     expect(copyFileMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('了承した数より多く無くなっていたら、書かずに新しい数を返す', async () => {
+    addImage(1, true)
+    addImage(2, false)
+    addImage(3, false)
+
+    expect(await exportImages([1, 2, 3], { agreedMissing: 1 })).toEqual({ canceled: false, missing: 2, exportable: 1 })
+    expect(openDialogMock).not.toHaveBeenCalled()
+    expect(copyFileMock).not.toHaveBeenCalled()
   })
 
   it('書き出し先に保存できなければ、それまでに書いた分を消して何も書き出していないと返す', async () => {

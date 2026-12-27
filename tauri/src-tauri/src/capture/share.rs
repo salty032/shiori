@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{AppHandle, Emitter};
 
+use crate::capture::export::must_ask_about_missing;
 use crate::capture::thumb::{extract_video_thumb, thumb_path_for};
 use crate::db::tags::normalize_new_tag_name;
 use crate::db::timesheet::sanitize_timesheet_json_max_frame;
@@ -577,12 +578,6 @@ fn find_missing_originals(
 
 /// Exports the entire library as a portable `shiori_export_<date>/` bundle (`images/`, `frames/`,
 /// `metadata.jsonl`). Direct port of `CH.shareExport` in `app/src/main/ipc/ipc-share.ts`.
-/// Whether the user still has to be asked before exporting: nothing would be left to write, or
-/// more originals are missing than the number the user agreed to leave out (0 = never asked).
-fn must_ask_about_missing(missing: usize, exportable: usize, agreed_missing: u32) -> bool {
-    missing > 0 && (exportable == 0 || missing > agreed_missing as usize)
-}
-
 pub fn run_share_export(
     app: &AppHandle,
     db: &ShioriDb,

@@ -139,7 +139,8 @@ export function registerImageHandlers(): void {
   handleTrusted(CH.imagesListAllTags, (_event, includeAi: unknown) => listAllTags(includeAi === true))
 
   handleTrusted(CH.imagesExport, async (_event, imageIds: number[], options?: unknown): Promise<ExportImagesResult> => {
-    const skipMissing = typeof options === 'object' && options !== null && (options as { skipMissing?: unknown }).skipMissing === true
+    const agreed = typeof options === 'object' && options !== null ? (options as { agreedMissing?: unknown }).agreedMissing : 0
+    const agreedMissing = typeof agreed === 'number' ? agreed : 0
     // renderer 側（exportStore の exportKind ガード）だけだと、拡張機能の別ウィンドウや
     // 復旧不能な状態からの二重呼び出しを防げない。「やめて」がモジュール単一なので、
     // 並行実行されると片方の中止操作がもう片方も止め、進捗表示も混線する（R-5）。
@@ -163,7 +164,8 @@ export function registerImageHandlers(): void {
         }
         ready.push({ image, src })
       }
-      if (missing > 0 && (ready.length === 0 || !skipMissing)) {
+      // 了承された数より増えていたら、黙って減らさずに聞き直す。
+      if (missing > 0 && (ready.length === 0 || missing > agreedMissing)) {
         return { canceled: false, missing, exportable: ready.length }
       }
 

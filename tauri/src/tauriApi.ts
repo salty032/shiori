@@ -332,9 +332,9 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
     // ── M4: 動画編集・書き出し・ライブラリ共有・取り込み・クリップボード・保存先変更 ──
     exportImages: async (
       imageIds: number[],
-      options?: { skipMissing?: boolean },
+      options?: { agreedMissing?: number },
     ): Promise<ExportImagesResult> => {
-      const res = await commands.exportImages(imageIds, options?.skipMissing === true)
+      const res = await commands.exportImages(imageIds, options?.agreedMissing ?? 0)
       if (res.canceled) {
         return res.count !== undefined ? { canceled: true, count: res.count } : { canceled: true }
       }
