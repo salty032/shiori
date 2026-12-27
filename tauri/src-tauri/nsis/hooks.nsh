@@ -1,6 +1,6 @@
 ; Port of app/build/installer.nsh (v1.9.2/v1.9.3 safety guard) + Electron v1.9.x -> Tauri v2 migration:
 ; 1. Stops an upgrade before copying/replacing files if captures or recordings exist inside $INSTDIR
-;    or inside a legacy Electron v1.9.x install dir (%LOCALAPPDATA%\Programs\Shiori).
+;    or inside a legacy Electron v1.9.x install dir (the recorded one, or %LOCALAPPDATA%\Programs\Shiori).
 ; 2. When safe (no user media in legacy dir), silently uninstalls legacy Electron v1.9.x BEFORE Tauri
 ;    writes its own files and shortcuts so upgraders never end up with duplicate "Shiori" apps, and
 ;    preserves the user's Windows login auto-start setting if it was enabled.
@@ -14,7 +14,9 @@ LangString SHIORI_UNSAFE_UPDATE 1041 "以前のインストール先の安全確
 
 !ifndef BUILD_UNINSTALLER
 !include "FileFunc.nsh"
-!define SHIORI_LEGACY_UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\fc11dcfd-5d64-5cbf-b27c-f2b7456b5e1f"
+; electron-builder stores InstallLocation here, not under the Uninstall key.
+; test-scan.nsi overrides the key so it never touches a real installation.
+!define /ifndef SHIORI_LEGACY_INSTALL_KEY "Software\fc11dcfd-5d64-5cbf-b27c-f2b7456b5e1f"
 !define SHIORI_RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 
 Var shioriScanBase
@@ -28,13 +30,12 @@ Page custom shioriPreReinstallCheck
 Function shioriResolveLegacyDir
   StrCpy $shioriLegacyDir ""
   ClearErrors
-  ReadRegStr $shioriLegacyDir HKCU "${SHIORI_LEGACY_UNINSTALL_KEY}" "InstallLocation"
-  IfErrors 0 checkLegacyExists
+  ReadRegStr $shioriLegacyDir HKCU "${SHIORI_LEGACY_INSTALL_KEY}" "InstallLocation"
   ClearErrors
-  StrCpy $shioriLegacyDir ""
-checkLegacyExists:
   StrCmp $shioriLegacyDir "" checkFallbackDir
-  Goto doneLegacyResolve
+  ; The record can outlive a manually deleted folder. shioriFindMedia reports a
+  ; missing folder as unsafe, so trusting a stale record would block every update.
+  IfFileExists "$shioriLegacyDir\Uninstall Shiori.exe" doneLegacyResolve
 checkFallbackDir:
   IfFileExists "$LOCALAPPDATA\Programs\Shiori\Uninstall Shiori.exe" 0 clearLegacyDir
   StrCpy $shioriLegacyDir "$LOCALAPPDATA\Programs\Shiori"
