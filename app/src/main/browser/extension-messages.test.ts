@@ -156,6 +156,42 @@ it('シーク後のコマ通知が1件落ちても再生区間の番号が中継
   ])
 })
 
+it('動画のないページでは前面でも作品名や URL を送らず、消えた動画の撮影対象だけ解除する', () => {
+  const run = new Function(`
+    const sent = [], port = { postMessage: msg => sent.push(msg) }
+    const document = { hidden: false, hasFocus: () => true }
+    const window = { location: { href: 'https://example.com/private' } }
+    const chrome = { runtime: { getManifest: () => ({ version: '2.0.0' }) } }
+    let video = null, lastPayloadKey = '', titles = 0
+    const getVideo = () => video
+    const detectVideoCaptureTarget = () => ({ video, currentTime: video?.currentTime ?? null })
+    const observeVideo = () => {}
+    const getPageTitleCached = () => { titles++; return 'Page title' }
+    const MAX_URL_LENGTH = 500, MAX_TITLE_LENGTH = 200, measuredFrameDur = null
+    const requestAnimationFrame = cb => cb()
+    function postTimecode(msg) { lastPayloadKey = 'sent'; sent.push(msg) }
+    ${extractFunction(contentJs, 'buildPayload')}
+    ${contentJs.slice(contentJs.indexOf('function sendTimecode('), contentJs.indexOf('function scheduleReconnect('))}
+    sendTimecode({ force: true })
+    sendTimecodeNow('still', false)
+    sendTimecodeNow('record', true)
+    sendTimecodeNow()
+    const empty = { sent: sent.slice(), titles }
+    video = { currentTime: 2, paused: true }
+    sendTimecodeNow('video', true)
+    video = null
+    sendTimecode()
+    sendTimecode()
+    return { empty, sent }
+  `)
+  const result = run()
+  expect(result.empty).toEqual({ sent: [], titles: 0 })
+  expect(result.sent).toEqual([
+    expect.objectContaining({ type: 'timecode', requestId: 'video', currentTime: 2 }),
+    { type: 'tab-hidden' },
+  ])
+})
+
 it('スクショの終了後もリプレイのコマ通知を続ける', () => {
   const listener = contentJs.slice(contentJs.indexOf('port.onMessage.addListener'), contentJs.indexOf('port.onDisconnect.addListener'))
   const receive = new Function('normalizePortMessage', `
@@ -201,20 +237,21 @@ it('SW 再起動で port が切れたらコマ通知を止め、拡張再読み�
     const stopFrameReporting = () => { reportingFrames = false }
     const stopFrameTracker = () => {}
     const hideArmingOverlay = () => {}
-    const restorePlayerUI = () => {}
+    let restored = 0
+    const restorePlayerUI = () => { restored++ }
     const extensionReloaded = () => reloaded
     const scheduleReconnect = () => { scheduled++ }
     ${extractFunction(contentJs, 'retireOldScripts')}
     port = { onDisconnect: { addListener(cb) { onDisconnect = cb } } }
     ${onDisc}
     onDisconnect()
-    const afterSwRestart = { reportingFrames, consumers: frameConsumers.size, scheduled, retired }
+    const afterSwRestart = { reportingFrames, consumers: frameConsumers.size, scheduled, retired, restored }
     reloaded = true
     cleared.length = 0
     onDisconnect()
     return { afterSwRestart, afterReload: { retired, cleared } }
   `)()
-  expect(run.afterSwRestart).toEqual({ reportingFrames: false, consumers: 0, scheduled: 1, retired: false })
+  expect(run.afterSwRestart).toEqual({ reportingFrames: false, consumers: 0, scheduled: 1, retired: false, restored: 1 })
   expect(run.afterReload.retired).toBe(true)
   expect(run.afterReload.cleared).toContain(3)
 })

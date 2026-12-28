@@ -66,6 +66,9 @@ struct ReloadRequest {
 struct ExtensionStateInner {
     last_timecode: Option<CaptureTimecode>,
     last_timecode_at: Option<Instant>,
+    // An unfocused paused player can announce its version first at startup.
+    // Keep it as a fallback only until a playing or user-selected tab reports.
+    provisional_paused_target: bool,
     last_status: Option<ExtensionTimecodeEvent>,
     last_indicator_at: Option<Instant>,
     browser_window: Option<BrowserWindowRect>,
@@ -95,6 +98,7 @@ impl ExtensionStateInner {
         }
         self.last_timecode = None;
         self.last_timecode_at = None;
+        self.provisional_paused_target = false;
         self.browser_window = None;
         self.video_rect = None;
         self.last_playing = None;
@@ -104,6 +108,7 @@ impl ExtensionStateInner {
 
     fn accepts(&self, msg: &TimecodeMessage, now: Instant) -> bool {
         if msg.focused
+            || (self.provisional_paused_target && msg.playing == Some(true))
             || self.last_timecode_at.is_none_or(|t| {
                 now.saturating_duration_since(t)
                     > Duration::from_millis(FOCUSED_PREFERENCE_WINDOW_MS)
@@ -130,6 +135,11 @@ impl ExtensionStateInner {
         if !disconnected && !self.accepts(msg, now) {
             return false;
         }
+        let same_target = self.last_timecode.as_ref().is_some_and(|tc| tc.source == msg.source);
+        self.provisional_paused_target = !msg.focused
+            && msg.playing == Some(false)
+            && msg.request_id.is_none()
+            && (!same_target || self.provisional_paused_target);
         self.last_timecode = Some(CaptureTimecode {
             source: msg.source,
             title: msg.title.clone(),
@@ -435,6 +445,7 @@ impl ExtensionBridge {
 
     pub fn set_last_timecode(&self, tc: CaptureTimecode) {
         if let Ok(mut guard) = self.inner.lock() {
+            guard.provisional_paused_target = false;
             guard.last_timecode = Some(tc);
             guard.last_timecode_at = Some(Instant::now());
         }
@@ -450,6 +461,7 @@ impl ExtensionBridge {
             if !clear_missing_video_rect && msg.video_rect.is_none() {
                 return;
             }
+            guard.provisional_paused_target = false;
             guard.last_timecode = Some(CaptureTimecode {
                 source: msg.source,
                 title: msg.title.clone(),
@@ -684,6 +696,31 @@ pub(crate) mod tests {
             }
         }
         accepted
+    }
+
+    #[test]
+    fn playing_tab_wins_over_passive_paused_tab_in_either_connection_order() {
+        let now = Instant::now();
+        let mut paused = message(1);
+        paused.focused = false;
+        paused.playing = Some(false);
+        let mut playing = message(2);
+        playing.focused = false;
+        for order in [[&paused, &playing], [&playing, &paused]] {
+            let mut state = ExtensionStateInner::default();
+            for msg in order {
+                state.update_target(msg, now, false);
+            }
+            assert_eq!(state.last_timecode.as_ref().unwrap().source, playing.source);
+            assert_eq!(state.last_playing, Some(true));
+        }
+        // A user-selected paused player must still win over background playback.
+        let mut state = ExtensionStateInner::default();
+        paused.focused = true;
+        assert!(state.update_target(&paused, now, false));
+        paused.focused = false;
+        assert!(state.update_target(&paused, now, false));
+        assert!(!state.update_target(&playing, now, false));
     }
 
     #[test]

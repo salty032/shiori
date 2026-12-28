@@ -88,6 +88,15 @@ function getVideo() {
 
 function buildPayload() {
   const target = detectVideoCaptureTarget()
+  // 動画のないページでは接続確認の ping だけを残す。ページ内遷移で
+  // 動画が消えた場合は、直前の撮影位置を使い回さないよう一度だけ解除する。
+  if (!target.video) {
+    if (lastPayloadKey) {
+      lastPayloadKey = ''
+      port?.postMessage({ type: 'tab-hidden' })
+    }
+    return null
+  }
   observeVideo(target.video)
   return {
     type: 'timecode',
@@ -182,8 +191,9 @@ function observeVideo(video) {
 function sendTimecode(options = {}) {
   if (!port || document.hidden) return
   const video = getVideo()
-  if (!document.hasFocus() && (!video || video.paused)) return
-  postTimecode(buildPayload(), options)
+  if (!document.hasFocus() && video?.paused) return
+  const payload = buildPayload()
+  if (payload) postTimecode(payload, options)
 }
 
 // Electron の request-timecode に応答 — フォーカス不問
@@ -194,6 +204,7 @@ function sendTimecode(options = {}) {
 function sendTimecodeNow(requestId, immediate) {
   if (!port || document.hidden) return
   const payload = buildPayload()
+  if (!payload) return
   if (requestId != null) {
     payload.requestId = requestId
     if (immediate) {
@@ -328,11 +339,7 @@ function connectPort() {
       timecodeInterval = setInterval(sendTimecode, TIMECODE_POLL_MS)
       // 初回導入や本体更新直後に Shiori 側を前面にして動画を一時停止している場合でも、
       // 動画のある可視タブなら 1 回だけ送信して接続・バージョン確認を即座に完了させる。
-      if (!document.hidden && getVideo()) {
-        postTimecode(buildPayload(), { force: true })
-      } else {
-        sendTimecode({ force: true })
-      }
+      sendTimecodeNow()
     } else if (safeMsg.type === 'ws-disconnected') {
       // **ポートは張り直さない。** これが届く＝SW は生きているので、WS の再接続は SW の
       // バックオフに任せる。以前はここで張り直しており、SW の onConnect が待ちを最短に
@@ -395,6 +402,7 @@ function connectPort() {
     hideArmingOverlay()
     clearInterval(pingInterval)
     if (extensionReloaded()) { retireOldScripts(); return }
+    restorePlayerUI()
     scheduleReconnect()  // SW が死んだ → 同様に再接続
   })
 }

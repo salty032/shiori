@@ -94,7 +94,8 @@ describe('extension との受け渡しの経路', () => {
     // `key: 値` と、省略記法の `key,` の両方を拾う。
     const keys = (body: string): string[] =>
       [...body.matchAll(/^ {4}([A-Za-z]+)(?::|,\r?$)/gm)].map((m) => m[1])
-    const sent = keys(block(contentJs, /function buildPayload\(\)[\s\S]*?return \{/))
+    // 動画のない場合の早期 return を含めず、送信オブジェクト本体から読む。
+    const sent = keys(block(contentJs, /return \{\s*type: 'timecode',/))
     // 切り出しは `type:` の行の途中から始まるので、type だけは行頭として拾えない。
     const relayed = keys(block(backgroundJs, /type: 'timecode',\s*\n\s*currentTime,/)).concat('type')
     expect(sent.length).toBeGreaterThan(10)
