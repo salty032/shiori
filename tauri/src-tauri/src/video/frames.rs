@@ -393,10 +393,24 @@ pub fn find_clip_gaps(frames: &[StoredFrame]) -> Vec<ClipGap> {
 }
 
 pub(crate) fn confirmed_start(frames: &[StoredFrame]) -> Option<f64> {
-    let first = frames.first()?;
-    (first.frame_index == 0 && first.captured && !first.misaligned && !first.unconfirmed
+    // Leading missed rows borrow frame zero for display. Only its actual owner
+    // identifies the first picture, and a later file frame cannot stand in for it.
+    let mut owners = frames.iter().take_while(|f| f.frame_index == 0).filter(|f| f.captured);
+    let first = owners.next()?;
+    (owners.next().is_none() && !first.misaligned && !first.unconfirmed
         && first.media_time.is_finite() && first.media_time >= 0.0)
         .then_some(first.media_time)
+}
+
+#[test]
+fn confirmed_start_skips_only_placeholders_for_the_same_recorded_picture() {
+    let mut rows = decode_frames("[[2.544,0,0,2,0,62,-1],[2.586,0,1,0,0,63,-1]]").unwrap();
+    assert_eq!(confirmed_start(&rows), Some(2.586));
+    rows[1].frame_index = 1;
+    assert_eq!(confirmed_start(&rows), None);
+    rows[1].frame_index = 0;
+    rows[0].captured = true;
+    assert_eq!(confirmed_start(&rows), None);
 }
 
 pub fn count_frame_table(frames: &[StoredFrame]) -> FrameCounts {
