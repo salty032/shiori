@@ -55,5 +55,6 @@ describe('開始・終了の範囲', () => {
     expect(inRowWithin(-1, 4)).toBe(0)
     expect(outRowWithin(1, 3, pts.length)).toBe(4)
     expect(outRowWithin(99, 3, pts.length)).toBe(pts.length - 1)
+    expect(outRowWithin(0, 0, 1)).toBe(0)
   })
 })

@@ -41,5 +41,6 @@ export function inRowWithin(row: number, outRow: number): number {
 }
 
 export function outRowWithin(row: number, inRow: number, total: number): number {
-  return Math.max(inRow + 1, Math.min(row, total - 1))
+  if (total <= 0) return 0
+  return Math.min(total - 1, Math.max(inRow + 1, Math.min(row, total - 1)))
 }

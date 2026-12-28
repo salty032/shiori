@@ -1,7 +1,7 @@
-import { useState, useEffect, useLayoutEffect, useRef, useImperativeHandle, forwardRef, memo, Fragment } from 'react'
+import { useState, useEffect, useLayoutEffect, useRef, useImperativeHandle, forwardRef, memo } from 'react'
 import { mediaUrl } from '../utils'
-import { clipStatus } from './frameReadout'
-import { isPrecisionGuaranteed } from '../../../shared/frame-severity'
+import { clipCaution, ClipStatusPanel, frameReadoutStyle } from './clipCaution'
+import { usePreviewVolume } from './previewVolume'
 import { useT } from '../i18n'
 import { useLatestRef } from '../hooks/useLatestRef'
 import { useFramePosition } from './useFramePosition'
@@ -10,12 +10,11 @@ import { FramePrefetcher, drawFrameOverlay, frameCacheBudget, rowsAround, syncFr
 import { frameSeekSec, type FramePos } from './frameStep'
 import { FRAME_EPS } from './frameTable'
 import { watchVideoFrames } from './videoFrameCallback'
-import { font, radius, weight } from '../styles'
 import type { ClipFrames } from '../../../shared/api.video'
 import type { ImageSource } from '../../../shared/types'
 import {
   vcBtnStyle, vcTimeLabelStyle, PlayPauseIcon, VolumeControl, SpeedControl, LoopButton, type PlaybackSpeed,
-  vcBarStyle, vcBarOverlayStyle, VC_OVERLAY_HEIGHT, vcSeekTrackStyle, vcSeekBarStyle, vcSeekFillStyle, vcSeekThumbStyle, VC_SEEK_THUMB
+  vcBarStyle, vcBarOverlayStyle, vcSeekTrackStyle, vcSeekBarStyle, vcSeekFillStyle, vcSeekThumbStyle, VC_SEEK_THUMB
 } from './videoControls'
 
 export type VideoPlayerHandle = {
@@ -55,36 +54,11 @@ const VIDEO_SYNC_DEBOUNCE_MS = 160
 // ビューアで前後先読みに使う並列デコーダ数。
 const VIEWER_PREFETCH_CONCURRENCY = 2
 
-// コマ表示の置き場所。コントロールバー（ホバー時だけ出る）の上に重ねる。
-// **バーの中に入れないのは、バーがホバー中しか出ないため** —— キーボードでコマ送りして
-// いる間はポインタが映像の上に無いことが多く、肝心の番号が見えない。
-// この録画の状態の一覧（コマ番号を押すと開く）。コマ表示のすぐ上に、同じ調子で重ねる。
-const frameLegendStyle: React.CSSProperties = {
-  position: 'absolute', left: 10, bottom: VC_OVERLAY_HEIGHT + 30, zIndex: 4,
-  pointerEvents: 'auto', cursor: 'pointer',
-  // 2 列の格子。**説明文の左端を揃える**ため（横並びだと語の長さで開始位置がずれる）。
-  display: 'grid', gridTemplateColumns: 'auto 1fr', columnGap: 10, rowGap: 6, alignItems: 'baseline',
-  padding: '10px 13px', borderRadius: radius.md, background: 'rgba(26,26,26,0.86)',
-  fontSize: font.xs, lineHeight: 1.5, color: 'rgba(255,255,255,0.92)',
-  maxWidth: 'min(420px, calc(100% - 20px))',
-  textShadow: '0 1px 3px rgba(0,0,0,0.9)',
-}
-
-const frameReadoutStyle: React.CSSProperties = {
-  position: 'absolute', left: 10, bottom: VC_OVERLAY_HEIGHT + 2, zIndex: 3,
-  pointerEvents: 'auto', cursor: 'help',
-  padding: '2px 7px', borderRadius: radius.md, background: 'rgba(26,26,26,0.72)',
-  fontSize: font.xs, fontWeight: weight.medium, fontVariantNumeric: 'tabular-nums', letterSpacing: 0,
-  whiteSpace: 'nowrap', textShadow: '0 1px 3px rgba(0,0,0,0.9)',
-  transition: 'opacity 0.15s ease',
-}
-
-// セッション内で音量・ミュート・コマ再生の速さ・ループを共有し、クリップを切り替えても
+// セッション内でコマ再生の速さ・ループを共有し、クリップを切り替えても
 // 引き継ぐ（ビューア⇔詳細パネルで VideoPlayer が remount されても維持される）。
+// 音量・ミュートは動画編集とも共有するので previewVolume.ts が持つ。
 // 速さとループを含めるのは、研究中に「1 コマ 0.25 秒 + ループ」へ整えた作業環境がクリップを
 // 送るたびに既定へ戻ってしまうと、毎回設定し直す手間が本題を邪魔するため。
-let lastVolume = 1
-let lastMuted = false
 let lastSpeed: PlaybackSpeed = null
 let lastLoop = false
 
@@ -355,7 +329,7 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
     stepFrame: (dir: number) => stepFrameRef.current(dir),
     goToFrame: (idx: number) => goToFrameRef.current(idx),
     stopHere: () => stopHereRef.current(),
-    // muted を変えると onVolumeChange が state と lastMuted へ反映するので、
+    // muted を変えると onVolumeChange が共有の音量（previewVolume.ts）へ反映するので、
     // バーのミュートボタンと表示が食い違うことはない。
     toggleMute: () => { const v = videoRef.current; if (v) v.muted = !v.muted },
     adjustVolume: (delta: number) => {
@@ -493,8 +467,7 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
   }
 
   const [vcDuration, setVcDuration] = useState(0)
-  const [vcVolume, setVcVolume] = useState(1)
-  const [vcMuted, setVcMuted] = useState(false)
+  const previewVolume = usePreviewVolume(videoRef, id)
   const [vcLoop, setVcLoop] = useState(lastLoop)
   // 再生の速さ。null は等速、数値はコマ再生で 1 コマを何秒見せるか。
   const [speed, setSpeed] = useState<PlaybackSpeed>(lastSpeed)
@@ -601,16 +574,10 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
     // （等速で流れ始めると、選んだ速さが無視されたようにしか見えない。video 要素側の
     // autoPlay は下の JSX で等速のときだけ効かせている）。
     setFramePlay(Boolean(autoPlay) && speed !== null)
-    // 直近の音量・ミュートを復元（onVolumeChange が state に反映する）。
     // ループは UI を出す側（ビューア）でのみ引き継ぐ。UI を出さない詳細パネルで
     // ループしたままになると、止める手段が画面に無い（下の JSX の loop 属性を参照）。
-    const v = videoRef.current
-    if (v) {
-      v.volume = lastVolume
-      v.muted = lastMuted
-    }
     // 開いたとき（id が変わったとき）の速さ・自動再生で始めるだけ。速さを変えるたびに
-    // ここが走ると、再生位置や音量の復元まで巻き戻る。
+    // ここが走ると、再生位置まで巻き戻る。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id])
 
@@ -774,12 +741,7 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
           onEnded={() => { setPlaying(false); markPlaybackEnd(); warmAtCurrent(0) }}
           onTimeUpdate={() => { if (!pendingVideoSyncRef.current) updateVcTime(videoRef.current?.currentTime ?? 0) }}
           onDurationChange={() => setVcDuration(videoRef.current?.duration ?? 0)}
-          onVolumeChange={() => {
-            const vol = videoRef.current?.volume ?? 1
-            const muted = videoRef.current?.muted ?? false
-            lastVolume = vol; lastMuted = muted
-            setVcVolume(vol); setVcMuted(muted)
-          }}
+          onVolumeChange={previewVolume.onVolumeChange}
         />
         {/* コマ再生・手動コマ送りキャッシュで先に作った絵を重ねる。クリックは下の映像へ通す。 */}
         <canvas
@@ -804,20 +766,10 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
         {/* この録画の状態（clipStatus）。**普段は出さず、コマ番号を押したときだけ開く。**
             常設すると映像の邪魔になる。押せば出る／押せば消える、の 1 か所に置く。 */}
         {readout !== 'off' && legendOpen && !playing && (
-          <div
-            style={frameLegendStyle}
-            onClick={(e) => { e.stopPropagation(); setLegendOpen(false) }}>
-            {clipStatus(framesRef.current, gapIndexRef.current, t, isPrecisionGuaranteed(clipFps), clipSource).map((line, i) => (
-              line.label === null
-                ? <span key={i} style={{ gridColumn: '1 / -1' }}>{line.text}</span>
-                : (
-                  <Fragment key={i}>
-                    <span style={{ color: line.color, fontWeight: weight.medium, whiteSpace: 'nowrap' }}>{line.label}</span>
-                    <span>{line.text}</span>
-                  </Fragment>
-                )
-            ))}
-          </div>
+          <ClipStatusPanel
+            lines={clipCaution(framesRef.current, { fps: clipFps, source: clipSource }, t, gapIndexRef.current).lines}
+            onClose={() => setLegendOpen(false)}
+          />
         )}
         {/* 映像の内側（下端）に重ねる。通常フローで下に積むと動画だけ VC_BAR_HEIGHT 分
             背が高くなり、画像との外形差を埋めるための余白が詳細パネル側に必要になっていた。 */}
@@ -839,7 +791,7 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
           <span ref={vcTimeLabelRef} style={vcTimeLabelStyle}>{fmtDur(vcTimeRef.current)} / {fmtDur(vcDuration)}</span>
           {showRateLoop && <SpeedControl speed={speed} onPick={pickSpeed} />}
           {showRateLoop && <LoopButton loop={vcLoop} onToggle={() => { const next = !vcLoop; lastLoop = next; setVcLoop(next) }} />}
-          <VolumeControl videoRef={videoRef} volume={vcVolume} muted={vcMuted} />
+          <VolumeControl videoRef={videoRef} volume={previewVolume.volume} muted={previewVolume.muted} />
         </div>
       </div>
     </div>

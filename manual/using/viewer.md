@@ -35,9 +35,13 @@ Choose the speed as how long each frame is shown, in the form "{sec}s / frame". 
 
 You can cut out just the part of a clip you need and save it as a new clip. **The original clip is kept.**
 
-1. In the viewer, press **Trim**.
+1. In the viewer, press **Edit video**.
 2. Step through with `,` / `.`, press `I` (**Set start**) where you want it to begin and `O` (**Set end**) where you want it to end.
-3. Press **Trim and save**.
+3. Press **Save as new clip**. The clip includes the frame you selected as the end.
+
+The editor and viewer share volume and mute settings. Use the speaker at the left of the timeline to remove audio from the saved clip only.
+
+When paused, click a warning on the video for details. Check the viewer for individual missed frames and gaps.
 
 The trimmed clip keeps the title, playback position, tags you added yourself, and the frame table of the original video. Notes are not carried over.
 You cannot trim to less than 0.1 seconds.
