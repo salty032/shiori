@@ -1,7 +1,7 @@
 //! Opt-in scoring for app/scripts/frame-test.cjs positions. Only the score is
 //! logged. The masked images and the second match never enter the library.
 use super::frames::SourceFrame;
-use super::gap_pictures::recover_unreported_frames;
+use super::gap_pictures::finish_picture_matching;
 use super::rematch::{rematch_from_pictures, RematchRefinement};
 use base64::{engine::general_purpose::STANDARD, Engine};
 
@@ -89,10 +89,15 @@ fn score_rows(
     }
     let mut result =
         rematch_from_pictures(&masked, drawn, &pictures, true).ok_or("no matching table")?;
-    // As in verify_clip_frames, recover before counting. Gap estimates and
-    // verification after this point only annotate rows, never reassign them.
-    // Keep the answer band masked here too, including on unreported frames.
-    let recovered = recover_unreported_frames(&mut result.matches, &pictures);
+    // As in verify_clip_frames, finish all assignments before counting.
+    // The answer band stays masked through recovery and held drawings.
+    let owners = match &result.refined {
+        Some(RematchRefinement::Thumbnails { clock: Some(report), .. }) => {
+            report.capture_owners.as_slice()
+        }
+        _ => &[],
+    };
+    let recovered = finish_picture_matching(&mut result.matches, &pictures, owners);
     let fps = (if rate == 1 { 24000.0 } else { 30000.0 }) / 1001.0;
     let expected = |time: f64| (time * fps).round() as u32 + 1;
     let mut correct = 0;

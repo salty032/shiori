@@ -86,6 +86,8 @@ pub struct ClockReport {
     pub sections: [Option<f64>; 5],
     pub drift: [Option<bool>; 5],
     pub recovered: usize,
+    // Browser counter nearest to each capture under the measured delay.
+    pub(super) capture_owners: Vec<Option<i64>>,
     edge_delays: [f64; 2],
 }
 
@@ -191,6 +193,7 @@ impl CaptureTiming<'_> {
                 (values.len() >= 3).then(|| *values.select_nth_unstable_by(mid, f64::total_cmp).1)
             }),
             recovered: 0,
+            capture_owners: Vec::new(),
             edge_delays,
         })
     }
@@ -457,6 +460,9 @@ impl CaptureTiming<'_> {
                 report.recovered += 1;
             }
         }
+        report.capture_owners = owners.into_iter()
+            .map(|owner| owner.and_then(|(j, _)| self.source[j].presented_frames))
+            .collect();
         Some((moved, report))
     }
 

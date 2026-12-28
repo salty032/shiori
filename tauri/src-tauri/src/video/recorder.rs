@@ -1174,6 +1174,7 @@ pub fn verify_clip_frames(
     let mode_label = if fast_mode { "fast" } else { "decode" };
 
     let mut frames = table.to_vec();
+    let mut capture_owners = Vec::new();
 
     // Phase-2 picture rematch (thumbnails for non-DRM, whole-recording Viterbi DP for DRM)
     if let Some(da) = drawn_at {
@@ -1206,6 +1207,7 @@ pub fn verify_clip_frames(
                         "[frame-thumbs] image {image_id}: {decided} row(s) decided by thumbnails, {moved} moved"
                     ));
                     if let Some(report) = clock {
+                        capture_owners = report.capture_owners;
                         let max_shift = report.sections.iter().flatten()
                             .map(|ms| (ms - report.delay_ms).abs())
                             .max_by(f64::total_cmp)
@@ -1377,7 +1379,9 @@ pub fn verify_clip_frames(
         }
     }
 
-    let recovered = super::gap_pictures::recover_unreported_frames(&mut frames, &decoded.signatures);
+    let recovered = super::gap_pictures::finish_picture_matching(
+        &mut frames, &decoded.signatures, &capture_owners,
+    );
     if recovered > 0 {
         log_info(&format!(
             "[frame-gap] image {image_id}: {recovered} unreported frame(s) found in the recording"

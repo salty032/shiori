@@ -69,6 +69,57 @@ fn only_picture_between(signatures: &[Vec<u8>], left: usize, right: usize) -> Op
     first.map(|(i, _)| i)
 }
 
+pub(super) fn finish_picture_matching(
+    rows: &mut Vec<StoredFrame>,
+    pictures: &[Vec<u8>],
+    owners: &[Option<i64>],
+) -> usize {
+    let recovered = recover_unreported_frames(rows, pictures);
+    restore_held_positions(rows, pictures, owners);
+    recovered
+}
+
+/// Correct only the position within a held drawing. Run after gap recovery:
+/// an apparently free capture may belong to a newly recovered row.
+fn restore_held_positions(
+    rows: &mut [StoredFrame],
+    pictures: &[Vec<u8>],
+    owners: &[Option<i64>],
+) {
+    if owners.is_empty() || owners.len() != pictures.len() {
+        return;
+    }
+    // Decide from the original table so one correction cannot justify another.
+    let changes: Vec<_> = rows.windows(5).enumerate().filter_map(|(start, window)| {
+        let [a, b, row, c, d] = window else { return None };
+        if window.iter().any(|r| !r.captured || r.misaligned || r.unconfirmed) {
+            return None;
+        }
+        // On both sides the browser counter and capture index must advance
+        // together. Media time alone is not monotonic across a seek.
+        let offset = |r: &StoredFrame| Some(i128::from(r.presented_frames?) - r.frame_index as i128);
+        let base = offset(b)?;
+        if offset(a)? != base || offset(c)? != base || offset(d)? != base {
+            return None;
+        }
+        let id = row.presented_frames?;
+        let target = usize::try_from(i128::from(id) - base).ok()?;
+        let current = row.frame_index;
+        if current == target || b.frame_index >= current.min(target)
+            || c.frame_index <= current.max(target)
+            || owners.get(current)? != &Some(id) || owners.get(target)? != &Some(id)
+        {
+            return None;
+        }
+        let old = normalize_pixels(&pictures[current])?;
+        let new = normalize_pixels(&pictures[target])?;
+        (cosine_sim(&old, &new) >= SAME_PICTURE).then_some((start + 2, target))
+    }).collect();
+    for (index, target) in changes {
+        rows[index].frame_index = target;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,6 +148,37 @@ mod tests {
 
     fn pictures(seeds: &[usize]) -> Vec<Vec<u8>> {
         seeds.iter().map(|&s| picture(s)).collect()
+    }
+
+    #[test]
+    fn held_position_follows_the_counter_even_when_media_time_rewinds() {
+        let mut table = rows(|n| if n == 4 { 3 } else { n });
+        table[3].after_seek = true;
+        table[3].media_time = 0.0;
+        let images = pictures(&[1, 2, 3, 4, 4, 5, 6, 7]);
+        let owners = [None, None, None, Some(104), Some(104), None, None, None];
+        restore_held_positions(&mut table, &images, &owners);
+        assert_eq!(table[3].frame_index, 4);
+    }
+
+    #[test]
+    fn held_position_needs_both_outer_rows_and_the_same_clock_owner() {
+        let table = rows(|n| if n == 4 { 3 } else { n });
+        let owners = [None, None, None, Some(104), Some(104), None, None, None];
+        let images = pictures(&[1, 2, 3, 4, 4, 5, 6, 7]);
+        let mut other = owners;
+        other[4] = Some(105);
+        let mut missing = table.clone();
+        missing[1].captured = false;
+        let mut inconsistent = table.clone();
+        inconsistent[5].presented_frames = Some(107);
+        for (mut input, clock) in [(table.clone(), other), (missing, owners), (inconsistent, owners)] {
+            restore_held_positions(&mut input, &images, &clock);
+            assert_eq!(input[3].frame_index, 3);
+        }
+        let mut different = table;
+        restore_held_positions(&mut different, &pictures(&[1, 2, 3, 4, 5, 6, 7, 8]), &owners);
+        assert_eq!(different[3].frame_index, 3);
     }
 
     #[test]
