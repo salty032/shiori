@@ -163,10 +163,58 @@ pub fn show_confirm_dialog_default_no(title: &str, body: &str) -> bool {
     confirm_dialog(title, body, MB_DEFBUTTON2)
 }
 
-/// Same dialog with Yes as the default button, for questions where Yes loses nothing.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LibraryChoice { Restore, Create, Exit }
+
+// The library is missing before the webview exists. Use native command links
+// so creating a new library always requires an explicit choice.
 #[cfg(windows)]
-pub fn show_confirm_dialog(title: &str, body: &str) -> bool {
-    confirm_dialog(title, body, Default::default())
+pub(crate) fn choose_library(lang: Lang, body: &str) -> LibraryChoice {
+    use windows::Win32::UI::Controls::{
+        TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOG_BUTTON,
+        TDF_ALLOW_DIALOG_CANCELLATION, TDF_USE_COMMAND_LINKS,
+    };
+    use windows_core::{HSTRING, PCWSTR};
+    let (heading, labels) = match lang {
+        Lang::Ja => ("ライブラリが見つかりません", ["バックアップから復元する", "新しいライブラリを作成する", "終了する"]),
+        Lang::En => ("Library not found", ["Restore from backup", "Create a new library", "Exit"]),
+    };
+    let title = HSTRING::from("Shiori");
+    let heading = HSTRING::from(heading);
+    let body = HSTRING::from(body);
+    let labels = labels.map(HSTRING::from);
+    const RESTORE: i32 = 101;
+    const CREATE: i32 = 102;
+    const EXIT: i32 = 103;
+    let buttons = [RESTORE, CREATE, EXIT].map(|id| TASKDIALOG_BUTTON {
+        nButtonID: id,
+        pszButtonText: PCWSTR(labels[(id - RESTORE) as usize].as_ptr()),
+    });
+    let config = TASKDIALOGCONFIG {
+        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
+        dwFlags: TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION,
+        pszWindowTitle: PCWSTR(title.as_ptr()),
+        pszMainInstruction: PCWSTR(heading.as_ptr()),
+        pszContent: PCWSTR(body.as_ptr()),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: RESTORE,
+        ..Default::default()
+    };
+    let mut selected = EXIT;
+    // The strings and buttons outlive this synchronous call.
+    if unsafe { TaskDialogIndirect(&config, Some(&mut selected), None, None) }.is_err() {
+        show_error_dialog("Shiori", match lang {
+            Lang::Ja => "復元画面を開けませんでした。ライブラリを変更せずに終了します。",
+            Lang::En => "Could not open the recovery dialog. Shiori will exit without changing the library.",
+        });
+        return LibraryChoice::Exit;
+    }
+    match selected {
+        RESTORE => LibraryChoice::Restore,
+        CREATE => LibraryChoice::Create,
+        _ => LibraryChoice::Exit,
+    }
 }
 
 #[cfg(windows)]
@@ -194,8 +242,8 @@ fn confirm_dialog(
 }
 
 #[cfg(not(windows))]
-pub fn show_confirm_dialog(_title: &str, _body: &str) -> bool {
-    false
+pub(crate) fn choose_library(_lang: Lang, _body: &str) -> LibraryChoice {
+    LibraryChoice::Exit
 }
 
 #[cfg(not(windows))]

@@ -30,7 +30,7 @@ use crate::db::schema::{
 };
 use crate::db::ShioriDb;
 use crate::system::busy::{
-    acquire_single_instance_lock, show_confirm_dialog, show_confirm_dialog_default_no, show_error_dialog, BusyTasks,
+    acquire_single_instance_lock, choose_library, show_confirm_dialog_default_no, show_error_dialog, BusyTasks, LibraryChoice,
 };
 use crate::system::diag_log::{backup_pre_v2_if_needed, init_diag_log, log_error, log_lifecycle};
 use crate::system::hotkeys::HotkeyRegistry;
@@ -179,11 +179,11 @@ fn backup_with_images(path: &Path) -> bool {
 }
 
 /// Shiori.db is gone but its backups are not: ask before starting an empty library.
-/// Returns false when a requested restore failed, so that startup stops with nothing created.
+/// Exit and recovery errors must stop startup before creating a replacement DB.
 fn offer_to_restore_lost_library(
     db_path: &Path,
     lang: Lang,
-    ask: impl FnOnce(&str, &str) -> bool,
+    ask: impl FnOnce(Lang, &str) -> LibraryChoice,
     mut show_error: impl FnMut(&str, &str),
 ) -> bool {
     if !library_is_lost(db_path) {
@@ -194,7 +194,7 @@ fn offer_to_restore_lost_library(
             return true;
         }
         show_error("Shiori", match lang {
-            Lang::Ja => "以前のデータを退避できなかったため、空の一覧を作らずに終了します。保存先の空き容量とアクセス権を確認してください。",
+            Lang::Ja => "以前のデータを退避できなかったため、新しいライブラリを作成せずに終了します。保存先の空き容量とアクセス権を確認してください。",
             Lang::En => "Shiori could not preserve the previous library. No new library was created. Check disk space and permissions.",
         });
         false
@@ -204,11 +204,13 @@ fn offer_to_restore_lost_library(
     };
     let date = backup_date_label(&newest);
     let body = match lang {
-        Lang::Ja => format!("保存した画像や動画の情報が見つかりません。\n{date} のバックアップから元に戻しますか？\n\n「いいえ」を選ぶと、バックアップを残して空の一覧で始めます。"),
-        Lang::En => format!("The information about your saved images and videos is missing.\nRestore it from the backup dated {date}?\n\nChoose No to keep the backup and start with an empty library."),
+        Lang::Ja => format!("画像や動画の管理データが見つかりません。\n{date} のバックアップから復元できます。\n\n新しいライブラリを作成しても、このバックアップは削除されません。"),
+        Lang::En => format!("The library data for your images and videos is missing. You can restore it from the backup dated {date}.\n\nCreating a new library will keep this backup."),
     };
-    if !ask("Shiori", &body) {
-        return start_empty(keep_backup_of_lost_database(db_path, &newest).is_some());
+    match ask(lang, &body) {
+        LibraryChoice::Exit => return false,
+        LibraryChoice::Create => return start_empty(keep_backup_of_lost_database(db_path, &newest).is_some()),
+        LibraryChoice::Restore => {}
     }
     match replace_damaged_database(db_path, &newest) {
         Ok(restored) => {
@@ -479,7 +481,7 @@ pub fn run() {
         .map(|json| system::settings::normalize_settings_value(&json).language)
         .unwrap_or(Lang::Ja);
     if !offer_to_restore_lost_library(
-        &paths.db_path, startup_lang(), show_confirm_dialog, show_error_dialog,
+        &paths.db_path, startup_lang(), choose_library, show_error_dialog,
     ) {
         return;
     }
@@ -889,7 +891,7 @@ mod tests {
             let db = dir.path().join("Shiori.db");
             let backups = dir.path().join("backups");
             let wal = dir.path().join("Shiori.db-wal");
-            let never = |_: &str, _: &str| -> bool { panic!("asked without a reason") };
+            let never = |_: Lang, _: &str| -> LibraryChoice { panic!("asked without a reason") };
 
             // A new user, and one whose only copy holds nothing.
             assert!(offer_to_restore_lost_library(&db, Lang::Ja, never, no_error));
@@ -906,10 +908,16 @@ mod tests {
             }
             // Left over from the lost file. It must not be applied to the restored one.
             std::fs::write(&wal, b"stale").unwrap();
+            let original = std::fs::read(&good).unwrap();
+            assert!(!offer_to_restore_lost_library(&db, Lang::Ja, |_, _| LibraryChoice::Exit, no_error));
+            assert_eq!(db.exists(), emptied);
+            if emptied { assert_eq!(std::fs::metadata(&db).unwrap().len(), 0); }
+            assert_eq!(std::fs::read(&wal).unwrap(), b"stale");
+            assert_eq!(std::fs::read(&good).unwrap(), original);
             assert!(offer_to_restore_lost_library(&db, Lang::Ja, |_, body| {
                 assert!(body.contains(&backup_date_label(&good)));
-                assert!(body.contains("バックアップを残して空の一覧で始めます"));
-                true
+                assert!(body.contains("このバックアップは削除されません"));
+                LibraryChoice::Restore
             }, no_error));
             assert!(!wal.exists() && good.exists());
             assert_eq!(rows(&db), 2);
@@ -920,7 +928,7 @@ mod tests {
 
             std::fs::remove_file(&db).unwrap();
             std::fs::write(&wal, b"leftover").unwrap();
-            assert!(offer_to_restore_lost_library(&db, Lang::En, |_, _| false, no_error));
+            assert!(offer_to_restore_lost_library(&db, Lang::En, |_, _| LibraryChoice::Create, no_error));
             assert!(!db.exists() && !good.exists() && !wal.exists());
             assert!(std::fs::read_dir(&backups).unwrap().flatten()
                 .any(|e| e.path().is_file() && std::fs::read(e.path()).unwrap() == b"leftover"));
@@ -939,7 +947,7 @@ mod tests {
         let mut shown = false;
         assert!(!offer_to_restore_lost_library(&db, Lang::En, |_, _| {
             std::fs::rename(&good, dir.path().join("saved.db")).unwrap();
-            false
+            LibraryChoice::Create
         }, |_, _| shown = true));
         assert!(shown && !db.exists());
     }
@@ -955,7 +963,7 @@ mod tests {
         let mut shown = false;
         assert!(!offer_to_restore_lost_library(&db, Lang::Ja, |_, _| {
             std::fs::remove_file(&good).unwrap();
-            true
+            LibraryChoice::Restore
         }, |_, _| shown = true));
         assert!(shown && !db.exists());
     }

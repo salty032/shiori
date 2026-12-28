@@ -45,6 +45,7 @@ interface Options {
     goToFrame: (idx: number) => void
     currentFrameIdx: () => number
     peekNextRow: () => number
+    markPlaybackEnd: () => void
     stepSec: number
   }>
 }
@@ -78,6 +79,10 @@ export function useFramePlay({
     const v = videoRef.current
     if (!v) return
     v.pause()
+    const finish = (): void => {
+      actionsRef.current.markPlaybackEnd()
+      setFramePlay(false)
+    }
     let alive = true
     let timer: ReturnType<typeof setTimeout> | null = null
     let raf: number | null = null
@@ -118,7 +123,7 @@ export function useFramePlay({
       const cur = byTable ? actionsRef.current.currentFrameIdx() : Math.floor((v.currentTime + FRAME_EPS) / stepSec)
       // 端に着いたら、ループが入っていれば先頭へ戻し、そうでなければ止める。
       const wrap = cur >= total - 1
-      if (wrap && !loop) { setFramePlay(false); return }
+      if (wrap && !loop) { finish(); return }
       const nextRow = wrap ? 0 : byTable ? actionsRef.current.peekNextRow() : cur + 1
       // 抜けの中へ進むときは絵が変わらない（手前の行の絵のまま）。
       const needsPicture = nextRow !== (shownRow ?? cur)
@@ -193,10 +198,10 @@ export function useFramePlay({
       // 端に着いたら、ループが入っていれば先頭へ戻し、そうでなければ止める。
       // **止まったことは画面に出る**（ボタンの色が戻り、コマ表示は最後の番号のまま残る）。
       if (pts.length > 0 && cur >= pts.length - 1) {
-        if (!loopRef.current) { setFramePlay(false); return }
+        if (!loopRef.current) { finish(); return }
         actionsRef.current.goToFrame(0)
       } else if (pts.length === 0 && isFinite(v.duration) && v.currentTime >= v.duration - actionsRef.current.stepSec) {
-        if (!loopRef.current) { setFramePlay(false); return }
+        if (!loopRef.current) { finish(); return }
         v.currentTime = 0
       } else {
         actionsRef.current.moveFrames(1)

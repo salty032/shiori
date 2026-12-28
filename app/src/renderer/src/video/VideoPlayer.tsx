@@ -232,6 +232,7 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
   }
 
   function handleManualSeekFrame(row: number, target: number, delta: number): boolean {
+    endedAtRef.current = null
     if (!preloadFrameTable || framePlayRef.current) return false
     const v = videoRef.current
     const canvas = frameOverlayRef.current
@@ -335,7 +336,7 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
   // 付け直さずに、呼ぶ時点の最新を使う。
   const frameActionsRef = useLatestRef({
     moveFrames: position.moveFrames, refreshFrameReadout: position.refreshFrameReadout, goToFrame, currentFrameIdx,
-    peekNextRow: position.peekNextRow, updateVcTime, stepSec, snapWhenStopped
+    peekNextRow: position.peekNextRow, updateVcTime, stepSec, snapWhenStopped, markPlaybackEnd
   })
   const followPlaybackRef = useLatestRef(position.followPlayback)
 
@@ -405,7 +406,15 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
     if (v.autoplay && v.played.length === 0) return
     const ended = v.ended
     position.snapToShownFrame()
-    if (ended) endedAtRef.current = v.currentTime
+    if (ended) markPlaybackEnd()
+  }
+
+  // 最後の絵の表示位置はそのままに、再生し切ったときだけ経過表示を総時間にする。
+  function markPlaybackEnd(): void {
+    const v = videoRef.current
+    if (!v) return
+    endedAtRef.current = v.currentTime
+    updateVcTime(v.currentTime)
   }
 
   // シークが終わったとき。添字を引き直してから、待っている行き先があればそこへ進む。
@@ -522,7 +531,7 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
       // play() だけでもブラウザが先頭へ戻すが、それだとシークバーとコマ表示は
       // 戻ったことを知らないまま一瞬右端に残る。
       const ended = v.ended || (endedAtRef.current !== null && Math.abs(v.currentTime - endedAtRef.current) < FRAME_EPS)
-      if (ended) { v.currentTime = 0; updateVcTime(0) }
+      if (ended) { endedAtRef.current = null; v.currentTime = 0; updateVcTime(0) }
       v.play()
       return
     }
@@ -570,6 +579,10 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
   const fillWidth = (ratio: number): string => `calc(${ratio} * (100% - ${VC_SEEK_THUMB}px) + ${VC_SEEK_THUMB / 2}px)`
 
   function updateVcTime(t: number): void {
+    if (endedAtRef.current !== null) {
+      if (Math.abs(t - endedAtRef.current) >= FRAME_EPS) endedAtRef.current = null
+      else if (Number.isFinite(vcDuration) && vcDuration > 0) t = vcDuration
+    }
     vcTimeRef.current = t
     const ratio = seekRatio(t)
     if (seekFillRef.current) seekFillRef.current.style.width = fillWidth(ratio)
@@ -672,6 +685,7 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
     e.stopPropagation()
     const el = e.currentTarget
     const update = (clientX: number) => {
+      endedAtRef.current = null
       const rect = el.getBoundingClientRect()
       // つまみの可動域（両端をつまみの半径だけ詰めた範囲）で割合を出す。溝の幅で割ると、
       // 端に近いほどつまみが指から半径ぶんずれていく。
@@ -737,6 +751,7 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
           // 少し流してからコマ送りを押すと、最後に送った場所へ戻ってから 1 コマ動いていた
           // （コマ表示も、止めた瞬間に古い番号が出ていた）。
           onPlay={() => {
+            endedAtRef.current = null
             lastStepDirRef.current = 0
             flushPendingSync(false)
             setPlaying(true)
@@ -756,7 +771,7 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
           // 最後まで見た瞬間にバーが左端へ飛び、コマ表示も 1 コマ目に戻っていた
           // （コマ再生で終わったときは最後のコマに留まるので、同じ「終わった」でも
           // 見え方が食い違っていた）。もう一度押したときの頭出しは togglePlayback が行う。
-          onEnded={() => { setPlaying(false); updateVcTime(videoRef.current?.currentTime ?? seekEndRef.current); warmAtCurrent(0) }}
+          onEnded={() => { setPlaying(false); markPlaybackEnd(); warmAtCurrent(0) }}
           onTimeUpdate={() => { if (!pendingVideoSyncRef.current) updateVcTime(videoRef.current?.currentTime ?? 0) }}
           onDurationChange={() => setVcDuration(videoRef.current?.duration ?? 0)}
           onVolumeChange={() => {

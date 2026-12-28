@@ -55,6 +55,7 @@ function setup(opts: { frames: ClipFrames | null; start: number; peek?: (cur: nu
     moveFrames,
     goToFrame: vi.fn((i: number) => { cur = i }),
     currentFrameIdx: () => cur,
+    markPlaybackEnd: vi.fn(),
     peekNextRow: () => (opts.peek ?? ((c: number) => c + 1))(cur),
     stepSec: 0.1,
   }
@@ -65,7 +66,7 @@ function setup(opts: { frames: ClipFrames | null; start: number; peek?: (cur: nu
     framesRef: { current: opts.frames }, overlayRef: { current: canvas }, actionsRef: { current: actions },
   }
   const { rerender } = renderHook(() => useFramePlay({ ...options, getSharedPrefetcher: () => null }))
-  return { canvas, moveFrames, setFramePlay, getCur: () => cur, rerender }
+  return { canvas, moveFrames, setFramePlay, markPlaybackEnd: actions.markPlaybackEnd, getCur: () => cur, rerender }
 }
 
 const frames4: ClipFrames = { pts: [0, 0.1, 0.2, 0.3], dur: [0.1, 0.1, 0.1, 0.1], sourceBased: true, quality: [0, 0, 0, 0] }
@@ -136,11 +137,12 @@ describe('useFramePlay（コマ再生の先読み）', () => {
   })
 
   it('最後の行まで来たら、ループしなければ止める', async () => {
-    const { setFramePlay } = setup({ frames: frames4, start: 2 })
+    const { setFramePlay, markPlaybackEnd } = setup({ frames: frames4, start: 2 })
     await flush()
     created[0].pending.get(3)!.resolve(bitmap)
     await flush(150)
     expect(setFramePlay).toHaveBeenCalledWith(false)
+    expect(markPlaybackEnd).toHaveBeenCalledTimes(1)
   })
 
   it('コマの時刻が分からないときは、fps で数えたコマの真ん中の絵を作る', async () => {

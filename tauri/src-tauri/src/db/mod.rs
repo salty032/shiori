@@ -1385,7 +1385,7 @@ impl ShioriDb {
         if stored_row_key(&tx, target_id, false)? != row_key(&selected) {
             return Err("Trimmed rows changed before copy".into());
         }
-        let data = timesheet::trimmed_marks(&raw, source.len(), kept)?;
+        let data = timesheet::trimmed_marks(&raw, source, kept)?;
         if data != "[]" {
             tx.execute("INSERT INTO timesheets (image_id, data) VALUES (?, ?)",
                 params![target_id, data]).map_err(|e| e.to_string())?;

@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use serde_json::Value;
+use crate::video::frames::{find_clip_gaps, StoredFrame};
 
 const TIMESHEET_TRACKS: i64 = 7;
 const MAX_TIMESHEET_VALUE: usize = 8;
@@ -119,20 +120,55 @@ fn sanitize_timesheet_json_inner(raw: &str, max_frames: Option<i64>) -> String {
 
 // Marks refer to source rows, including missed rows. A recorded picture may
 // represent several rows, and a seek can repeat the same media time.
-pub(super) fn trimmed_marks(raw: &str, source_len: usize, kept: &[usize]) -> Result<String, String> {
+fn hold_start(source: &[StoredFrame], first: usize) -> usize {
+    if first == 0 { return 0; }
+    let mut start = find_clip_gaps(source).iter()
+        .map(|gap| gap.after_index as usize + 1)
+        .filter(|&idx| idx <= first).max().unwrap_or(0);
+    for i in start..=first {
+        let row = &source[i];
+        if !row.captured || row.unconfirmed || row.misaligned {
+            start = i + 1;
+        } else if i > 0 && (row.after_seek || row.media_time < source[i - 1].media_time) {
+            start = i;
+        }
+    }
+    start
+}
+
+pub(super) fn trimmed_marks(raw: &str, source: &[StoredFrame], kept: &[usize]) -> Result<String, String> {
     validate_marks(raw)?;
-    let mut rows: Vec<Value> = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    let rows: Vec<Value> = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    let Some(&first) = kept.first() else { return Ok("[]".into()); };
+    let start = hold_start(source, first);
+    // Preserve the original mark, including the absence of a value (automatic
+    // numbering). An explicit mark at the cut always wins, even an empty cell.
+    let mut heads: [Option<(usize, Value)>; TIMESHEET_TRACKS as usize] = Default::default();
     let mut result = Vec::new();
-    for mut row in rows.drain(..) {
+    for mut row in rows {
         let old = row.get(0).and_then(exact_nonneg_int)
-            .and_then(|n| usize::try_from(n).ok()).filter(|&n| n < source_len)
+            .and_then(|n| usize::try_from(n).ok()).filter(|&n| n < source.len())
             .ok_or("Mark outside source frame table")?;
-        if let Ok(new) = kept.binary_search(&old) {
+        if old <= first {
+            let track = row.get(3).and_then(exact_nonneg_int).unwrap_or(0) as usize;
+            if (old == first || old >= start) && heads[track].as_ref().is_none_or(|(n, _)| old > *n) {
+                heads[track] = Some((old, row));
+            }
+        } else if let Ok(new) = kept.binary_search(&old) {
             row[0] = Value::from(new);
             result.push(row);
         }
     }
-    serde_json::to_string(&result).map_err(|e| e.to_string())
+    let mut leading = Vec::new();
+    for (old, mut row) in heads.into_iter().flatten() {
+        if old < first && row.get(1).and_then(Value::as_str) == Some("SYMBOL_NULL_CELL") {
+            continue;
+        }
+        row[0] = Value::from(0);
+        leading.push(row);
+    }
+    leading.append(&mut result);
+    serde_json::to_string(&leading).map_err(|e| e.to_string())
 }
 
 fn exact_nonneg_int(v: &Value) -> Option<i64> {
@@ -151,6 +187,25 @@ fn exact_nonneg_int(v: &Value) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cut_continues_each_column_without_overwriting_the_first_row() {
+        let src = crate::video::frames::decode_frames("[[0,0,1],[0.04,1,1],[0.08,2,1],[0.12,3,1]]").unwrap();
+        let raw = r#"[[0],[0,"6","",1],[0,"2","",2],[0,"3","",3],[1,"SYMBOL_NULL_CELL","",2],[2,"9","",3],[3]]"#;
+        assert_eq!(trimmed_marks(raw, &src, &[2,3]).unwrap(), r#"[[0],[0,"6","",1],[0,"9","",3],[1]]"#);
+        assert_eq!(trimmed_marks(raw, &src, &[0,1,2,3]).unwrap(), raw);
+        for boundary in 0..5 {
+            let mut table = src.clone();
+            match boundary {
+                0 => table[1].after_seek = true,
+                1 => table[1].captured = false,
+                2 => table[2].unconfirmed = true,
+                3 => table[2].misaligned = true,
+                _ => { table[2].media_time += 0.08; table[3].media_time += 0.08; }
+            }
+            assert_eq!(trimmed_marks(raw, &table, &[2,3]).unwrap(), r#"[[0,"9","",3],[1]]"#);
+        }
+    }
 
     #[test]
     fn never_treat_damaged_or_partial_sheets_as_empty_edits() {

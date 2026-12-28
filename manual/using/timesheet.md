@@ -56,7 +56,9 @@ Rows for missing frames are inserted based on an estimate of how many frames are
 
 ## Editing a clip
 
-Removing audio alone copies the entire timesheet. Trimming copies only entries made within the selected range. Typed numbers and symbols stay the same. Automatic numbering starts over in each column. An entry made before the cut is not added to the first frame.
+Removing audio alone copies the entire timesheet. Trimming copies entries in the selected range. If a hold extends into the cut, the new sheet starts that column with the held number or symbol. Typed numbers stay the same. Automatic numbering starts over in each column.
+
+An existing entry on the first frame takes priority. A hold does not carry over past an empty cell (×), a seek, a missed frame, a gap or an uncertain frame match.
 
 Editing the copy leaves the original sheet unchanged. Shiori warns you if it cannot copy the entries, for example when it cannot confirm the frame correspondence.
 
