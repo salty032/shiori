@@ -30,7 +30,7 @@ use crate::db::schema::{
 };
 use crate::db::ShioriDb;
 use crate::system::busy::{
-    acquire_single_instance_lock, show_confirm_dialog_default_no, show_error_dialog, BusyTasks,
+    acquire_single_instance_lock, show_confirm_dialog, show_confirm_dialog_default_no, show_error_dialog, BusyTasks,
 };
 use crate::system::diag_log::{backup_pre_v2_if_needed, init_diag_log, log_error, log_lifecycle};
 use crate::system::hotkeys::HotkeyRegistry;
@@ -114,14 +114,28 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
     ])
 }
 
+const LOST_LIBRARY_MARK: &str = "missing:";
+const LOST_LIBRARY_UP_TO_DATE_MARK: &str = "missing-latest:";
+
 fn backup_date_label(path: &Path) -> String {
-    std::fs::metadata(path)
-        .and_then(|m| m.modified())
+    format_backup_time(path, db::live_backup::backup_time(path))
+}
+
+fn format_backup_time(path: &Path, time: Option<std::time::SystemTime>) -> String {
+    time
         .map(|mtime| {
             let dt: DateTime<Local> = mtime.into();
             dt.format("%Y/%m/%d %H:%M:%S").to_string()
         })
-        .unwrap_or_else(|_| path.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string_lossy().to_string())
+}
+
+fn restored_date_label(path: &Path, with_recent_changes: bool) -> String {
+    if with_recent_changes {
+        backup_date_label(path)
+    } else {
+        format_backup_time(path, std::fs::metadata(path).and_then(|m| m.modified()).ok())
+    }
 }
 
 fn check_readonly(path: &Path) -> rusqlite::Result<bool> {
@@ -146,6 +160,127 @@ fn valid_recovery_backup(path: &Path) -> bool {
 
 fn newest_recovery_backup(db_path: &Path) -> Option<std::path::PathBuf> {
     list_recovery_backups(db_path).into_iter().find(|p| valid_recovery_backup(p))
+}
+
+/// Only a missing or emptied file. An unreadable one may be locked or on a slow disk.
+fn library_is_lost(db_path: &Path) -> bool {
+    match std::fs::metadata(db_path) {
+        Ok(meta) => meta.is_file() && meta.len() == 0,
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+fn backup_with_images(path: &Path) -> bool {
+    valid_recovery_backup(path)
+        && (db::live_backup::changes_contain_images(path)
+            || rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .and_then(|db| db.query_row("SELECT EXISTS(SELECT 1 FROM images)", [], |r| r.get(0)))
+                .unwrap_or(false))
+}
+
+/// Shiori.db is gone but its backups are not: ask before starting an empty library.
+/// Returns false when a requested restore failed, so that startup stops with nothing created.
+fn offer_to_restore_lost_library(
+    db_path: &Path,
+    lang: Lang,
+    ask: impl FnOnce(&str, &str) -> bool,
+    mut show_error: impl FnMut(&str, &str),
+) -> bool {
+    if !library_is_lost(db_path) {
+        return true;
+    }
+    let mut start_empty = |preserved: bool| {
+        if preserved && db::schema::quarantine_orphan_journals(db_path).is_ok() {
+            return true;
+        }
+        show_error("Shiori", match lang {
+            Lang::Ja => "以前のデータを退避できなかったため、空の一覧を作らずに終了します。保存先の空き容量とアクセス権を確認してください。",
+            Lang::En => "Shiori could not preserve the previous library. No new library was created. Check disk space and permissions.",
+        });
+        false
+    };
+    let Some(newest) = list_recovery_backups(db_path).into_iter().find(|p| backup_with_images(p)) else {
+        return start_empty(true);
+    };
+    let date = backup_date_label(&newest);
+    let body = match lang {
+        Lang::Ja => format!("保存した画像や動画の情報が見つかりません。\n{date} のバックアップから元に戻しますか？\n\n「いいえ」を選ぶと、バックアップを残して空の一覧で始めます。"),
+        Lang::En => format!("The information about your saved images and videos is missing.\nRestore it from the backup dated {date}?\n\nChoose No to keep the backup and start with an empty library."),
+    };
+    if !ask("Shiori", &body) {
+        return start_empty(keep_backup_of_lost_database(db_path, &newest).is_some());
+    }
+    match replace_damaged_database(db_path, &newest) {
+        Ok(restored) => {
+            let date_label = restored_date_label(&newest, restored.with_recent_changes);
+            let mark = if restored.with_recent_changes { LOST_LIBRARY_UP_TO_DATE_MARK } else { LOST_LIBRARY_MARK };
+            write_restore_marker(db_path, &format!("{mark}{date_label}"));
+            log_lifecycle(&format!("[startup] Shiori.db was missing; restored {}", newest.display()));
+            true
+        }
+        Err(detail) => {
+            log_error(&format!("[startup] could not restore the missing Shiori.db: {detail}"));
+            show_error("Shiori", &match lang {
+                Lang::Ja => format!(
+                    "データベースをバックアップから戻せませんでした。\n\n\
+                     ディスクの空きとウイルス対策ソフトを確認してから、もう一度起動してください。\n\n\
+                     {detail}"
+                ),
+                Lang::En => format!(
+                    "Shiori could not restore the database from a backup.\n\n\
+                     Check free disk space and your antivirus software, then start Shiori again.\n\n\
+                     {detail}"
+                ),
+            });
+            false
+        }
+    }
+}
+
+fn restored_notice(marker: &str, lang: Lang) -> String {
+    if let Some(date) = marker.strip_prefix(LOST_LIBRARY_UP_TO_DATE_MARK) {
+        return match lang {
+            Lang::Ja => format!("{date} の状態に戻しました。"),
+            Lang::En => format!("Shiori restored your library as of {date}."),
+        };
+    }
+    match (marker.strip_prefix(LOST_LIBRARY_MARK), lang) {
+        (Some(date), Lang::Ja) => format!(
+            "{date} のバックアップから元に戻しました。それより後に追加したものは含まれていません。"
+        ),
+        (Some(date), Lang::En) => format!(
+            "Shiori restored the backup from {date}. Anything added after that is not included."
+        ),
+        (None, Lang::Ja) => format!(
+            "データベースが壊れていたため、{marker} のバックアップから復元しました。それより後に追加したタグ・メモ・タイムシートは含まれていません。"
+        ),
+        (None, Lang::En) => format!(
+            "Your database was damaged, so Shiori restored the backup from {marker}. Anything added after that is not included."
+        ),
+    }
+}
+
+/// Without Shiori.db (or with an emptied one) SQLite starts a new library, and its daily copies
+/// would rotate the real ones away within a week. Set the newest good copy aside first.
+fn keep_backup_of_lost_database(db_path: &Path, newest: &Path) -> Option<std::path::PathBuf> {
+    if !library_is_lost(db_path) {
+        return None;
+    }
+    if ["pre-v2", "kept-"].iter().any(|kept| {
+        newest.parent().and_then(Path::file_name).is_some_and(|n| n.to_string_lossy().starts_with(kept))
+    }) {
+        return newest.is_file().then(|| newest.to_path_buf()); // Nothing removes these.
+    }
+    match db::schema::set_backup_aside(db_path, newest) {
+        Ok(kept) => {
+            log_lifecycle(&format!("[startup] Shiori.db is missing; kept its last backup at {}", kept.display()));
+            Some(kept)
+        }
+        Err(err) => {
+            log_error(&format!("[startup] could not set the last backup aside: {err}"));
+            None
+        }
+    }
 }
 
 fn recover_damaged_database(paths: &AppPaths, lang: Lang) -> Option<()> {
@@ -197,12 +332,12 @@ fn recover_damaged_database(paths: &AppPaths, lang: Lang) -> Option<()> {
         return None;
     }
     let restore_res = replace_damaged_database(&paths.db_path, &newest)
-        .map(|broken| {
-            write_restore_marker(&paths.db_path, &date_label);
+        .map(|restored| {
+            write_restore_marker(&paths.db_path, &restored_date_label(&newest, restored.with_recent_changes));
             eprintln!(
                 "[startup] restored database from {} (broken file kept at {})",
                 newest.display(),
-                broken.display()
+                restored.broken.display()
             );
         });
     if let Err(detail) = restore_res {
@@ -338,17 +473,23 @@ pub fn run() {
     let current_version = env!("CARGO_PKG_VERSION").to_string();
     init_diag_log(&paths.data_dir, &current_version, is_startup_launch());
 
+    // Read the language without loading/quarantining settings before the snapshot.
+    let startup_lang = || std::fs::read(&paths.settings_path).ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .map(|json| system::settings::normalize_settings_value(&json).language)
+        .unwrap_or(Lang::Ja);
+    if !offer_to_restore_lost_library(
+        &paths.db_path, startup_lang(), show_confirm_dialog, show_error_dialog,
+    ) {
+        return;
+    }
+
     let snapshot = || backup_pre_v2_if_needed(
         &paths.db_path, &paths.settings_path, &paths.backups_dir, &current_version,
     );
     let mut result = snapshot();
     if result.is_err() && confirmed_corruption(&paths.db_path) {
-        // Read the language without loading/quarantining settings before the snapshot.
-        let lang = std::fs::read(&paths.settings_path).ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .map(|json| system::settings::normalize_settings_value(&json).language)
-            .unwrap_or(Lang::Ja);
-        if recover_damaged_database(&paths, lang).is_none() {
+        if recover_damaged_database(&paths, startup_lang()).is_none() {
             return;
         }
         result = snapshot();
@@ -375,6 +516,17 @@ pub fn run() {
         log_error("[startup] open_database_or_recover returned None; aborting launch");
         return;
     };
+    // Before anything else writes to the library.
+    let recorder = VideoRecorder::default();
+    let replay = ReplayManager::default();
+    match db.watch_changes() {
+        Ok(()) => {
+            let manual = recorder.clone();
+            let buffer = replay.clone();
+            db.follow_changes_in_background(move || manual.is_in_progress() || buffer.recording_or_saving());
+        }
+        Err(err) => log_error(&format!("[live-backup] not running: {err}")),
+    }
     let restored_from_date = consume_restore_marker(&paths.db_path);
     let (recovered, pending) = capture::recovery::recover(&db, &initial_settings);
 
@@ -409,8 +561,6 @@ pub fn run() {
     let hub = WsHub::new(&initial_settings);
     let bridge = ExtensionBridge::new(hub.clone(), bundled_ext_ver);
     let capture = CaptureCoordinator::default();
-    let recorder = VideoRecorder::default();
-    let replay = ReplayManager::default();
     let hotkeys = HotkeyRegistry::default();
     let busy = BusyTasks::default();
     let updater = AutoUpdater::default();
@@ -453,14 +603,7 @@ pub fn run() {
             }
 
             if let Some(date) = restored_from_date {
-                let msg = match initial_settings.language {
-                    Lang::Ja => format!(
-                        "データベースが壊れていたため、{date} のバックアップから復元しました。それより後に追加したタグ・メモ・タイムシートは含まれていません。"
-                    ),
-                    Lang::En => format!(
-                        "Your database was damaged, so Shiori restored the backup from {date}. Anything added after that is not included."
-                    ),
-                };
+                let msg = restored_notice(&date, initial_settings.language);
                 emit_or_queue_notice(app.handle(), "warning", &msg, true);
             }
 
@@ -692,7 +835,7 @@ mod tests {
         conn.execute_batch("CREATE TABLE images(id, filepath)").unwrap();
         drop(conn);
         assert!(valid_recovery_backup(&backup));
-        let broken = replace_damaged_database(&path, &backup).unwrap();
+        let broken = replace_damaged_database(&path, &backup).unwrap().broken;
         assert_eq!(std::fs::read(broken).unwrap(), b"broken database");
         assert!(valid_recovery_backup(&path));
         assert!(backup_pre_v2_if_needed(&path, &dir.path().join("settings.json"),
@@ -729,6 +872,131 @@ mod tests {
         // Rotation must never count or remove the upgrade snapshot.
         db::schema::prune_backups(&db, 0);
         assert!(snapshot.is_file() && !older.exists());
+    }
+
+    #[test]
+    fn a_lost_library_is_restored_only_when_the_user_agrees() {
+        let rows = |path: &Path| -> i64 {
+            rusqlite::Connection::open(path).unwrap()
+                .query_row("SELECT COUNT(*) FROM images", [], |r| r.get(0)).unwrap()
+        };
+        let no_error = |_: &str, body: &str| panic!("{body}");
+        for emptied in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("Shiori.db");
+            let backups = dir.path().join("backups");
+            let wal = dir.path().join("Shiori.db-wal");
+            let never = |_: &str, _: &str| -> bool { panic!("asked without a reason") };
+
+            // A new user, and one whose only copy holds nothing.
+            assert!(offer_to_restore_lost_library(&db, Lang::Ja, never, no_error));
+            std::fs::create_dir_all(&backups).unwrap();
+            let good = backups.join("Shiori-20261202-000000.db");
+            let conn = rusqlite::Connection::open(&good).unwrap();
+            conn.execute_batch("CREATE TABLE images(id INTEGER PRIMARY KEY, filepath)").unwrap();
+            assert!(offer_to_restore_lost_library(&db, Lang::Ja, never, no_error));
+            conn.execute_batch("INSERT INTO images(filepath) VALUES('a.png'),('b.png')").unwrap();
+            drop(conn);
+
+            if emptied {
+                std::fs::write(&db, b"").unwrap();
+            }
+            // Left over from the lost file. It must not be applied to the restored one.
+            std::fs::write(&wal, b"stale").unwrap();
+            assert!(offer_to_restore_lost_library(&db, Lang::Ja, |_, body| {
+                assert!(body.contains(&backup_date_label(&good)));
+                assert!(body.contains("バックアップを残して空の一覧で始めます"));
+                true
+            }, no_error));
+            assert!(!wal.exists() && good.exists());
+            assert_eq!(rows(&db), 2);
+            let marker = consume_restore_marker(&db).unwrap();
+            assert!(restored_notice(&marker, Lang::Ja).starts_with(&backup_date_label(&good)));
+            // The library exists again, so the next launch does not ask.
+            assert!(offer_to_restore_lost_library(&db, Lang::Ja, never, no_error));
+
+            std::fs::remove_file(&db).unwrap();
+            std::fs::write(&wal, b"leftover").unwrap();
+            assert!(offer_to_restore_lost_library(&db, Lang::En, |_, _| false, no_error));
+            assert!(!db.exists() && !good.exists() && !wal.exists());
+            assert!(std::fs::read_dir(&backups).unwrap().flatten()
+                .any(|e| e.path().is_file() && std::fs::read(e.path()).unwrap() == b"leftover"));
+            assert_eq!(rows(&newest_recovery_backup(&db).unwrap()), 2);
+        }
+    }
+
+    #[test]
+    fn a_failed_decline_does_not_start_an_empty_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("Shiori.db");
+        let good = dir.path().join("backups/Shiori-20261202-000000.db");
+        std::fs::create_dir_all(good.parent().unwrap()).unwrap();
+        rusqlite::Connection::open(&good).unwrap()
+            .execute_batch("CREATE TABLE images(id INTEGER PRIMARY KEY, filepath); INSERT INTO images VALUES(1,'a.png')").unwrap();
+        let mut shown = false;
+        assert!(!offer_to_restore_lost_library(&db, Lang::En, |_, _| {
+            std::fs::rename(&good, dir.path().join("saved.db")).unwrap();
+            false
+        }, |_, _| shown = true));
+        assert!(shown && !db.exists());
+    }
+
+    #[test]
+    fn a_failed_restore_stops_startup_without_creating_a_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("Shiori.db");
+        let good = dir.path().join("backups").join("Shiori-20261202-000000.db");
+        std::fs::create_dir_all(good.parent().unwrap()).unwrap();
+        rusqlite::Connection::open(&good).unwrap()
+            .execute_batch("CREATE TABLE images(id INTEGER PRIMARY KEY, filepath); INSERT INTO images VALUES(1,'a.png')").unwrap();
+        let mut shown = false;
+        assert!(!offer_to_restore_lost_library(&db, Lang::Ja, |_, _| {
+            std::fs::remove_file(&good).unwrap();
+            true
+        }, |_, _| shown = true));
+        assert!(shown && !db.exists());
+    }
+
+    #[test]
+    fn losing_the_library_file_does_not_rotate_its_last_good_backup_away() {
+        for emptied in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("Shiori.db");
+            let backups = dir.path().join("backups");
+            std::fs::create_dir_all(&backups).unwrap();
+            let make = |name: &str, rows: usize, hours: u64| {
+                let path = backups.join(name);
+                let conn = rusqlite::Connection::open(&path).unwrap();
+                conn.execute_batch("CREATE TABLE images(id INTEGER PRIMARY KEY, filepath)").unwrap();
+                for _ in 0..rows {
+                    conn.execute("INSERT INTO images(filepath) VALUES('a.png')", []).unwrap();
+                }
+                drop(conn);
+                std::fs::OpenOptions::new().write(true).open(&path).unwrap()
+                    .set_modified(std::time::SystemTime::now() - Duration::from_secs(hours * 3600)).unwrap();
+                path
+            };
+            make("Shiori-20261201-000000.db", 3, 60);
+            let good = make("Shiori-20261202-000000.db", 5, 40);
+            let empty = make("Shiori-20261203-000000.db", 0, 20);
+            if emptied {
+                std::fs::write(&db, b"").unwrap();
+            }
+            let kept = keep_backup_of_lost_database(&db, &good).expect("nothing was set aside");
+            assert!(!good.exists() && empty.exists());
+            // A week of copies of the new, nearly empty library.
+            db::schema::prune_backups(&db, 0);
+            assert!(kept.is_file());
+            assert_eq!(newest_recovery_backup(&db), Some(kept.clone()));
+            let rows: i64 = rusqlite::Connection::open(&kept).unwrap()
+                .query_row("SELECT COUNT(*) FROM images", [], |r| r.get(0)).unwrap();
+            assert_eq!(rows, 5);
+
+            // An existing library is left alone, however its backups look.
+            make("Shiori-20261204-000000.db", 5, 1);
+            std::fs::write(&db, b"library").unwrap();
+            assert_eq!(keep_backup_of_lost_database(&db, &kept), None);
+        }
     }
 
     #[test]

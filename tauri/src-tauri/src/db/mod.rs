@@ -1,3 +1,4 @@
+pub mod live_backup;
 pub mod normalize;
 pub mod schema;
 pub mod tags;
@@ -123,6 +124,8 @@ pub struct ShioriDb {
     read_conn: Arc<Mutex<Connection>>,
     clip_frames_cache: Arc<Mutex<ClipFramesCache>>,
     pending_clips: PendingClips,
+    /// Locked before `conn`, never after it.
+    live_backup: Arc<Mutex<Option<live_backup::LiveBackup>>>,
 }
 
 fn write_image_paths(conn: &mut Connection, updates: &[(i64, String)]) -> rusqlite::Result<()> {
@@ -191,6 +194,7 @@ impl ShioriDb {
             read_conn: Arc::new(Mutex::new(read_conn)),
             clip_frames_cache: Arc::new(Mutex::new(ClipFramesCache::default())),
             pending_clips: PendingClips::default(),
+            live_backup: Arc::default(),
         })
     }
 
@@ -200,6 +204,9 @@ impl ShioriDb {
     pub fn checkpoint_for_exit(&self) {
         use std::time::{Duration, Instant};
         let deadline = Instant::now() + Duration::from_secs(2);
+        if let Err(err) = self.flush_until(Some(deadline)) {
+            crate::system::diag_log::log_warn(&format!("[live-backup] exit: {err}"));
+        }
         let conn = loop {
             match self.conn.try_lock() {
                 Ok(conn) => break conn,

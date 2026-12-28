@@ -849,6 +849,13 @@ impl Default for ReplayManager {
 }
 
 impl ReplayManager {
+    pub(crate) fn recording_or_saving(&self) -> bool {
+        self.saving.load(Ordering::SeqCst)
+            || self.active.try_lock().map_or(true, |active| {
+                active.as_ref().is_some_and(|session| session.frozen_since.is_none())
+            })
+    }
+
     fn can_run(&self, enabled: bool, connected: bool, manual_busy: bool) -> bool {
         enabled && connected && !manual_busy && !self.suspended.load(Ordering::SeqCst)
     }
@@ -1731,6 +1738,19 @@ mod tests {
                 assert!(duration.unwrap() >= if fps == 12 {29.} else {9.8});
             }
         }
+    }
+
+    #[test]
+    fn library_copy_waits_for_replay_save_and_session_changes() {
+        let manager = ReplayManager::default();
+        assert!(!manager.recording_or_saving());
+        manager.saving.store(true, Ordering::SeqCst);
+        assert!(manager.recording_or_saving());
+        manager.saving.store(false, Ordering::SeqCst);
+        let changing = manager.active.lock().unwrap();
+        assert!(manager.recording_or_saving());
+        drop(changing);
+        assert!(!manager.recording_or_saving());
     }
 
     #[test]

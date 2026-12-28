@@ -159,8 +159,24 @@ pub fn show_error_dialog(title: &str, body: &str) {
 /// (`MB_DEFBUTTON2`) so pressing Enter accidentally never destroys active work.
 #[cfg(windows)]
 pub fn show_confirm_dialog_default_no(title: &str, body: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::MB_DEFBUTTON2;
+    confirm_dialog(title, body, MB_DEFBUTTON2)
+}
+
+/// Same dialog with Yes as the default button, for questions where Yes loses nothing.
+#[cfg(windows)]
+pub fn show_confirm_dialog(title: &str, body: &str) -> bool {
+    confirm_dialog(title, body, Default::default())
+}
+
+#[cfg(windows)]
+fn confirm_dialog(
+    title: &str,
+    body: &str,
+    default_button: windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE,
+) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
-        MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNO,
+        MessageBoxW, IDYES, MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNO,
     };
     use windows_core::HSTRING;
 
@@ -171,10 +187,15 @@ pub fn show_confirm_dialog_default_no(title: &str, body: &str) -> bool {
             None,
             &body_w,
             &title_w,
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND,
+            MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND | default_button,
         )
     };
     res == IDYES
+}
+
+#[cfg(not(windows))]
+pub fn show_confirm_dialog(_title: &str, _body: &str) -> bool {
+    false
 }
 
 #[cfg(not(windows))]

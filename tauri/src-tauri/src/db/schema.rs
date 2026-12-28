@@ -4,6 +4,7 @@ use std::time::{Duration, SystemTime};
 use chrono::Local;
 use rusqlite::Connection;
 
+use crate::db::live_backup::{apply_changes, backup_time, LATEST_PREFIX};
 use crate::db::normalize::{build_search_text_with_ocr, url_host, SEARCH_NORMALIZE_VERSION};
 
 /// Matches `app/src/main/db/db-maintenance.ts` (`SCHEMA_VERSION`).
@@ -12,6 +13,7 @@ pub const BACKUP_KEEP: usize = 7;
 pub const BACKUP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
 const BROKEN_MARK: &str = "broken";
+const KEPT_PREFIX: &str = "kept-";
 
 #[derive(Debug, Default)]
 pub struct InitDbReport {
@@ -437,6 +439,10 @@ fn db_stem(db_path: &Path) -> String {
         .to_string()
 }
 
+fn quote_path(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "''"))
+}
+
 pub fn backup_database(conn: &Connection, db_path: &Path) -> Result<PathBuf, String> {
     let dir = backup_dir_for(db_path);
     std::fs::create_dir_all(&dir)
@@ -451,8 +457,7 @@ pub fn backup_database(conn: &Connection, db_path: &Path) -> Result<PathBuf, Str
         serial += 1;
     }
 
-    let escaped = dest.to_string_lossy().replace('\'', "''");
-    if let Err(err) = conn.execute_batch(&format!("VACUUM INTO '{escaped}'")) {
+    if let Err(err) = conn.execute_batch(&format!("VACUUM INTO {}", quote_path(&dest))) {
         let _ = std::fs::remove_file(&dest);
         return Err(format!("VACUUM INTO backup failed: {err}"));
     }
@@ -491,26 +496,47 @@ pub fn list_backups(db_path: &Path) -> Vec<PathBuf> {
 }
 
 /// Copies a damaged database can be restored from, newest first. Unlike `list_backups` this
-/// includes the snapshots taken before the v2 upgrade, which rotation must never remove.
+/// includes the copy that follows the library (`live_backup`), the snapshots taken before the
+/// v2 upgrade and the copies kept by `set_backup_aside`, which rotation must never remove.
 pub fn list_recovery_backups(db_path: &Path) -> Vec<PathBuf> {
-    let mtime = |p: &PathBuf| {
-        std::fs::metadata(p)
-            .and_then(|m| m.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH)
-    };
     let name = db_path.file_name().unwrap_or_default();
     let mut items = list_backups(db_path);
     if let Ok(entries) = std::fs::read_dir(backup_dir_for(db_path)) {
         items.extend(
             entries
                 .flatten()
-                .filter(|e| e.file_name().to_string_lossy().starts_with("pre-v2"))
+                .filter(|e| {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    name.starts_with("pre-v2") || name.starts_with(KEPT_PREFIX)
+                        || super::live_backup::is_live_dir(&e.path())
+                })
                 .map(|e| e.path().join(name))
                 .filter(|p| p.is_file()),
         );
     }
-    items.sort_by_key(|p| std::cmp::Reverse(mtime(p)));
+    items.sort_by_cached_key(|p| std::cmp::Reverse(backup_time(p)));
     items
+}
+
+/// Moves a backup to where nothing removes it. A rename needs no disk space and keeps its date.
+pub fn set_backup_aside(db_path: &Path, backup: &Path) -> std::io::Result<PathBuf> {
+    let parent = backup.parent().unwrap_or(backup);
+    let parent_name = parent.file_name().unwrap_or_default().to_string_lossy();
+    if parent_name.starts_with(LATEST_PREFIX) {
+        let dir = backup_dir_for(db_path).join(format!("{KEPT_PREFIX}{parent_name}"));
+        std::fs::rename(parent, &dir)?;
+        return Ok(dir.join(backup.file_name().unwrap_or_default()));
+    }
+    let stem = backup.file_stem().unwrap_or_default().to_string_lossy();
+    let dir = backup_dir_for(db_path).join(format!("{KEPT_PREFIX}{stem}-{}", uuid::Uuid::new_v4()));
+    // Never replace a previously kept backup, even when filenames collide.
+    std::fs::create_dir(&dir)?;
+    let kept = dir.join(db_path.file_name().unwrap_or_default());
+    if let Err(err) = std::fs::rename(backup, &kept) {
+        let _ = std::fs::remove_dir(&dir);
+        return Err(err);
+    }
+    Ok(kept)
 }
 
 pub fn backup_is_due(db_path: &Path, interval: Duration) -> bool {
@@ -536,19 +562,55 @@ pub fn prune_backups(db_path: &Path, keep: usize) -> Vec<PathBuf> {
     removed
 }
 
+pub struct Restored {
+    /// Where the damaged file was kept. Nothing is there if Shiori.db was missing.
+    pub broken: PathBuf,
+    pub with_recent_changes: bool,
+}
+
+/// SQLite must not replay a missing library's journals into a new, empty one.
+pub fn quarantine_orphan_journals(db_path: &Path) -> std::io::Result<()> {
+    let dir = backup_dir_for(db_path);
+    let prefix = format!("{}-{BROKEN_MARK}-{}.db", db_stem(db_path), uuid::Uuid::new_v4());
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let src = PathBuf::from(format!("{}{suffix}", db_path.display()));
+        if src.try_exists()? {
+            std::fs::create_dir_all(&dir)?;
+            std::fs::rename(src, dir.join(format!("{prefix}{suffix}")))?;
+        }
+    }
+    Ok(())
+}
+
 /// Stage the restore before touching the broken DB. Avoid a missing Shiori.db
 /// on restart if the disk fills up during recovery.
-pub fn replace_damaged_database(db_path: &Path, backup: &Path) -> Result<PathBuf, String> {
-    fn replace(db_path: &Path, backup: &Path) -> std::io::Result<PathBuf> {
+pub fn replace_damaged_database(db_path: &Path, backup: &Path) -> Result<Restored, String> {
+    fn stage(dir: &Path, backup: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+        let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+        std::io::copy(&mut std::fs::File::open(backup)?, &mut staged)?;
+        Ok(staged)
+    }
+    fn replace(db_path: &Path, backup: &Path) -> std::io::Result<Restored> {
         let dir = backup_dir_for(db_path);
         std::fs::create_dir_all(&dir)?;
         let broken = dir.join(format!("{}-{BROKEN_MARK}-{}.db", db_stem(db_path), uuid::Uuid::new_v4()));
-        let mut staged = tempfile::NamedTempFile::new_in(&dir)?;
-        std::io::copy(&mut std::fs::File::open(backup)?, &mut staged)?;
+        let mut staged = stage(&dir, backup)?;
+        let with_recent_changes = match apply_changes(staged.path(), backup) {
+            Ok(applied) => applied,
+            Err(err) => {
+                crate::system::diag_log::log_warn(&format!("[live-backup] recent changes not restored: {err}"));
+                drop(staged);
+                staged = stage(&dir, backup)?;
+                false
+            }
+        };
         staged.as_file().sync_all()?;
-        let mut saved = std::fs::OpenOptions::new().create_new(true).write(true).open(&broken)?;
-        std::io::copy(&mut std::fs::File::open(db_path)?, &mut saved)?;
-        saved.sync_all()?;
+        // A lost database has no file to keep, but its old WAL must still be moved away.
+        if db_path.try_exists()? {
+            let mut saved = std::fs::OpenOptions::new().create_new(true).write(true).open(&broken)?;
+            std::io::copy(&mut std::fs::File::open(db_path)?, &mut saved)?;
+            saved.sync_all()?;
+        }
         let mut moved = Vec::new();
         let result = (|| {
             for suffix in ["-wal", "-shm", "-journal"] {
@@ -560,7 +622,7 @@ pub fn replace_damaged_database(db_path: &Path, backup: &Path) -> Result<PathBuf
                 }
             }
             staged.persist(db_path).map_err(|e| e.error)?;
-            Ok(broken)
+            Ok(Restored { broken, with_recent_changes })
         })();
         if result.is_err() {
             for (src, dst) in moved {
@@ -664,7 +726,7 @@ mod tests {
         std::fs::write(&wal, b"stale-wal").unwrap();
         assert!(replace_damaged_database(&db_path, &tmp.path().join("missing")).is_err());
         assert!(db_path.exists() && wal.exists());
-        let moved = replace_damaged_database(&db_path, &backup).unwrap();
+        let moved = replace_damaged_database(&db_path, &backup).unwrap().broken;
         assert!(moved.is_file());
         assert!(db_path.exists());
         assert!(!wal.exists());
