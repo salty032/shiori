@@ -178,10 +178,14 @@ export default function VideoTrimmer({ image, onClose, onTrimmed }: Props) {
     const v = videoRef.current
     if (!v || !playing) return
     const stop = watchVideoFrames(v, (meta) => {
+      if (v.paused || v.seeking) return
       if (meta.mediaTime >= exportOutSec - FRAME_EPS) {
         v.currentTime = inSec
+        displayedSecRef.current = inSec
         updatePosRef.current(inSec)
       } else {
+        // 止めた後のコマ送りはここから動く。書かないと、再生を始めた位置から動いてしまう。
+        displayedSecRef.current = meta.mediaTime
         updatePosRef.current(meta.mediaTime)
       }
     })
@@ -296,6 +300,23 @@ export default function VideoTrimmer({ image, onClose, onTrimmed }: Props) {
     if (v) { v.pause(); seekSeqRef.current += 1; v.currentTime = seekSecOf(idx); displayedSecRef.current = framePts[idx] }
     playRowRef.current = idx
     updatePos(framePts[idx])
+  }
+
+  // 再生中はコマ表に使わない絵も流れる。止めたときは IN/OUT の選択と同じ行を映す。
+  // コマ送りやマーカー移動が先にシークを始めた場合は、その行を優先する。
+  function handlePause(): void {
+    setPlaying(false)
+    const v = videoRef.current
+    if (!v || !v.paused || v.seeking || v.ended || !hasTable || draggingRef.current) return
+    const shown = displayedSecRef.current
+    const sec = supportsVideoFrameCallback(v) && Math.abs(shown - v.currentTime) < step
+      ? shown : v.currentTime
+    const idx = rowAt(playRowRef.current, sec)
+    playRowRef.current = idx
+    displayedSecRef.current = framePts[idx]
+    updatePos(framePts[idx])
+    const target = seekSecOf(idx)
+    if (Math.abs(v.currentTime - target) > FRAME_EPS) v.currentTime = target
   }
 
   // 開始・終了を 1 コマずつ動かす。**抜けでは止まらない**（切れる場所は絵のある行だけ。frameStep.ts）。
@@ -655,7 +676,7 @@ export default function VideoTrimmer({ image, onClose, onTrimmed }: Props) {
                 updatePos(inSec)
               }
             }}
-            onPause={() => setPlaying(false)}
+            onPause={handlePause}
             onEnded={(e) => {
               // 最終コマより先には rVFC が来ないため、末尾までの範囲は ended で戻す。
               const v = e.currentTarget

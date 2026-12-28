@@ -298,7 +298,7 @@ export function useFramePosition({
     v.currentTime = target
   }
 
-  // 止めた位置を、番号のコマが使っている絵へ寄せる（シークバーから指を離したとき）。
+  // 止めた位置を、番号のコマが使っている絵へ寄せる（一時停止・開いた直後・再生し終えたとき・シークバーから指を離したとき）。
   //
   // **録画ファイルには素材 1 コマにつき 2 枚ほど絵があり、表が使うのはそのうち 1 枚だけ。**
   // 使っていない方で止まると、その絵がもう次のコマのものであることがある（テスト動画の
@@ -312,6 +312,17 @@ export function useFramePosition({
     if (Math.abs(v.currentTime - target) < FRAME_EPS) return
     selfSeekRef.current = true
     v.currentTime = target
+  }
+
+  // 再生が止まった。追っていた添字が再生位置と 2 行以上離れていれば、再生位置から引き直す。
+  // 絵が映った知らせが途切れると添字だけ古いまま残り、寄せる絵が何コマも前へ戻る。1 行の差は
+  // 絵が再生位置より先に映っただけなので、映った方（追っていた添字）を使う。
+  function playbackStopped(): void {
+    const v = videoRef.current
+    const pts = framesRef.current?.pts
+    if (!v || !pts || pts.length === 0) return
+    const idx = findFrameIdx(pts, v.currentTime)
+    if (frameIdxRef.current === null || Math.abs(frameIdxRef.current - idx) > 1) frameIdxRef.current = idx
   }
 
   // **流れ始めたらコマ送りの添字を捨てる。** 位置は seeked を出さずに進むので、
@@ -350,6 +361,7 @@ export function useFramePosition({
     stepFrame,
     goToFrame,
     snapToShownFrame,
+    playbackStopped,
     forgetPosition,
     followPlayback,
   }

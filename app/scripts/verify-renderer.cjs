@@ -1,4 +1,4 @@
-// Render the real UI in a hidden Electron window, using generated media and the demo API.
+// Render the real UI in an off-screen Electron window, using generated media and the demo API.
 // No installed-app data, browser extension, or streaming service is accessed.
 const { spawnSync, execFileSync } = require('node:child_process')
 const { createServer } = require('node:http')
@@ -20,6 +20,8 @@ const mediaDir = mkdtempSync(join(tmpdir(), 'shiori-renderer-'))
 const mediaPath = join(mediaDir, 'clip.webm')
 app.setPath('userData', mediaDir)
 app.commandLine.appendSwitch('disable-gpu-shader-disk-cache')
+// 画面の外の窓を「隠れている」と判断させない（下の showInactive の注記）。
+app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion')
 let server
 let win
 
@@ -65,8 +67,11 @@ async function run() {
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   await app.whenReady()
-  win = new BrowserWindow({ show: false, width: 1280, height: 800,
+  // 画面の外に、前面を奪わずに出す。隠したままだと、再生中に絵が映った知らせ（requestVideoFrameCallback）が
+  // 飛び飛びになり、止めた位置の確認が実際の画面と違う結果になる。
+  win = new BrowserWindow({ show: false, x: -4000, y: 0, focusable: false, skipTaskbar: true, width: 1280, height: 800,
     webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false } })
+  win.showInactive()
   const errors = []
   win.webContents.on('console-message', (event) => { if (event.level === 'error') errors.push(event.message) })
   await win.loadURL(`http://127.0.0.1:${server.address().port}/shiori/`)
@@ -190,6 +195,16 @@ async function checkFrameStepping(evaluate, until, click, mouseClick) {
       throw new Error(`${what}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`)
     }
   }
+  // 流れている動画を、映った絵 f（何枚目か）が条件に合った瞬間に止め、f を返す。
+  const playUntil = (condition) => `new Promise((resolve, reject) => {
+    const v = ${video}
+    const timer = setTimeout(() => reject(new Error('no matching picture')), 5000)
+    const tick = (_now, meta) => {
+      const f = Math.round(meta.mediaTime * 24)
+      if (${condition}) { v.pause(); clearTimeout(timer); resolve(f) } else v.requestVideoFrameCallback(tick)
+    }
+    v.requestVideoFrameCallback(tick)
+  })`
   const key = (target, k) => `${target}.dispatchEvent(new KeyboardEvent('keydown', { key: '${k}', bubbles: true }))`
 
   await evaluate(`document.querySelector('[data-img-id="1"]').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`)
@@ -243,6 +258,47 @@ async function checkFrameStepping(evaluate, until, click, mouseClick) {
   await evaluate(key('window', 'Escape'))
   await new Promise((resolve) => setTimeout(resolve, 180))
 
+  // 止めたら、番号のコマが使う絵を出す。表は 2,4,…,20 枚目だけを使い、0・1 枚目（表の始まる前）、奇数枚目、
+  // 21 枚目より後ろ（最後のコマより後）は使わない絵。開いた直後・一時停止・再生し終えたときの 3 つを見る。
+  const used = Array.from({ length: 10 }, (_, k) => 2 * k + 2)
+  await evaluate(`void (() => {
+    window.smokeGetClipFrames = window.api.getClipFrames
+    const pts = ${JSON.stringify(used)}.map(f => f / 24)
+    const table = { pts, dur: pts.map(() => 1 / 24), sourceBased: true, quality: pts.map(() => 0), gaps: [] }
+    window.api.getClipFrames = () => new Promise((resolve) => { window.releaseSmokeFrames = () => resolve(table) })
+    window.releaseSmokeFrames = null
+  })()`)
+  async function expectStopped(what, number) {
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    await until(`!${video}.seeking`)
+    const text = await evaluate(`[...document.querySelectorAll('span')].map(e => e.textContent).filter(t => /^コマ \\d+ /.test(t)).pop() ?? ''`)
+    const level = await evaluate(brightness)
+    const shown = levels.reduce((best, l, f) => (Math.abs(l - level) < Math.abs(levels[best] - level) ? f : best), 0)
+    expectFrames(`${what} (number, picture)`, [Number(/\d+/.exec(text)?.[0]), shown], [number, used[number - 1]])
+  }
+  await evaluate(`document.querySelector('[data-img-id="1"]').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`)
+  await until(`document.querySelectorAll('video').length === 2 && Boolean(window.releaseSmokeFrames)`)
+  await until(`${video}.readyState >= 2`)
+  await evaluate(`void (${video}.pause(), ${video}.currentTime = 0)`)
+  await until(`!${video}.seeking`)
+  await evaluate(`window.releaseSmokeFrames()`)
+  await expectStopped('viewer opened before the first row', 1)
+  // 使わない絵が映った瞬間に止める。
+  await evaluate(`${video}.play()`)
+  const stoppedAt = await evaluate(playUntil('f >= 7 && f % 2 === 1'))
+  await expectStopped('viewer paused', (stoppedAt - 1) / 2)
+  await evaluate(`new Promise((resolve) => { const v = ${video}; v.addEventListener('ended', () => resolve(), { once: true }); void v.play() })`)
+  await expectStopped('viewer played to the end', used.length)
+  // 最後のコマへ戻した後も、もう一度押せば先頭から流れる（残りだけ流れて終わらない）。
+  await evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true }))`)
+  await until(`!${video}.paused`)
+  const restarted = await evaluate(`${video}.currentTime`)
+  if (restarted > 0.5) throw new Error(`viewer replay started at ${restarted}s instead of the beginning`)
+  await evaluate(`${video}.pause()`)
+  await evaluate(`void (window.api.getClipFrames = window.smokeGetClipFrames)`)
+  await evaluate(key('window', 'Escape'))
+  await new Promise((resolve) => setTimeout(resolve, 180))
+
   // 閉じた Escape で選択も外れるので、選び直して詳細パネルのボタンから開く。選択は本物のマウス操作でしか動かない。
   await mouseClick('[data-img-id="1"]')
   await until(`[...document.querySelectorAll('button')].some(b => b.textContent.trim() === '動画を編集')`)
@@ -252,6 +308,21 @@ async function checkFrameStepping(evaluate, until, click, mouseClick) {
   // トリミング画面：撮り逃しの行には止まるが、抜けでは止まらず 9 枚目から 12 枚目へ渡る。
   expectFrames('trimmer .', await press(key('document', '.'), 12), [1, 2, 3, 4, 5, 5, 6, 7, 8, 9, 12, 13])
   expectFrames('trimmer ,', await press(key('document', ','), 3), [12, 9, 8])
+  // 表にない絵で止まったら、現在位置を IN/OUT にしたときの絵に揃える。
+  await evaluate(key('document', ' '))
+  await evaluate(playUntil('f === 10 || f === 11'))
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  await until(`!${video}.seeking`)
+  const trimLevel = await evaluate(brightness)
+  const trimFrame = levels.reduce((best, l, f) => Math.abs(l - trimLevel) < Math.abs(levels[best] - trimLevel) ? f : best, 0)
+  expectFrames('trimmer paused between rows', [trimFrame], [9])
+  // 再生して止めた後のコマ送りは、止めた位置から動く（再生を始めた位置からではない）。
+  await evaluate(key('document', ' '))
+  const paused = await evaluate(playUntil('f >= 14'))
+  expectFrames('trimmer . after playback', await press(key('document', '.'), 1), [paused + 1])
+  await evaluate(key('document', ' '))
+  const pausedAgain = await evaluate(playUntil('f >= 14 && f <= 20'))
+  expectFrames('trimmer , after playback', await press(key('document', ','), 1), [pausedAgain - 1])
   const stepButton = (card, label) => `[...document.querySelectorAll('button')].filter(b => b.textContent.trim() === '${label}')[${card}].click()`
   // 開始（左の ±1f）と終了（右の ±1f）。終了は末尾の 23 枚目から戻り、開始（12 枚目）の 1 行後ろで止まる。
   expectFrames('trimmer IN +1f', await press(stepButton(0, '+1f'), 11), [1, 2, 3, 4, 5, 5, 6, 7, 8, 9, 12])

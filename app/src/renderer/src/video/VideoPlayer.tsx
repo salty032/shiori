@@ -145,6 +145,9 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
   const pendingMissSeekRef = useRef<{ row: number; target: number } | null>(null)
   const activeSeekRowRef = useRef<number | null>(null)
   const lastStepDirRef = useRef(0)
+  // 再生し終えて最後のコマの絵へ寄せた位置。終端そのものではなくなるので、もう一度押したときに
+  // 先頭から流すかをこれで見分ける。
+  const endedAtRef = useRef<number | null>(null)
 
   function clearSyncTimer(): void {
     if (syncTimerRef.current) {
@@ -302,6 +305,7 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
       activeSeekRowRef.current = null
       overlayRowRef.current = null
       lastStepDirRef.current = 0
+      endedAtRef.current = null
       prefetcherRef.current?.dispose()
       prefetcherRef.current = null
     }
@@ -329,7 +333,7 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
   // 付け直さずに、呼ぶ時点の最新を使う。
   const frameActionsRef = useLatestRef({
     moveFrames: position.moveFrames, refreshFrameReadout: position.refreshFrameReadout, goToFrame, currentFrameIdx,
-    peekNextRow: position.peekNextRow, updateVcTime, stepSec
+    peekNextRow: position.peekNextRow, updateVcTime, stepSec, snapWhenStopped
   })
   const followPlaybackRef = useLatestRef(position.followPlayback)
 
@@ -374,6 +378,23 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
   function snapToFrameShown(): void {
     snapAfterScrubRef.current = false
     position.snapToShownFrame()
+  }
+
+  // コマ送りの移動がまだ動画の位置へ反映されていないか（先読みの絵を重ねている間・前のシーク待ち）。
+  function stepInFlight(): boolean {
+    return pendingVideoSyncRef.current !== null || pendingMissSeekRef.current !== null
+  }
+
+  // 止まっているなら、番号のコマが使っている絵へ寄せる。シークバーを掴んでいる間は指に逆らわず、
+  // コマ送り・コマ再生の途中は、そちらが同じ絵へ動かすので触らない。
+  function snapWhenStopped(): void {
+    const v = videoRef.current
+    if (!v || !v.paused || v.readyState < 2 || scrubbing || framePlayRef.current || stepInFlight()) return
+    // 自動再生が始まる前も paused なので、まだ一度も流れていなければ待つ。
+    if (v.autoplay && v.played.length === 0) return
+    const ended = v.ended
+    position.snapToShownFrame()
+    if (ended) endedAtRef.current = v.currentTime
   }
 
   // シークが終わったとき。添字を引き直してから、待っている行き先があればそこへ進む。
@@ -489,7 +510,8 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
       // 終端で止まっているところで押すのがいちばん普通の流れ（コマ再生側も同じ扱い）。
       // play() だけでもブラウザが先頭へ戻すが、それだとシークバーとコマ表示は
       // 戻ったことを知らないまま一瞬右端に残る。
-      if (v.ended) { v.currentTime = 0; updateVcTime(0) }
+      const ended = v.ended || (endedAtRef.current !== null && Math.abs(v.currentTime - endedAtRef.current) < FRAME_EPS)
+      if (ended) { v.currentTime = 0; updateVcTime(0) }
       v.play()
       return
     }
@@ -573,7 +595,12 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
   //
   // playing も見る：再生中は書き換えを止めているので、止めた瞬間に最後のコマへ追いつかせる
   // 必要がある（これが無いと、再生して止めたときだけ古い番号が残る）。
-  useEffect(() => { frameActionsRef.current.refreshFrameReadout() }, [readout, t, playing, frameActionsRef])
+  // 絵も同じときに寄せる。録画ファイルには表が使わない絵（次のコマの絵のことがある）も入っていて、
+  // そこで止まると番号と違う絵が見え、タイムシートにも 1 コマ早く打ってしまう。
+  useEffect(() => {
+    frameActionsRef.current.refreshFrameReadout()
+    if (!playing) frameActionsRef.current.snapWhenStopped()
+  }, [readout, t, playing, frameActionsRef])
 
   useEffect(() => {
     if (pauseWhen) { videoRef.current?.pause(); setFramePlay(false) }
@@ -705,10 +732,15 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
             setFramePlay(false)
             position.forgetPosition()
           }}
-          onPause={() => { setPlaying(false); lastStepDirRef.current = 0; warmAtCurrent(0) }}
+          onPause={() => {
+            if (!stepInFlight()) position.playbackStopped()
+            setPlaying(false)
+            lastStepDirRef.current = 0
+            warmAtCurrent(0)
+          }}
           // シークバー操作など、コマ送り以外で位置が動いたときに添字を引き直す。
           onSeeked={handleSeeked}
-          onLoadedData={() => { syncFrameIdx(); warmAtCurrent(0) }}
+          onLoadedData={() => { syncFrameIdx(); warmAtCurrent(0); snapWhenStopped() }}
           // 再生し終えたら**終端に残す**。以前はここで頭出しに戻していたため、
           // 最後まで見た瞬間にバーが左端へ飛び、コマ表示も 1 コマ目に戻っていた
           // （コマ再生で終わったときは最後のコマに留まるので、同じ「終わった」でも
