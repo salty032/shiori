@@ -278,6 +278,35 @@ impl CaptureTiming<'_> {
             });
             chosen.push(pick);
         }
+        // A seek can put both notifications at nearly the same instant. The
+        // nearest clock may belong to the old scene, whose picture rejected
+        // this capture. Require independent evidence for the following row.
+        for k in 1..rows.len().saturating_sub(1) {
+            if !rows[k].after_seek || chosen[k - 1].is_some() || chosen[k].is_some() {
+                continue;
+            }
+            let q = first + k;
+            let j = self.indices[q];
+            if self.indices[q - 1] + 1 != j || self.indices[q + 1] != j + 1
+                || picks[j].is_some() || rows[k + 1].after_seek
+            {
+                continue;
+            }
+            let (Some((i, _)), Some(next)) = (picks[j - 1], chosen[k + 1]) else { continue };
+            let distance = (self.drawn[i] - self.source[j].display_at - delay).abs();
+            if i + 1 != next || distance >= half
+                || distance >= (self.drawn[i] - self.source[j + 1].display_at - delay).abs()
+            {
+                continue;
+            }
+            let Some(image) = recorded[i].as_deref() else { continue };
+            let score = cosine_sim(image, own[q].as_deref()?);
+            if score >= CLOCK_SIMILARITY && agrees(q, image, score)
+                && cosine_sim(image, own[q - 1].as_deref()?) < ROW_SIMILARITY
+            {
+                chosen[k] = Some(i);
+            }
+        }
         // Two captures can be almost equally near a frame's time, and grain blurs the comparison
         // enough for the previous drawing to pass. When the browser showed a change but both rows
         // hold the same recorded picture, one is wrong: take another capture of that frame's own
@@ -1417,6 +1446,38 @@ mod tests {
             source: &[], indices: &[], drawn: &[], offset: 22.0, period: 40.0,
         };
         assert!(clock.measured_delay(&own, &own).is_none());
+    }
+
+    #[test]
+    fn seek_landing_can_use_a_capture_rejected_by_the_previous_scene() {
+        let pictures: Vec<_> = (0..48).map(|k| make_pattern(k / 2)).collect();
+        let source: Vec<_> = pictures.iter().enumerate().map(|(k, image)| SourceFrame {
+            media_time: k as f64 * 0.04 + if k >= 24 { 10.0 } else { 0.0 },
+            display_at: k as f64 * 40.0 - if k > 24 { 69.0 } else if k == 24 { 39.0 } else { 0.0 },
+            presented_frames: Some(k as i64 + 1),
+            seek_id: Some(u64::from(k >= 24)),
+            thumb: Some(b64(image)),
+        }).collect();
+        for delay in [4.0, 34.0] {
+            let mut drawn: Vec<_> = source.iter().map(|r| r.display_at + delay).collect();
+            // One capture for two notifications. Only the new scene matches.
+            drawn.remove(24);
+            let mut captured = pictures.clone();
+            captured.remove(23);
+            let result = rematch_from_pictures(&source, &drawn, &captured, true).unwrap();
+            let seek = result.matches.iter().position(|r| r.after_seek).unwrap();
+            assert!(!result.matches[seek - 1].captured);
+            assert!(result.matches[seek].captured);
+            assert_eq!(result.matches[seek].frame_index, 23);
+            assert_eq!(result.matches[seek + 1].frame_index, 24);
+
+            // Without the next capture, a held picture is ambiguous.
+            captured.remove(24);
+            drawn.remove(24);
+            let result = rematch_from_pictures(&source, &drawn, &captured, true).unwrap();
+            let landing = result.matches.iter().find(|r| r.after_seek).unwrap();
+            assert!(!landing.captured);
+        }
     }
 
     #[test]
