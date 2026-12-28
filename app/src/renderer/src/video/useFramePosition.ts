@@ -67,6 +67,8 @@ export function useFramePosition({
   // 自分のコマ送りによるシークかどうか。自分で動かした直後に外部同期（onSeeked）が
   // 添字を引き直すと、上と同じ書き戻しが起きるため 1 回だけ読み飛ばす。
   const selfSeekRef = useRef(false)
+  // タイムシートへ打つために止めた位置を、次に流すまで動かさない（stopHere）。
+  const heldRef = useRef(false)
   // 最後にタイムシートへ知らせた位置（同じ位置を二度知らせないため）。
   const lastNotifiedFrameRef = useRef<string | null>(null)
   // コマ表の取得が終わるまでに押されたコマ送りの正味の量（MAX_PENDING_STEPS で頭打ち）。
@@ -108,6 +110,7 @@ export function useFramePosition({
     gapOffsetRef.current = 0
     lastNotifiedFrameRef.current = null
     selfSeekRef.current = false
+    heldRef.current = false
     pendingStepsRef.current = 0
     setFrameEnd(null)
     if (!preloadFrameTable) { setReadoutKind('off'); return }
@@ -318,6 +321,7 @@ export function useFramePosition({
   // 絵が映った知らせが途切れると添字だけ古いまま残り、寄せる絵が何コマも前へ戻る。1 行の差は
   // 絵が再生位置より先に映っただけなので、映った方（追っていた添字）を使う。
   function playbackStopped(): void {
+    if (heldRef.current) return
     const v = videoRef.current
     const pts = framesRef.current?.pts
     if (!v || !pts || pts.length === 0) return
@@ -325,11 +329,26 @@ export function useFramePosition({
     if (frameIdxRef.current === null || Math.abs(frameIdxRef.current - idx) > 1) frameIdxRef.current = idx
   }
 
+  // タイムシートへ打つ直前に呼ぶ。流れていれば止め、いま映っているコマを返す。
+  // **返したコマは、次に流すまで動かさない。** 止めた直後にも「絵が映った」知らせや pause の引き直しが
+  // 遅れて届く。そこで 1 コマ動くと、記入したコマと画面に出るコマが食い違う。
+  function stopHere(): FramePos {
+    const v = videoRef.current
+    if (v && !v.paused) {
+      v.pause()
+      playbackStopped()
+      heldRef.current = true
+    }
+    refreshFrameReadout()
+    return { idx: currentFrameIdx(), gap: gapOffsetRef.current }
+  }
+
   // **流れ始めたらコマ送りの添字を捨てる。** 位置は seeked を出さずに進むので、
   // 持ったままだと止めたときにはもう別のコマに居る。以前はここが残っていたため、
   // 少し流してからコマ送りを押すと、最後に送った場所へ戻ってから 1 コマ動いていた
   // （コマ表示も、止めた瞬間に古い番号が出ていた）。
   function forgetPosition(): void {
+    heldRef.current = false
     frameIdxRef.current = null
     gapOffsetRef.current = 0
   }
@@ -339,6 +358,7 @@ export function useFramePosition({
   // **コマ表示は書き換えない**——再生中は毎フレーム値が変わるため、書き換えると番号も
   // 「撮り逃し / 要注意」の注記も高速に明滅して読めたものではなくなる。
   function followPlayback(mediaTime: number): void {
+    if (heldRef.current) return
     const pts = framesRef.current?.pts
     if (pts && pts.length > 0) { frameIdxRef.current = findFrameIdx(pts, mediaTime); gapOffsetRef.current = 0 }
   }
@@ -362,6 +382,7 @@ export function useFramePosition({
     goToFrame,
     snapToShownFrame,
     playbackStopped,
+    stopHere,
     forgetPosition,
     followPlayback,
   }

@@ -126,7 +126,7 @@ async function run() {
   await click('データ')
   await until(`document.body.textContent.includes('1枚をエクスポート')`)
   if (errors.length) throw new Error(errors.join('\n'))
-  console.log('Electron renderer: video volume keys, frame stepping and settings tab lifecycle passed.')
+  console.log('Electron renderer: video volume keys, frame stepping, timesheet entry and settings tab lifecycle passed.')
 }
 
 // コマ送りを、ビューアとトリミング画面の実画面で押して確かめる。2 つは同じ計算（frameStep.ts）を使い、
@@ -206,6 +206,62 @@ async function checkFrameStepping(evaluate, until, click, mouseClick) {
     v.requestVideoFrameCallback(tick)
   })`
   const key = (target, k) => `${target}.dispatchEvent(new KeyboardEvent('keydown', { key: '${k}', bubbles: true }))`
+
+  // タイムシート：再生中に打つと、止まって、見えている絵のコマに入る（再生を始めたコマではない）。
+  // 7 枚目は撮り逃し（6 枚目と同じ絵）。前からある記入を消せるが、新しくは打てない。
+  async function checkTimesheet() {
+    const send = (k, init = '') => evaluate(`void document.body.dispatchEvent(new KeyboardEvent('keydown', { key: '${k}', ${init} bubbles: true, cancelable: true }))`)
+    await evaluate(`void (() => {
+      window.smokeSheetApi = { frames: window.api.getClipFrames, get: window.api.getTimesheet, save: window.api.saveTimesheet }
+      const f = Array.from({ length: 24 }, (_, i) => i)
+      window.api.getClipFrames = async () => ({ pts: f.map(i => (i === 7 ? 6 : i) / 24), dur: f.map(() => 1 / 24),
+        sourceBased: true, quality: f.map(i => i === 7 ? 1 : 0), gaps: [] })
+      window.api.getTimesheet = async () => '[[2,"5"],[7,"9"]]'
+      window.api.saveTimesheet = async (_id, data) => { window.smokeSheet = JSON.parse(data) }
+      window.smokeSheet = [[2, '5'], [7, '9']]
+    })()`)
+    const sheet = () => evaluate(`window.smokeSheet.map(m => m[0] + ':' + (m[1] ?? ''))`)
+    const toggle = `document.querySelector('button[title="タイムシートの表示を切り替える"]')`
+    await evaluate(`document.querySelector('[data-img-id="1"]').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`)
+    await until(`document.querySelectorAll('video').length === 2 && Boolean(${toggle})`)
+    await evaluate(`void (${video}.pause(), ${video}.currentTime = 2.5 / 24)`)
+    await until(`!${video}.seeking`)
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    await evaluate(`${toggle}.click()`)
+    await until(`Boolean(document.querySelector('[data-timesheet]'))`)
+    // 記入のあるコマの Enter は進むだけ。押しっぱなしでも打たない。
+    await send('Enter')
+    for (let i = 0; i < 3; i++) await send('Enter', 'repeat: true,')
+    expectFrames('sheet Enter on a typed cell', await sheet(), ['2:5', '7:9'])
+    // 再生中に打つ。
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    await evaluate(`void document.body.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true }))`)
+    const typedAt = await evaluate(playUntil('f >= 11').replace('v.pause()', `document.body.dispatchEvent(new KeyboardEvent('keydown', { key: '8', bubbles: true, cancelable: true }))`))
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    await until(`!${video}.seeking`)
+    if (!(await evaluate(`${video}.paused`))) throw new Error('typing in the sheet did not stop the video')
+    const text = await evaluate(`[...document.querySelectorAll('span')].map(e => e.textContent).filter(t => /^コマ \\d+ /.test(t)).pop() ?? ''`)
+    const level = await evaluate(brightness)
+    const shown = levels.reduce((best, l, f) => (Math.abs(l - level) < Math.abs(levels[best] - level) ? f : best), 0)
+    await send('Enter')
+    const typed = (await sheet()).find((m) => m.endsWith(':8'))
+    expectFrames('sheet typed during playback (seen, number, picture, entry)',
+      [typedAt, Number(/\d+/.exec(text)?.[0]) - 1, shown, typed], [typedAt, typedAt, typedAt, `${typedAt}:8`])
+    // 撮り逃しのコマ。
+    for (let i = 0; i < 24; i++) await send('ArrowUp')
+    for (let i = 0; i < 7; i++) await send('ArrowDown')
+    await send('4')
+    await send('Enter')
+    await send('ArrowUp')
+    if ((await sheet()).find((m) => m.startsWith('7:')) !== '7:9') throw new Error('sheet accepted an entry on a missed frame')
+    await send('Backspace')
+    if ((await sheet()).some((m) => m.startsWith('7:'))) throw new Error('sheet entry on a missed frame cannot be deleted')
+    await evaluate(`void Object.assign(window.api, { getClipFrames: window.smokeSheetApi.frames, getTimesheet: window.smokeSheetApi.get, saveTimesheet: window.smokeSheetApi.save })`)
+    await send('Escape')
+    await until(`!document.querySelector('[data-timesheet]')`)
+    await send('Escape')
+    await new Promise((resolve) => setTimeout(resolve, 180))
+  }
 
   await evaluate(`document.querySelector('[data-img-id="1"]').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`)
   await until(`document.querySelectorAll('video').length === 2`)
@@ -299,6 +355,8 @@ async function checkFrameStepping(evaluate, until, click, mouseClick) {
   await evaluate(key('window', 'Escape'))
   await new Promise((resolve) => setTimeout(resolve, 180))
 
+  await checkTimesheet()
+
   // 閉じた Escape で選択も外れるので、選び直して詳細パネルのボタンから開く。選択は本物のマウス操作でしか動かない。
   await mouseClick('[data-img-id="1"]')
   await until(`[...document.querySelectorAll('button')].some(b => b.textContent.trim() === '動画を編集')`)
@@ -324,9 +382,28 @@ async function checkFrameStepping(evaluate, until, click, mouseClick) {
   const pausedAgain = await evaluate(playUntil('f >= 14 && f <= 20'))
   expectFrames('trimmer , after playback', await press(key('document', ','), 1), [pausedAgain - 1])
   const stepButton = (card, label) => `[...document.querySelectorAll('button')].filter(b => b.textContent.trim() === '${label}')[${card}].click()`
+  // 「開始にする」の直後にコマ送りしても、指定は残る（0.2 秒待ってから決めていた頃は黙って取り消された）。
+  // 再生しながら押したときは、止まって映っている絵の行に決まる。
+  async function expectBoundary(what, boundary, frame) {
+    const time = `[...document.querySelectorAll('span')].filter(e => e.textContent === '${boundary}').map(e => e.nextElementSibling?.textContent ?? '').find(t => /^\\d+:/.test(t))`
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    expectFrames(what, [await evaluate(time)], [`0:${(frame / 24).toFixed(2).padStart(5, '0')}`])
+  }
+  const here = (await press(key('document', ','), 1))[0]
+  await evaluate(`${key('document', 'i')}; ${key('document', '.')}`)
+  await expectBoundary('trimmer I then .', 'IN', here)
+  await evaluate(key('document', ' '))
+  const inAt = await evaluate(playUntil('f >= 14 && f <= 20').replace('v.pause()', key('document', 'i')))
+  await expectBoundary('trimmer I during playback', 'IN', inAt)
+  if (!(await evaluate(`${video}.paused`))) throw new Error('trimmer I during playback did not stop the video')
+  // 開始を先頭へ戻し、下の ±1f の確認を同じ所から始める。
+  await press(stepButton(0, '−1f'), 24)
   // 開始（左の ±1f）と終了（右の ±1f）。終了は末尾の 23 枚目から戻り、開始（12 枚目）の 1 行後ろで止まる。
   expectFrames('trimmer IN +1f', await press(stepButton(0, '+1f'), 11), [1, 2, 3, 4, 5, 5, 6, 7, 8, 9, 12])
   expectFrames('trimmer OUT -1f', await press(stepButton(1, '−1f'), 12), [22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 13, 13])
+  const outAt = (await press(key('document', '.'), 3))[2]
+  await evaluate(`${key('document', 'o')}; ${key('document', ',')}`)
+  await expectBoundary('trimmer O then ,', 'OUT', outAt)
   await evaluate(key('document', 'Escape'))
   await until(`document.body.textContent.includes('閉じる')`)
   await click('閉じる')

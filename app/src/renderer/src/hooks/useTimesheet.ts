@@ -28,8 +28,9 @@ const SYMBOL_KEYS: Record<string, string> = {
 // 詳細は docs/TIMESHEET.md。
 //
 //   数字 / 英字 … 動画番号を打つ（半角英数字。東映と同じ）
-//   Enter      … 確定して次のコマへ。何も打っていなければ通し番号を振る
+//   Enter      … 確定して次のコマへ。空のマスなら通し番号を振り、記入のあるマスならそのまま進む
 //   Backspace  … 打ちかけを 1 文字消す。空なら現在コマの記入を消す
+//   再生中に打ったら、先に止めて、止めたコマに打つ
 //   ↑ / ↓      … 1 コマ戻る / 進む（, / . と同じ動き。東映のカーソル移動に合わせる）
 //   ← / →      … 打つ列を A〜G で移る（東映のカーソル移動に合わせる）
 //   Escape     … 打ちかけを捨てる。空なら表を閉じる
@@ -37,6 +38,8 @@ const SYMBOL_KEYS: Record<string, string> = {
 export type TimesheetPlayer = {
   stepFrame: (dir: number) => void
   goToFrame: (idx: number) => void
+  /** 流れていれば止め、いま映っているコマを返す */
+  stopHere: () => { idx: number; gap: number }
 }
 
 export function useTimesheet(imageId: number | null, fps: number | null) {
@@ -151,14 +154,30 @@ export function useTimesheet(imageId: number | null, fps: number | null) {
     const player = playerRef.current
 
     const bare = !e.ctrlKey && !e.metaKey && !e.altKey
-    // 推定抜けには保存先となる実測行が無い。撮り逃したコマは絵が無い。どちらも移動キーは通すが、
-    // 入力は受け取って捨てる。
-    // 保存済みの表を読めていないときも、同じく移動だけ通して入力は捨てる（loadState の注記）。
-    const inGap = currentGap > 0 || unseen.has(current) || !editable
+    // 打つ先のコマ。**再生中は current を使わない**——current は再生を始めたときのコマのままなので、
+    // 見ているコマと違う所に入り、前の記入も消していた。先に止め、止めたコマを受け取る。
+    const stopAndLocate = () => {
+      const at = player?.stopHere() ?? { idx: current, gap: currentGap }
+      const moved = at.idx !== current || at.gap !== currentGap
+      return {
+        frame: at.idx,
+        // 推定抜けには保存先となる実測行が無い。撮り逃したコマは絵が無い。どちらも移動キーは通すが、
+        // 入力は受け取って捨てる。
+        // 保存済みの表を読めていないときも、同じく移動だけ通して入力は捨てる（loadState の注記）。
+        inGap: at.gap > 0 || unseen.has(at.idx) || !editable,
+        // 消すのは、撮り逃したコマでもできる（打った後で撮り逃しに変わった記入を消せなくなるため）。
+        // 抜けの中では frame が手前のコマを指すので、消させない。
+        canErase: at.gap === 0 && editable,
+        // 打ちかけを残したまま流して止めた。打ちかけは前のコマのものなので捨て（onFrameIndex と同じ）、
+        // そのキーは止めるだけにする。止めたコマに自動の番号を振ったり、記入を消したりしない。
+        dropped: moved && pending !== '',
+      }
+    }
+    const isHere = (m: TimesheetMark, frame: number): boolean => m.frame === frame && trackOf(m) === track
     // ○ / ● / × は 1 つで 1 マスぶんなので、打ちかけがあっても置き換える。
     if (bare && SYMBOL_KEYS[e.key]) {
       e.preventDefault()
-      if (!inGap) setPending(SYMBOL_KEYS[e.key])
+      if (!stopAndLocate().inGap) setPending(SYMBOL_KEYS[e.key])
       return true
     }
 
@@ -166,16 +185,22 @@ export function useTimesheet(imageId: number | null, fps: number | null) {
     // 記号を打った後に数字を打ったら、記号を捨てて番号の入力に切り替える。
     if (bare && e.key.length === 1 && /[0-9A-Za-z]/.test(e.key)) {
       e.preventDefault()
-      if (!inGap) setPending((p) => normalizeTimesheetValue(isToeiSymbol(p) ? e.key : p + e.key))
+      if (!stopAndLocate().inGap) setPending((p) => normalizeTimesheetValue(isToeiSymbol(p) ? e.key : p + e.key))
       return true
     }
 
     if (e.key === 'Enter' && !e.isComposing) {
       e.preventDefault()
-      if (inGap) { player?.stepFrame(1); return true }
+      // 押しっぱなしでは打たない。通ったコマ全部に番号が付いてしまう（コマを送るのは ↓ と .）。
+      if (e.repeat) return true
+      const { frame, inGap, dropped } = stopAndLocate()
+      if (dropped) { setPending(''); return true }
       const value = normalizeTimesheetValue(pending)
-      const without = marks.filter((m) => !(m.frame === current && trackOf(m) === track))
-      const mark: TimesheetMark = { frame: current }
+      // 記入のあるマスの空 Enter は進むだけ。置き換えると、打った番号が自動の番号に変わる。
+      const filled = marks.some((m) => isHere(m, frame))
+      if (inGap || (!value && filled)) { player?.stepFrame(1); return true }
+      const without = marks.filter((m) => !isHere(m, frame))
+      const mark: TimesheetMark = { frame }
       if (value) mark.value = value
       if (track > 0) mark.track = track
       apply([...without, mark].sort((a, b) => a.frame - b.frame || trackOf(a) - trackOf(b)))
@@ -186,10 +211,12 @@ export function useTimesheet(imageId: number | null, fps: number | null) {
 
     if (e.key === 'Backspace' || e.key === 'Delete') {
       e.preventDefault()
-      if (inGap) return true
+      const { frame, canErase, dropped } = stopAndLocate()
+      if (dropped) { setPending(''); return true }
+      if (!canErase) return true
       // 記号は 1 文字ずつ削れない（綴りが崩れるだけ）ので、まるごと捨てる。
       if (pending) setPending((p) => (isToeiSymbol(p) ? '' : p.slice(0, -1)))
-      else apply(marks.filter((m) => !(m.frame === current && trackOf(m) === track)))
+      else if (marks.some((m) => isHere(m, frame))) apply(marks.filter((m) => !isHere(m, frame)))
       return true
     }
 

@@ -7,7 +7,7 @@ import { useLatestRef } from '../hooks/useLatestRef'
 import { useFramePosition } from './useFramePosition'
 import { useFramePlay } from './useFramePlay'
 import { FramePrefetcher, drawFrameOverlay, frameCacheBudget, rowsAround, syncFrameOverlayGeometry } from './framePrefetch'
-import { frameSeekSec } from './frameStep'
+import { frameSeekSec, type FramePos } from './frameStep'
 import { FRAME_EPS } from './frameTable'
 import { watchVideoFrames } from './videoFrameCallback'
 import { font, radius, weight } from '../styles'
@@ -24,6 +24,8 @@ export type VideoPlayerHandle = {
   stepFrame: (dir: number) => void
   /** 指定の素材コマへ直接移る（タイムシートの行をクリックしたとき）。表が無ければ何もしない。 */
   goToFrame: (idx: number) => void
+  /** 流れていれば止め、いま映っているコマを返す（タイムシートへ打つ直前）。 */
+  stopHere: () => FramePos
   /** 音を消す / 戻す。バーのミュートボタンと同じ状態を触る（直近の値はクリップをまたいで残る）。 */
   toggleMute: () => void
   adjustVolume: (delta: number) => void
@@ -343,12 +345,15 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
   stepFrameRef.current = stepFrame
   const goToFrameRef = useRef(goToFrame)
   goToFrameRef.current = goToFrame
+  const stopHereRef = useRef(stopHere)
+  stopHereRef.current = stopHere
   const togglePlaybackRef = useRef<() => void>(() => {})
 
   useImperativeHandle(ref, () => ({
     togglePlay: () => togglePlaybackRef.current(),
     stepFrame: (dir: number) => stepFrameRef.current(dir),
     goToFrame: (idx: number) => goToFrameRef.current(idx),
+    stopHere: () => stopHereRef.current(),
     // muted を変えると onVolumeChange が state と lastMuted へ反映するので、
     // バーのミュートボタンと表示が食い違うことはない。
     toggleMute: () => { const v = videoRef.current; if (v) v.muted = !v.muted },
@@ -372,6 +377,12 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
     if (!v || next === null) return
     pendingScrubRef.current = null
     v.currentTime = next
+  }
+
+  // 等速の再生もコマ再生も止め、いま映っているコマを返す。
+  function stopHere(): FramePos {
+    setFramePlay(false)
+    return position.stopHere()
   }
 
   // シークバーで止めた位置を、番号のコマが使っている絵へ寄せる（理由は useFramePosition の snapToShownFrame）。

@@ -42,3 +42,36 @@ describe('playbackStopped', () => {
     expect(position.currentFrameIdx()).toBe(4)
   })
 })
+
+// タイムシートへ打つ直前に止める口。返した行と、その後に画面へ出る行が食い違うと、別のコマに記入が入る。
+describe('stopHere', () => {
+  function playing(video: HTMLVideoElement): void {
+    let paused = false
+    Object.defineProperty(video, 'paused', { get: () => paused })
+    video.pause = () => { paused = true }
+  }
+
+  it('再生を止め、映っていたコマを返す', async () => {
+    const { video, position } = await setup()
+    playing(video)
+    position.followPlayback(8 / 24)
+    video.currentTime = 8.4 / 24
+    expect(position.stopHere()).toEqual({ idx: 4, gap: 0 })
+    expect(video.paused).toBe(true)
+  })
+
+  it('止めた後に遅れて届いた知らせで、返したコマから動かない', async () => {
+    const { video, position } = await setup()
+    playing(video)
+    position.followPlayback(8 / 24)
+    video.currentTime = 8.4 / 24
+    position.stopHere()
+    position.followPlayback(10 / 24)
+    video.currentTime = 13 / 24
+    position.playbackStopped()
+    expect(position.currentFrameIdx()).toBe(4)
+    position.forgetPosition()                // もう一度流せば、また追いかける
+    position.followPlayback(12 / 24)
+    expect(position.currentFrameIdx()).toBe(6)
+  })
+})

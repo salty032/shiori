@@ -23,7 +23,7 @@ While the sheet is open, the keys follow Toei Digital Timesheet.
 | Key | Action |
 |---|---|
 | `0`–`9` | Enter a drawing number |
-| `Enter` | Confirm and move to the next frame |
+| `Enter` | Confirm and move to the next frame. Without typing a number, an empty frame gets a serial number |
 | `Backspace` | Delete |
 | `↑` / `↓` | Step frames |
 | `←` / `→` | Move between cell columns (you can enter into any column from A to G) |
@@ -31,9 +31,13 @@ While the sheet is open, the keys follow Toei Digital Timesheet.
 
 While the sheet is open, `←` / `→` do not move to the previous or next clip.
 
+If you type during playback, the video stops and the entry goes into the frame it stopped on.
+Pressing `Enter` without typing does not change a number you already entered. To switch it to a serial number, delete it with `Backspace`, then press `Enter`.
+
 ## Grayed-out rows
 
 Missed frames and missing frames are grayed out, and you cannot enter anything there. They have no picture, so anything you entered would be guessed from the frames around them.
+You can still delete an existing entry on a missed frame with `Backspace`.
 "{frames} frames missed" in the sheet's header is the number of missed frames.
 
 Rows for missing frames are inserted based on an estimate of how many frames are missing. If the estimate is off by one, everything you enter below it points to the frame next to the one you meant.
