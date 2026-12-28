@@ -48,6 +48,15 @@ pub(super) fn score(
     drawn: &[f64],
     signatures: &[Vec<u8>],
 ) -> Result<String, &'static str> {
+    score_rows(source, drawn, signatures, |_, _, _| {})
+}
+
+fn score_rows(
+    source: &[SourceFrame],
+    drawn: &[f64],
+    signatures: &[Vec<u8>],
+    mut observe: impl FnMut(Option<i64>, u32, Option<u32>),
+) -> Result<String, &'static str> {
     if drawn.len() != signatures.len() || drawn.is_empty() {
         return Err("capture times unavailable");
     }
@@ -91,6 +100,11 @@ pub(super) fn score(
     let mut missing = 0;
     let mut used = vec![false; drawn.len()];
     for row in &result.matches {
+        observe(
+            row.presented_frames,
+            expected(row.media_time),
+            row.captured.then(|| labels[row.frame_index].1),
+        );
         if !row.captured {
             missing += 1;
         } else {
@@ -150,6 +164,9 @@ pub(super) fn score(
         result.matches.len()
     ))
 }
+
+#[cfg(test)]
+mod comparison;
 
 #[cfg(test)]
 mod tests {
