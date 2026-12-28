@@ -117,6 +117,24 @@ fn sanitize_timesheet_json_inner(raw: &str, max_frames: Option<i64>) -> String {
     serde_json::to_string(&encoded).unwrap_or_else(|_| "[]".to_string())
 }
 
+// Marks refer to source rows, including missed rows. A recorded picture may
+// represent several rows, and a seek can repeat the same media time.
+pub(super) fn trimmed_marks(raw: &str, source_len: usize, kept: &[usize]) -> Result<String, String> {
+    validate_marks(raw)?;
+    let mut rows: Vec<Value> = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    let mut result = Vec::new();
+    for mut row in rows.drain(..) {
+        let old = row.get(0).and_then(exact_nonneg_int)
+            .and_then(|n| usize::try_from(n).ok()).filter(|&n| n < source_len)
+            .ok_or("Mark outside source frame table")?;
+        if let Ok(new) = kept.binary_search(&old) {
+            row[0] = Value::from(new);
+            result.push(row);
+        }
+    }
+    serde_json::to_string(&result).map_err(|e| e.to_string())
+}
+
 fn exact_nonneg_int(v: &Value) -> Option<i64> {
     if let Some(i) = v.as_i64() {
         if i >= 0 {

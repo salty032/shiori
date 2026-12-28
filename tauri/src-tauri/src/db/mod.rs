@@ -1360,6 +1360,39 @@ impl ShioriDb {
 
     // ── Timesheets ──
 
+    pub(crate) fn copy_trimmed_timesheet(
+        &self,
+        source_id: i64,
+        target_id: i64,
+        source: &[StoredFrame],
+        kept: Option<&[usize]>,
+    ) -> Result<(), String> {
+        use rusqlite::OptionalExtension;
+        let mut guard = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = guard.transaction().map_err(|e| e.to_string())?;
+        let raw: Option<String> = tx.query_row(
+            "SELECT data FROM timesheets WHERE image_id = ?", [source_id], |r| r.get(0)
+        ).optional().map_err(|e| e.to_string())?;
+        let Some(raw) = raw else { return Ok(()); };
+        let kept = kept.ok_or("Unverified trim timing")?;
+        if kept.windows(2).any(|pair| pair[0] >= pair[1])
+            || kept.last().is_some_and(|&n| n >= source.len())
+            || stored_row_key(&tx, source_id, false)? != row_key(source)
+        {
+            return Err("Source rows changed during trim".into());
+        }
+        let selected: Vec<_> = kept.iter().map(|&n| source[n].clone()).collect();
+        if stored_row_key(&tx, target_id, false)? != row_key(&selected) {
+            return Err("Trimmed rows changed before copy".into());
+        }
+        let data = timesheet::trimmed_marks(&raw, source.len(), kept)?;
+        if data != "[]" {
+            tx.execute("INSERT INTO timesheets (image_id, data) VALUES (?, ?)",
+                params![target_id, data]).map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
     pub fn get_timesheet(&self, image_id: i64) -> Result<Option<String>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
@@ -1835,6 +1868,31 @@ mod tests {
         let event = db.save_verified_clip(2, &missed, count_frame_table(&missed), None, true).unwrap();
         assert_eq!(position(), Some(11.178));
         assert!(serde_json::to_value(event).unwrap().get("current_time").is_none());
+    }
+
+    #[test]
+    fn trim_copies_only_selected_marks_without_overwriting_or_guessing() {
+        let (_tmp, db) = make_test_db();
+        let src = decode_frames("[[1,0,1],[1.04,1,1],[1.08,1,0],[1,2,1],[1.04,3,1]]").unwrap();
+        let save = |id, rows: &[StoredFrame]| {
+            db.save_video_frames_and_counts(id, rows, count_frame_table(rows), None).unwrap()
+        };
+        save(2, &src);
+        let raw = r#"[[0,"9"],[1],[1,"A7","",6],[2,"SYMBOL_TICK_1"],[3,"5"],[4,"8"]]"#;
+        db.save_timesheet(2, raw).unwrap();
+        let copy = |kept| db.copy_trimmed_timesheet(2, 1, &src, kept);
+        save(1, &src);
+        assert!(copy(None).is_err());
+        assert!(copy(Some(&[1,2,3])).is_err());
+        copy(Some(&[0,1,2,3,4])).unwrap();
+        assert_eq!(db.get_timesheet(1).unwrap().as_deref(), Some(raw));
+        db.save_timesheet(1, "[]").unwrap();
+        save(1, &src[1..4]);
+        copy(Some(&[1,2,3])).unwrap();
+        assert!(copy(Some(&[1,2,3])).is_err());
+        assert_eq!(db.get_timesheet(1).unwrap().unwrap(),
+            r#"[[0],[0,"A7","",6],[1,"SYMBOL_TICK_1"],[2,"5"]]"#);
+        assert_eq!(db.get_timesheet(2).unwrap().as_deref(), Some(raw));
     }
 
     #[test]

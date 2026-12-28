@@ -43,7 +43,7 @@ fn trimmed_table(
     output: &[f64],
     start: f64,
     end: f64,
-) -> Vec<StoredFrame> {
+) -> (Vec<StoredFrame>, Option<Vec<usize>>) {
     let first = original.partition_point(|&t| t < start);
     let limit = original.partition_point(|&t| t < end);
     if !output.is_empty() && limit.checked_sub(first) == Some(output.len()) {
@@ -53,17 +53,20 @@ fn trimmed_table(
             ((a - selected[0]) - (b - output[0])).abs() <= 0.001 + 1e-9
         });
         if same_timing {
-            return table.iter()
-                .filter(|row| (first..limit).contains(&row.frame_index))
-                .cloned()
-                .map(|mut row| {
-                    row.frame_index -= first;
-                    row
-                })
-                .collect();
+            let mut kept = Vec::new();
+            let mut rows = Vec::new();
+            for (index, row) in table.iter().enumerate() {
+                if (first..limit).contains(&row.frame_index) {
+                    kept.push(index);
+                    let mut copy = row.clone();
+                    copy.frame_index -= first;
+                    rows.push(copy);
+                }
+            }
+            return (rows, Some(kept));
         }
     }
-    slice_frame_table(table, original, output, start)
+    (slice_frame_table(table, original, output, start), None)
 }
 
 fn copy_without_audio(remove_audio: bool, whole_clip: Option<bool>, start: f64, end: f64, duration: Option<f64>) -> bool {
@@ -309,21 +312,23 @@ impl TrimCoordinator {
 
         // Choose the source time before announcing the clip. The recording clock
         // keeps advancing through pauses and does not follow browser seeks.
-        let sliced = match db.get_video_frames(image_id) {
-            Some(table) if copy_video => table,
-            Some(table) if !table.is_empty() => {
-                let ff_pts = ffmpeg_path.clone();
-                let rp_pts = real_path.clone();
-                let out_pts = webm_out.clone();
-                tauri::async_runtime::spawn_blocking(move || {
-                    let orig_pts = get_video_frame_pts(&ff_pts, &rp_pts);
-                    let trimmed_pts = get_video_frame_pts(&ff_pts, &out_pts);
-                    trimmed_table(&table, &orig_pts, &trimmed_pts, in_sec, out_sec)
-                })
-                .await
-                .unwrap_or_default()
-            }
-            _ => Vec::new(),
+        let table = db.get_video_frames(image_id).unwrap_or_default();
+        let (sliced, kept) = if table.is_empty() {
+            (Vec::new(), None)
+        } else if copy_video {
+            (table.clone(), Some((0..table.len()).collect()))
+        } else {
+            let ff_pts = ffmpeg_path.clone();
+            let rp_pts = real_path.clone();
+            let out_pts = webm_out.clone();
+            let (orig_pts, trimmed_pts) = tauri::async_runtime::spawn_blocking(move || {
+                let orig_pts = get_video_frame_pts(&ff_pts, &rp_pts);
+                let trimmed_pts = get_video_frame_pts(&ff_pts, &out_pts);
+                (orig_pts, trimmed_pts)
+            })
+            .await
+            .unwrap_or_default();
+            trimmed_table(&table, &orig_pts, &trimmed_pts, in_sec, out_sec)
         };
 
         let new_id = match db.insert_media_full(
@@ -360,6 +365,17 @@ impl TrimCoordinator {
             emit_or_queue_notice(&app, "warning", msg, false);
         }
 
+        // Publish only after the new sheet is readable. Never replace a user's edits.
+        let saved = !sliced.is_empty() && db.save_video_frames_and_counts(
+            new_id, &sliced, count_frame_table(&sliced), None,
+        ).is_ok();
+        if db.copy_trimmed_timesheet(image_id, new_id, &table, kept.as_deref()).is_err() {
+            let msg = match lang {
+                Lang::Ja => "タイムシートを引き継げませんでした。元の動画の記入は残っています。",
+                Lang::En => "Could not copy the timesheet. Your entries remain on the original clip.",
+            };
+            emit_or_queue_notice(&app, "warning", msg, false);
+        }
         let _ = app.emit(
             "shiori://capture",
             CaptureDoneEvent {
@@ -371,22 +387,16 @@ impl TrimCoordinator {
             spawn_auto_tag(app.clone(), db.clone(), tagger, new_id, thumb_out.clone(), false);
         }
 
-        if !sliced.is_empty() {
-            let counts = count_frame_table(&sliced);
-            if db
-                .save_video_frames_and_counts(new_id, &sliced, counts, None)
-                .is_ok()
-            {
-                let app_v = app.clone();
-                let db_v = db.clone();
-                let ff_v = ffmpeg_path.clone();
-                let path_v = webm_out.clone();
-                tauri::async_runtime::spawn_blocking(move || {
-                    verify_clip_frames(
-                        &app_v, &db_v, &ff_v, new_id, &path_v, &sliced, None, None, &[],
-                    );
-                });
-            }
+        if saved {
+            let app_v = app.clone();
+            let db_v = db.clone();
+            let ff_v = ffmpeg_path.clone();
+            let path_v = webm_out.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                verify_clip_frames(
+                    &app_v, &db_v, &ff_v, new_id, &path_v, &sliced, None, None, &[],
+                );
+            });
         }
 
         TrimVideoResult {
@@ -410,7 +420,8 @@ mod tests {
         let pts = [0.165, 0.205, 0.245, 0.285, 0.336];
         for base in [0.0, 0.007, 0.021, 0.050] {
             let output = [base, base + 0.040, base + 0.080];
-            let rows = trimmed_table(&table, &pts, &output, 0.205, 0.336);
+            let (rows, kept) = trimmed_table(&table, &pts, &output, 0.205, 0.336);
+            assert_eq!(kept, Some(vec![1, 2, 3, 4]));
             let indices: Vec<_> = rows.iter().map(|r| (r.frame_index, r.captured)).collect();
             assert_eq!(indices, [(0, true), (1, true), (1, false), (2, true)]);
             assert_eq!(trim_start(Some(5.0), 0.205, &rows), Some(5.04));
@@ -418,7 +429,7 @@ mod tests {
         for output in [&[0.0, 0.080][..], &[0.0, 0.010, 0.080]] {
             assert_eq!(
                 trimmed_table(&table, &pts, output, 0.205, 0.336),
-                slice_frame_table(&table, &pts, output, 0.205),
+                (slice_frame_table(&table, &pts, output, 0.205), None),
             );
         }
     }

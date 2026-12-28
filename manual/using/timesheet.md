@@ -42,6 +42,12 @@ You can still delete an existing entry on a missed frame with `Backspace`.
 
 Rows for missing frames are inserted based on an estimate of how many frames are missing. If the estimate is off by one, everything you enter below it points to the frame next to the one you meant.
 
+## Editing a clip
+
+Removing audio alone copies the entire timesheet. Trimming copies only entries made within the selected range. Typed numbers and symbols stay the same. Automatic numbering starts over in each column. An entry made before the cut is not added to the first frame.
+
+Editing the copy leaves the original sheet unchanged. Shiori warns you if it cannot copy the entries, for example when it cannot confirm the frame correspondence.
+
 ## Copying
 
 Press **Copy** to put the sheet on the clipboard in a form you can paste into Toei Digital Timesheet.
