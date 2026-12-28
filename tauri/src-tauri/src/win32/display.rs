@@ -537,6 +537,28 @@ pub fn find_browser_window_at_video(
     None
 }
 
+/// Returns true if `hwnd` still refers to a live, visible, non-minimized window.
+#[cfg(windows)]
+pub fn is_window_usable(hwnd: usize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisible};
+
+    if hwnd == 0 {
+        return false;
+    }
+    let h = HWND(hwnd as *mut std::ffi::c_void);
+    unsafe {
+        IsWindow(Some(h)).as_bool()
+            && IsWindowVisible(h).as_bool()
+            && !IsIconic(h).as_bool()
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_window_usable(_hwnd: usize) -> bool {
+    false
+}
+
 /// Resolves the owner PID of the top-level browser window matching `browser`.
 pub fn find_browser_pid_at_video(
     displays: &[DisplayInfo],

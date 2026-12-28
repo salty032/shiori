@@ -25,7 +25,8 @@ use crate::video::frames::{
 };
 use crate::video::recorder::{finalize_outcome, resolve_video_output_size, verify_clip_frames};
 use crate::win32::display::{
-    display_at_point, enumerate_displays, find_browser_window_at_video, DipRect, PhysicalRect,
+    display_at_point, enumerate_displays, find_browser_window_at_video, is_window_usable, DipRect,
+    PhysicalRect,
 };
 use crate::win32::wasapi::{start_wasapi_ring_loopback, AudioRingBuffer, WasapiRingHandle};
 use crate::win32::wgc::{
@@ -673,6 +674,9 @@ impl ActiveReplaySession {
         self.stop_flag.store(true, Ordering::SeqCst);
         let video = self.wgc_handle.take();
         let audio = self.wasapi_handle.take();
+        if video.is_none() && audio.is_none() {
+            return;
+        }
         std::thread::spawn(move || {
             if let Some(h) = video {
                 h.stop();
@@ -681,6 +685,26 @@ impl ActiveReplaySession {
                 a.finish();
             }
         });
+    }
+
+    // Synchronous teardown used on app exit so background FFmpeg/WASAPI workers never outlive
+    // the Shiori process.
+    fn stop_sync(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(h) = self.wgc_handle.take() {
+            h.stop();
+        }
+        if let Some(a) = self.wasapi_handle.take() {
+            a.finish();
+        }
+    }
+}
+
+impl Drop for ActiveReplaySession {
+    fn drop(&mut self) {
+        if self.wgc_handle.is_some() || self.wasapi_handle.is_some() {
+            self.stop_sync();
+        }
     }
 }
 
@@ -845,7 +869,20 @@ impl ReplayManager {
 
     pub fn stop_all(&self, bridge: &ExtensionBridge) {
         self.suspended.store(true, Ordering::SeqCst);
-        self.stop_active(bridge);
+        let taken = self.active.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut sess) = taken {
+            log_info("[replay] stopped background buffer (shutdown)");
+            bridge
+                .hub()
+                .broadcast(&AppToExtensionMessage::ReplayFrames { active: false });
+            sess.stop_sync();
+        }
+        if let Ok(mut sf) = self.source_frames.lock() {
+            sf.clear();
+        }
+        if let Ok(mut t) = self.last_source_frame_at.lock() {
+            *t = None;
+        }
     }
 
     pub(crate) fn stop_active(&self, bridge: &ExtensionBridge) {
@@ -855,7 +892,7 @@ impl ReplayManager {
             bridge
                 .hub()
                 .broadcast(&AppToExtensionMessage::ReplayFrames { active: false });
-            if sess.wgc_handle.is_some() {
+            if sess.wgc_handle.is_some() || sess.wasapi_handle.is_some() {
                 sess.freeze();
             }
         }
@@ -995,9 +1032,16 @@ impl ReplayManager {
                         stability_gate.reset();
                         continue;
                     };
-                    let retain = tc_opt.as_ref().is_some_and(|tc| {
-                        sess.source == tc.source && retain_paused_replay(since.elapsed(), sess.url.as_deref(), tc.url.as_deref())
-                    });
+                    let window_ok = sess.key.hwnd.is_none_or(is_window_usable);
+                    let retain = window_ok
+                        && tc_opt.as_ref().is_some_and(|tc| {
+                            sess.source == tc.source
+                                && retain_paused_replay(
+                                    since.elapsed(),
+                                    sess.url.as_deref(),
+                                    tc.url.as_deref(),
+                                )
+                        });
                     if !retain || browser_win_opt.is_none() || video_rect_opt.is_none() {
                         drop(active);
                         paused_since = None;
@@ -1354,12 +1398,14 @@ impl ReplayManager {
             let Ok(g) = self.active.lock() else {
                 return;
             };
-            // The shortcut may arrive between watcher ticks, just after a navigation.
+            // The shortcut may arrive between watcher ticks, just after a navigation or minimize.
             match g.as_ref().filter(|sess| {
-                tc_opt.as_ref().is_some_and(|tc| {
-                    let elapsed = sess.frozen_since.map(|t| t.elapsed()).unwrap_or_default();
-                    sess.source == tc.source && retain_paused_replay(elapsed, sess.url.as_deref(), tc.url.as_deref())
-                })
+                sess.key.hwnd.is_none_or(is_window_usable)
+                    && tc_opt.as_ref().is_some_and(|tc| {
+                        let elapsed = sess.frozen_since.map(|t| t.elapsed()).unwrap_or_default();
+                        sess.source == tc.source
+                            && retain_paused_replay(elapsed, sess.url.as_deref(), tc.url.as_deref())
+                    })
             }) {
                 Some(sess) => (
                     sess.video_ring
@@ -1425,6 +1471,7 @@ impl ReplayManager {
             let temp_dir = std::env::temp_dir();
             let temp_mkv = temp_dir.join(format!("shiori-replay-{run_id}.mkv"));
             let temp_pcm = temp_dir.join(format!("shiori-replay-{run_id}.pcm"));
+            let _temp_guard = super::TempFileGuard::new([temp_mkv.clone(), temp_pcm.clone()]);
 
             write_rebased_mkv(&temp_mkv, &snap.header, &snap.clusters)
                 .map_err(|e| format!("Failed writing replay MKV: {e}"))?;
@@ -1463,8 +1510,7 @@ impl ReplayManager {
                     Lang::En => "Browser audio was unavailable. The replay was saved without sound.",
                 }, true);
             }
-            let _ = std::fs::remove_file(&temp_mkv);
-            let _ = std::fs::remove_file(&temp_pcm);
+            drop(_temp_guard);
 
             let thumb_path = thumb_path_for(&db_save.paths, &final_path, ".jpg");
             let thumb_ok = extract_video_thumb(&ff, &final_path, &thumb_path).is_ok();
@@ -1936,5 +1982,69 @@ mod tests {
         assert_eq!(snap.signatures.len(), 50);
         assert_eq!(snap.win_start_epoch_ms, base_ep);
         assert_eq!(snap.win_end_epoch_ms, base_ep + (4 * 330 + 9 * 33) as f64);
+    }
+
+    #[test]
+    fn active_replay_session_stop_sync_and_drop_release_handles_synchronously() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stopped_clone = stopped.clone();
+        let mut sess = ActiveReplaySession {
+            source: TabSource { client: 1, tab: Some(1) },
+            url: Some("https://example.com/v".into()),
+            frozen_since: None,
+            key: SessionKey {
+                hwnd: None,
+                dev_name: "DISPLAY1".into(),
+                crop: (0, 0, 1280, 720),
+                output_size: None,
+                encoder: RecordingEncoder::Libvpx,
+                replay_seconds: 15,
+            },
+            video_ring: VideoRingBuffer::new(15, 1280, 720),
+            audio_ring: AudioRingBuffer::new(20),
+            stop_flag: stop_flag.clone(),
+            wgc_handle: Some(WgcReplayHandle::from_test_stop(
+                Arc::new(AtomicBool::new(true)),
+                move || {
+                    stopped_clone.store(true, Ordering::SeqCst);
+                },
+            )),
+            wasapi_handle: None,
+        };
+        sess.stop_sync();
+        assert!(stop_flag.load(Ordering::SeqCst));
+        assert!(stopped.load(Ordering::SeqCst));
+        assert!(sess.wgc_handle.is_none());
+
+        // Dropping an unstopped session also tears down synchronously.
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_clone = dropped.clone();
+        {
+            let _sess = ActiveReplaySession {
+                source: TabSource { client: 1, tab: Some(2) },
+                url: None,
+                frozen_since: None,
+                key: SessionKey {
+                    hwnd: None,
+                    dev_name: "DISPLAY1".into(),
+                    crop: (0, 0, 1280, 720),
+                    output_size: None,
+                    encoder: RecordingEncoder::Libvpx,
+                    replay_seconds: 15,
+                },
+                video_ring: VideoRingBuffer::new(15, 1280, 720),
+                audio_ring: AudioRingBuffer::new(20),
+                stop_flag: Arc::new(AtomicBool::new(false)),
+                wgc_handle: Some(WgcReplayHandle::from_test_stop(
+                    Arc::new(AtomicBool::new(true)),
+                    move || {
+                        dropped_clone.store(true, Ordering::SeqCst);
+                    },
+                )),
+                wasapi_handle: None,
+            };
+        }
+        assert!(dropped.load(Ordering::SeqCst));
     }
 }

@@ -21,6 +21,7 @@ const KEYFRAME_INTERVAL_FRAMES: &str = "10";
 const REPLAY_KEYFRAME_INTERVAL_FRAMES: &str = KEYFRAME_INTERVAL_FRAMES;
 /// Matches `app/src/shared/recorder-api.ts` (`MAX_CAPTURE_FPS = 120` -> 8.333ms min interval).
 const MIN_CAPTURE_INTERVAL: Duration = Duration::from_micros(8333);
+const ONE_SHOT_WGC_TIMEOUT: Duration = Duration::from_secs(3);
 const FFMPEG_FINALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Number of raw BGRA frames buffered between the WGC callback thread and the FFmpeg writer
 /// thread (~400ms burst absorption at 60fps so keyframe spikes never stall WGC).
@@ -414,10 +415,34 @@ fn supported_capture_interval() -> windows_capture::settings::MinimumUpdateInter
     }))
 }
 
+/// Waits for a one-shot WGC callback to populate `slot` or signal `done` (e.g. window closed),
+/// returning `None` if `timeout` elapses first so still captures can never hang permanently.
+fn wait_one_shot_result<T>(
+    state: &(Mutex<(Option<T>, bool)>, std::sync::Condvar),
+    timeout: Duration,
+) -> Option<T> {
+    let (lock, cvar) = state;
+    let deadline = Instant::now() + timeout;
+    let mut guard = lock.lock().ok()?;
+    while guard.0.is_none() && !guard.1 {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let (next, res) = cvar.wait_timeout(guard, deadline - now).ok()?;
+        guard = next;
+        if res.timed_out() {
+            break;
+        }
+    }
+    guard.0.take()
+}
+
 /// Captures a single frame of a monitor via Windows Graphics Capture (WGC).
 /// Refuses to guess among multiple monitors if `device_name` does not match (matching `capture.ts:361`).
 #[cfg(windows)]
 pub fn capture_display_wgc(device_name: &str) -> Result<CapturedBitmap, String> {
+    use std::sync::Condvar;
     use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
     use windows_capture::frame::Frame;
     use windows_capture::graphics_capture_api::InternalCaptureControl;
@@ -426,11 +451,13 @@ pub fn capture_display_wgc(device_name: &str) -> Result<CapturedBitmap, String> 
         MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
     };
 
+    type OneShotState = Arc<(Mutex<(Option<CapturedBitmap>, bool)>, Condvar)>;
+
     struct OneShotFlags {
-        slot: Arc<Mutex<Option<CapturedBitmap>>>,
+        state: OneShotState,
     }
     struct OneShotHandler {
-        slot: Arc<Mutex<Option<CapturedBitmap>>>,
+        state: OneShotState,
         scratch: Vec<u8>,
     }
     impl GraphicsCaptureApiHandler for OneShotHandler {
@@ -439,7 +466,7 @@ pub fn capture_display_wgc(device_name: &str) -> Result<CapturedBitmap, String> 
 
         fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
             Ok(Self {
-                slot: ctx.flags.slot,
+                state: ctx.flags.state,
                 scratch: Vec::new(),
             })
         }
@@ -451,31 +478,40 @@ pub fn capture_display_wgc(device_name: &str) -> Result<CapturedBitmap, String> 
         ) -> Result<(), Self::Error> {
             let w = frame.width();
             let h = frame.height();
-            if let Ok(buf) = frame.buffer() {
+            let captured = frame.buffer().ok().map(|buf| {
                 let raw = buf.as_nopadding_buffer(&mut self.scratch);
                 let mut pixels = raw.to_vec();
                 for chunk in pixels.chunks_exact_mut(4) {
                     chunk[3] = 255;
                 }
-                if let Ok(mut g) = self.slot.lock() {
-                    *g = Some(CapturedBitmap {
-                        bgra: pixels,
-                        width: w,
-                        height: h,
-                    });
+                CapturedBitmap {
+                    bgra: pixels,
+                    width: w,
+                    height: h,
                 }
+            });
+            let (lock, cvar) = &*self.state;
+            if let Ok(mut g) = lock.lock() {
+                g.0 = captured;
+                g.1 = true;
+                cvar.notify_all();
             }
             control.stop();
             Ok(())
         }
 
         fn on_closed(&mut self) -> Result<(), Self::Error> {
+            let (lock, cvar) = &*self.state;
+            if let Ok(mut g) = lock.lock() {
+                g.1 = true;
+                cvar.notify_all();
+            }
             Ok(())
         }
     }
 
     let (monitor, _) = resolve_wgc_monitor(device_name, false)?;
-    let slot = Arc::new(Mutex::new(None));
+    let state: OneShotState = Arc::new((Mutex::new((None, false)), Condvar::new()));
     let settings = Settings::new(
         monitor,
         CursorCaptureSettings::WithoutCursor,
@@ -484,14 +520,16 @@ pub fn capture_display_wgc(device_name: &str) -> Result<CapturedBitmap, String> 
         MinimumUpdateIntervalSettings::Default,
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
-        OneShotFlags { slot: slot.clone() },
+        OneShotFlags {
+            state: state.clone(),
+        },
     );
 
-    OneShotHandler::start(settings).map_err(|e| format!("WGC one-shot capture failed: {e}"))?;
-    let mut guard = slot.lock().map_err(|e| e.to_string())?;
-    guard
-        .take()
-        .ok_or_else(|| "WGC one-shot capture returned no frame".to_string())
+    let control = OneShotHandler::start_free_threaded(settings)
+        .map_err(|e| format!("WGC one-shot capture failed: {e}"))?;
+    let result = wait_one_shot_result(&state, ONE_SHOT_WGC_TIMEOUT);
+    let _ = control.stop();
+    result.ok_or_else(|| "WGC one-shot capture returned no frame".to_string())
 }
 
 #[cfg(not(windows))]
@@ -507,6 +545,7 @@ pub fn capture_window_wgc_cropped(
     crop_w: u32,
     crop_h: u32,
 ) -> Result<CapturedBitmap, String> {
+    use std::sync::Condvar;
     use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
     use windows_capture::frame::Frame;
     use windows_capture::graphics_capture_api::InternalCaptureControl;
@@ -519,22 +558,27 @@ pub fn capture_window_wgc_cropped(
     if !window_target_can_contain_video(target, crop_w, crop_h) {
         return Err("Video crop lies outside browser window bounds".to_string());
     }
+    if !crate::win32::display::is_window_usable(target.hwnd) {
+        return Err("Browser window is no longer visible or is minimized".to_string());
+    }
     let win = Window::from_raw_hwnd(target.hwnd as *mut std::ffi::c_void);
     if !win.is_valid() {
         return Err("Browser window is no longer valid for WGC capture".to_string());
     }
 
+    type OneShotState = Arc<(Mutex<(Option<CapturedBitmap>, bool)>, Condvar)>;
+
     struct OneShotWinFlags {
         target: WgcWindowTarget,
         crop_w: u32,
         crop_h: u32,
-        slot: Arc<Mutex<Option<CapturedBitmap>>>,
+        state: OneShotState,
     }
     struct OneShotWinHandler {
         target: WgcWindowTarget,
         crop_w: u32,
         crop_h: u32,
-        slot: Arc<Mutex<Option<CapturedBitmap>>>,
+        state: OneShotState,
         scratch: Vec<u8>,
     }
     impl GraphicsCaptureApiHandler for OneShotWinHandler {
@@ -546,7 +590,7 @@ pub fn capture_window_wgc_cropped(
                 target: ctx.flags.target,
                 crop_w: ctx.flags.crop_w,
                 crop_h: ctx.flags.crop_h,
-                slot: ctx.flags.slot,
+                state: ctx.flags.state,
                 scratch: Vec::new(),
             })
         }
@@ -558,38 +602,49 @@ pub fn capture_window_wgc_cropped(
         ) -> Result<(), Self::Error> {
             let fw = frame.width();
             let fh = frame.height();
-            if let Some((sx, sy, label)) =
-                resolve_window_crop(fw, fh, self.crop_w, self.crop_h, self.target)
-            {
-                if let Ok(buf) = frame.buffer_crop(sx, sy, sx + self.crop_w, sy + self.crop_h) {
-                    let raw = buf.as_nopadding_buffer(&mut self.scratch);
-                    let mut pixels = raw.to_vec();
-                    for chunk in pixels.chunks_exact_mut(4) {
-                        chunk[3] = 255;
-                    }
-                    log_info(&format!(
-                        "[wgc] still window capture active (frame={fw}x{fh}, origin={label}, crop={sx},{sy}+{}x{})",
-                        self.crop_w, self.crop_h
-                    ));
-                    if let Ok(mut g) = self.slot.lock() {
-                        *g = Some(CapturedBitmap {
-                            bgra: pixels,
-                            width: self.crop_w,
-                            height: self.crop_h,
-                        });
-                    }
-                }
+            let captured = resolve_window_crop(fw, fh, self.crop_w, self.crop_h, self.target)
+                .and_then(|(sx, sy, label)| {
+                    frame
+                        .buffer_crop(sx, sy, sx + self.crop_w, sy + self.crop_h)
+                        .ok()
+                        .map(|buf| {
+                            let raw = buf.as_nopadding_buffer(&mut self.scratch);
+                            let mut pixels = raw.to_vec();
+                            for chunk in pixels.chunks_exact_mut(4) {
+                                chunk[3] = 255;
+                            }
+                            log_info(&format!(
+                                "[wgc] still window capture active (frame={fw}x{fh}, origin={label}, crop={sx},{sy}+{}x{})",
+                                self.crop_w, self.crop_h
+                            ));
+                            CapturedBitmap {
+                                bgra: pixels,
+                                width: self.crop_w,
+                                height: self.crop_h,
+                            }
+                        })
+                });
+            let (lock, cvar) = &*self.state;
+            if let Ok(mut g) = lock.lock() {
+                g.0 = captured;
+                g.1 = true;
+                cvar.notify_all();
             }
             control.stop();
             Ok(())
         }
 
         fn on_closed(&mut self) -> Result<(), Self::Error> {
+            let (lock, cvar) = &*self.state;
+            if let Ok(mut g) = lock.lock() {
+                g.1 = true;
+                cvar.notify_all();
+            }
             Ok(())
         }
     }
 
-    let slot = Arc::new(Mutex::new(None));
+    let state: OneShotState = Arc::new((Mutex::new((None, false)), Condvar::new()));
     let settings = Settings::new(
         win,
         CursorCaptureSettings::WithoutCursor,
@@ -602,16 +657,15 @@ pub fn capture_window_wgc_cropped(
             target,
             crop_w,
             crop_h,
-            slot: slot.clone(),
+            state: state.clone(),
         },
     );
 
-    OneShotWinHandler::start(settings)
+    let control = OneShotWinHandler::start_free_threaded(settings)
         .map_err(|e| format!("WGC one-shot window capture failed: {e}"))?;
-    let mut guard = slot.lock().map_err(|e| e.to_string())?;
-    guard
-        .take()
-        .ok_or_else(|| "WGC one-shot window capture returned no usable frame".to_string())
+    let result = wait_one_shot_result(&state, ONE_SHOT_WGC_TIMEOUT);
+    let _ = control.stop();
+    result.ok_or_else(|| "WGC one-shot window capture returned no usable frame".to_string())
 }
 
 #[cfg(not(windows))]
@@ -1073,6 +1127,13 @@ pub fn run_wgc_recording(
     };
 
     while !stop_flag.load(Ordering::Relaxed) && !control.is_finished() {
+        // Stop promptly if the browser window was minimized or closed, even if the extension's
+        // tab-hidden event is delayed or dropped.
+        if !crate::win32::display::is_window_usable(wt.hwnd) {
+            log_info("[wgc] browser window minimized or closed during recording; stopping");
+            stop_flag.store(true, Ordering::SeqCst);
+            break;
+        }
         // Active deadline check for static screens where no WGC frame arrives before deadline
         if !recording_started.load(Ordering::Relaxed) {
             if let Ok(g) = gate.lock() {
@@ -1203,11 +1264,30 @@ pub struct WgcReplayHandle {
 }
 
 impl WgcReplayHandle {
+    #[cfg(test)]
+    pub(crate) fn from_test_stop(
+        alive: Arc<AtomicBool>,
+        stop_fn: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        Self {
+            alive,
+            stop_fn: Some(Box::new(stop_fn)),
+        }
+    }
+
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
     }
 
     pub fn stop(mut self) {
+        if let Some(f) = self.stop_fn.take() {
+            f();
+        }
+    }
+}
+
+impl Drop for WgcReplayHandle {
+    fn drop(&mut self) {
         if let Some(f) = self.stop_fn.take() {
             f();
         }
@@ -1490,7 +1570,7 @@ pub fn start_wgc_replay_stream(
 
     let ring_for_writer = video_ring.clone();
     let alive_for_writer = alive.clone();
-    let writer_handle = std::thread::Builder::new()
+    let writer_handle = match std::thread::Builder::new()
         .name("shiori-replay-writer".to_string())
         .spawn(move || {
             let buffered = BufWriter::with_capacity(256 * 1024, stdin);
@@ -1512,18 +1592,39 @@ pub fn start_wgc_replay_stream(
                 }
             }
             let _ = mkv.flush();
-        })
-        .map_err(|e| format!("Failed to spawn replay writer thread: {e}"))?;
+        }) {
+        Ok(h) => h,
+        Err(e) => {
+            stop_flag.store(true, Ordering::SeqCst);
+            alive.store(false, Ordering::SeqCst);
+            let _ = frame_tx_slot.lock().map(|mut g| g.take());
+            let _ = control.stop();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("Failed to spawn replay writer thread: {e}"));
+        }
+    };
 
     let ring_for_reader = video_ring;
     let alive_for_reader = alive.clone();
-    let reader_handle = std::thread::Builder::new()
+    let reader_handle = match std::thread::Builder::new()
         .name("shiori-replay-reader".to_string())
         .spawn(move || {
             ingest_matroska_stream(stdout, &ring_for_reader);
             alive_for_reader.store(false, Ordering::SeqCst);
-        })
-        .map_err(|e| format!("Failed to spawn replay reader thread: {e}"))?;
+        }) {
+        Ok(h) => h,
+        Err(e) => {
+            stop_flag.store(true, Ordering::SeqCst);
+            alive.store(false, Ordering::SeqCst);
+            let _ = frame_tx_slot.lock().map(|mut g| g.take());
+            let _ = control.stop();
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = writer_handle.join();
+            return Err(format!("Failed to spawn replay reader thread: {e}"));
+        }
+    };
 
     let stop_alive = alive.clone();
     let stop_fn = Box::new(move || {
@@ -1531,9 +1632,11 @@ pub fn start_wgc_replay_stream(
         stop_alive.store(false, Ordering::SeqCst);
         let _ = frame_tx_slot.lock().map(|mut g| g.take());
         let _ = control.stop();
-        let _ = writer_handle.join();
+        // Kill FFmpeg before joining writer/reader so a stalled encoder pipe can never deadlock
+        // shutdown (replay stop discards any un-flushed tail anyway).
         let _ = child.kill();
         let _ = child.wait();
+        let _ = writer_handle.join();
         let _ = reader_handle.join();
     });
 
@@ -1565,6 +1668,49 @@ mod tests {
         use windows_capture::settings::MinimumUpdateIntervalSettings as I;
         assert_eq!(capture_interval(false), I::Default);
         assert_eq!(capture_interval(true), I::Custom(MIN_CAPTURE_INTERVAL));
+    }
+
+    #[test]
+    fn one_shot_wait_returns_value_or_times_out_without_hanging() {
+        use std::sync::Condvar;
+        let ready = Arc::new((Mutex::new((None::<u32>, false)), Condvar::new()));
+        let ready_tx = ready.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            let (lock, cvar) = &*ready_tx;
+            let mut g = lock.lock().unwrap();
+            g.0 = Some(42);
+            g.1 = true;
+            cvar.notify_all();
+        });
+        assert_eq!(wait_one_shot_result(&ready, Duration::from_secs(1)), Some(42));
+
+        let closed = (Mutex::new((None::<u32>, true)), Condvar::new());
+        assert_eq!(wait_one_shot_result(&closed, Duration::from_secs(1)), None);
+
+        let stalled = (Mutex::new((None::<u32>, false)), Condvar::new());
+        let started = Instant::now();
+        assert_eq!(wait_one_shot_result(&stalled, Duration::from_millis(40)), None);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn replay_handle_drop_runs_cleanup_exactly_once() {
+        let count = Arc::new(AtomicUsize::new(0));
+        {
+            let c = count.clone();
+            let _handle = WgcReplayHandle::from_test_stop(Arc::new(AtomicBool::new(true)), move || {
+                c.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+
+        let c = count.clone();
+        let handle = WgcReplayHandle::from_test_stop(Arc::new(AtomicBool::new(true)), move || {
+            c.fetch_add(1, Ordering::SeqCst);
+        });
+        handle.stop();
+        assert_eq!(count.load(Ordering::SeqCst), 2);
     }
 
     #[test]

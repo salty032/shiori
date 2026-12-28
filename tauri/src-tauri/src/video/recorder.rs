@@ -33,9 +33,10 @@ use crate::video::rematch::{is_unconfirmed, rematch_from_pictures, RematchRefine
 use crate::win32::display::{
     display_at_point, enumerate_displays, find_browser_window_at_video, DipRect, PhysicalRect,
 };
-use crate::win32::wasapi::start_wasapi_loopback;
+use crate::win32::wasapi::{start_wasapi_loopback, WasapiHandle};
 use crate::win32::wgc::{
-    run_wgc_recording, WgcCrop, WgcGateState, WgcRecordingConfig, WgcWindowTarget,
+    run_wgc_recording, window_target_can_contain_video, WgcCrop, WgcGateState,
+    WgcRecordingConfig, WgcRecordingResult, WgcWindowTarget,
 };
 
 const RECORDING_TARGET_TIMEOUT_MS: u64 = 700;
@@ -47,8 +48,59 @@ const SETTLE_POLL_MS: u64 = 50;
 const ARMED_CLEAR_TIMEOUT_MS: u64 = 200;
 const ARMED_CAPTURE_MARGIN_MS: f64 = 34.0;
 const WATCHDOG_MARGIN_SEC: u64 = 30;
+const AUDIO_WARN_POLL_MS: u64 = 50;
+const AUDIO_WARN_MAX_POLLS: usize = 100; // 5s (> WASAPI 2s activation timeout)
 const RECHECK_YIELD_MS: u64 = 2000;
 const MAX_SOURCE_FRAMES: usize = 8000;
+
+#[derive(Debug, PartialEq)]
+enum AudioWarning {
+    VideoOnly,
+    Interrupted,
+}
+
+// FFmpeg pads short audio with silence, so mux success alone cannot prove completeness.
+fn audio_warning(
+    muxed: bool,
+    audio: Option<&crate::win32::wasapi::WasapiRecordingResult>,
+    init_failed: bool,
+    already_warned: bool,
+) -> Option<AudioWarning> {
+    if muxed {
+        return audio.is_some_and(|a| a.interrupted).then_some(AudioWarning::Interrupted);
+    }
+    (audio.is_some_and(|a| a.total_bytes > 0) || (init_failed && !already_warned))
+        .then_some(AudioWarning::VideoOnly)
+}
+
+async fn abort_recording_workers(
+    stop_flag: &Arc<AtomicBool>,
+    collector_stop: &Arc<AtomicBool>,
+    collector_task: tauri::async_runtime::JoinHandle<()>,
+    mut wgc_handle: tauri::async_runtime::JoinHandle<Result<WgcRecordingResult, String>>,
+    wasapi_handle: WasapiHandle,
+    temp_video: PathBuf,
+    temp_pcm: PathBuf,
+) {
+    stop_flag.store(true, Ordering::SeqCst);
+    collector_stop.store(true, Ordering::Relaxed);
+    collector_task.abort();
+    let _ = tauri::async_runtime::spawn_blocking(move || wasapi_handle.finish()).await;
+    let _ = std::fs::remove_file(&temp_pcm);
+    if tokio::time::timeout(Duration::from_secs(2), &mut wgc_handle)
+        .await
+        .is_ok()
+    {
+        let _ = std::fs::remove_file(&temp_video);
+    } else {
+        // On Windows, removing `temp_video` while FFmpeg still holds it fails. Wait in the
+        // background for WGC/FFmpeg to finish so `%TEMP%` does not leak orphaned `.mkv` files.
+        tauri::async_runtime::spawn(async move {
+            let _ = wgc_handle.await;
+            let _ = std::fs::remove_file(&temp_video);
+        });
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 struct StartDoubts {
@@ -356,6 +408,60 @@ impl VideoRecorder {
             return;
         }
 
+        // Verify the target browser window and crop bounds BEFORE hiding player UI or starting
+        // capture/audio workers so uncapturable windows fail cleanly without flickering the page.
+        let browser_window = compute_video_crop(
+            browser_win,
+            video_rect,
+            browser_fs,
+            display.dip.width.round().max(1.0) as u32,
+            display.dip.height.round().max(1.0) as u32,
+            display.clone(),
+        )
+        .and_then(|dip_crop| {
+            let video_dip = DipRect {
+                x: display.dip.x + f64::from(dip_crop.x),
+                y: display.dip.y + f64::from(dip_crop.y),
+                width: f64::from(dip_crop.w),
+                height: f64::from(dip_crop.h),
+            };
+            let browser_dip = DipRect {
+                x: browser_win.left,
+                y: browser_win.top,
+                width: browser_win.width,
+                height: browser_win.height,
+            };
+            find_browser_window_at_video(&displays, video_dip, browser_dip)
+        });
+        let even_w = (phys_crop.w & !1).max(2);
+        let even_h = (phys_crop.h & !1).max(2);
+        let wgc_window_target = browser_window
+            .map(|w| WgcWindowTarget {
+                hwnd: w.hwnd,
+                video_screen_rect: PhysicalRect {
+                    x: display.physical.x + phys_crop.x as i32,
+                    y: display.physical.y + phys_crop.y as i32,
+                    width: phys_crop.w as i32,
+                    height: phys_crop.h as i32,
+                },
+                window_rect: w.window_rect,
+                extended_bounds: w.extended_bounds,
+            })
+            .filter(|wt| window_target_can_contain_video(*wt, even_w, even_h));
+        let Some(wgc_window_target) = wgc_window_target else {
+            bridge.send_watching_notice(
+                &app,
+                "warning",
+                match lang {
+                    Lang::Ja => "ブラウザのウィンドウを特定できなかったため録画できませんでした。動画が表示されている状態で、もう一度お試しください。",
+                    Lang::En => "Could not identify the browser window to record. Make sure the video is visible and try again.",
+                },
+                true,
+            );
+            return;
+        };
+        let browser_pid = browser_window.map(|w| w.pid);
+
         // 2. Hide player UI, lock target updates, start collecting source frames BEFORE pre-capture
         bridge.set_suppress_target_updates(true);
 
@@ -434,6 +540,7 @@ impl VideoRecorder {
         let recording_started = Arc::new(AtomicBool::new(false));
         let arming_unconfirmed_flag = Arc::new(AtomicBool::new(false));
         let audio_init_failed = Arc::new(AtomicBool::new(false));
+        let audio_warned = Arc::new(AtomicBool::new(false));
         let wgc_gate = Arc::new(Mutex::new(WgcGateState::default()));
 
         let encoder = detect_recording_encoder(&ffmpeg_path);
@@ -441,42 +548,6 @@ impl VideoRecorder {
         let temp_dir = std::env::temp_dir();
         let temp_video = temp_dir.join(format!("shiori-rec-{run_id}.{}", encoder.temp_ext()));
         let temp_pcm = temp_dir.join(format!("shiori-rec-{run_id}.pcm"));
-
-        let browser_window = compute_video_crop(
-            browser_win,
-            video_rect,
-            browser_fs,
-            display.dip.width.round().max(1.0) as u32,
-            display.dip.height.round().max(1.0) as u32,
-            display.clone(),
-        )
-        .and_then(|dip_crop| {
-            let video_dip = DipRect {
-                x: display.dip.x + f64::from(dip_crop.x),
-                y: display.dip.y + f64::from(dip_crop.y),
-                width: f64::from(dip_crop.w),
-                height: f64::from(dip_crop.h),
-            };
-            let browser_dip = DipRect {
-                x: browser_win.left,
-                y: browser_win.top,
-                width: browser_win.width,
-                height: browser_win.height,
-            };
-            find_browser_window_at_video(&displays, video_dip, browser_dip)
-        });
-        let browser_pid = browser_window.map(|w| w.pid);
-        let wgc_window_target = browser_window.map(|w| WgcWindowTarget {
-            hwnd: w.hwnd,
-            video_screen_rect: PhysicalRect {
-                x: display.physical.x + phys_crop.x as i32,
-                y: display.physical.y + phys_crop.y as i32,
-                width: phys_crop.w as i32,
-                height: phys_crop.h as i32,
-            },
-            window_rect: w.window_rect,
-            extended_bounds: w.extended_bounds,
-        });
 
         let wasapi_handle = start_wasapi_loopback(
             temp_pcm.clone(),
@@ -530,11 +601,11 @@ impl VideoRecorder {
 
         let wgc_finished = Arc::new(AtomicBool::new(false));
         let wgc_finished_arg = wgc_finished.clone();
-        let mut wgc_handle = tauri::async_runtime::spawn_blocking(move || {
+        let wgc_handle = tauri::async_runtime::spawn_blocking(move || {
             let res = run_wgc_recording(
                 &dev_name,
                 wgc_crop,
-                wgc_window_target,
+                Some(wgc_window_target),
                 wgc_cfg,
                 &ff_wgc,
                 temp_video_wgc,
@@ -549,34 +620,36 @@ impl VideoRecorder {
             res
         });
 
-        let cancel_before_start = |stop: &Arc<AtomicBool>,
-                                   c_stop: &Arc<AtomicBool>,
-                                   c_task: tauri::async_runtime::JoinHandle<()>| {
-            stop.store(true, Ordering::SeqCst);
-            c_stop.store(true, Ordering::Relaxed);
-            c_task.abort();
-        };
-
         // Wait up to RECORDER_PREPARE_TIMEOUT_MS (4000ms) for WGC capture to initialize
         let prepare_deadline =
             tokio::time::Instant::now() + Duration::from_millis(RECORDER_PREPARE_TIMEOUT_MS);
         while !capture_ready.load(Ordering::SeqCst) {
             if self.is_start_canceled() {
-                cancel_before_start(&stop_flag, &frames_collector_stop, collector_task);
-                let _ = tokio::time::timeout(Duration::from_secs(2), &mut wgc_handle).await;
-                let _ = tauri::async_runtime::spawn_blocking(move || wasapi_handle.finish()).await;
-                let _ = std::fs::remove_file(&temp_video);
-                let _ = std::fs::remove_file(&temp_pcm);
+                abort_recording_workers(
+                    &stop_flag,
+                    &frames_collector_stop,
+                    collector_task,
+                    wgc_handle,
+                    wasapi_handle,
+                    temp_video,
+                    temp_pcm,
+                )
+                .await;
                 return;
             }
             if wgc_finished.load(Ordering::SeqCst)
                 || tokio::time::Instant::now() >= prepare_deadline
             {
-                cancel_before_start(&stop_flag, &frames_collector_stop, collector_task);
-                let _ = tokio::time::timeout(Duration::from_secs(2), &mut wgc_handle).await;
-                let _ = tauri::async_runtime::spawn_blocking(move || wasapi_handle.finish()).await;
-                let _ = std::fs::remove_file(&temp_video);
-                let _ = std::fs::remove_file(&temp_pcm);
+                abort_recording_workers(
+                    &stop_flag,
+                    &frames_collector_stop,
+                    collector_task,
+                    wgc_handle,
+                    wasapi_handle,
+                    temp_video,
+                    temp_pcm,
+                )
+                .await;
                 bridge.send_watching_notice(
                     &app,
                     "error",
@@ -610,11 +683,16 @@ impl VideoRecorder {
         let mut settled = false;
         loop {
             if self.is_start_canceled() {
-                cancel_before_start(&stop_flag, &frames_collector_stop, collector_task);
-                let _ = tokio::time::timeout(Duration::from_secs(2), &mut wgc_handle).await;
-                let _ = tauri::async_runtime::spawn_blocking(move || wasapi_handle.finish()).await;
-                let _ = std::fs::remove_file(&temp_video);
-                let _ = std::fs::remove_file(&temp_pcm);
+                abort_recording_workers(
+                    &stop_flag,
+                    &frames_collector_stop,
+                    collector_task,
+                    wgc_handle,
+                    wasapi_handle,
+                    temp_video,
+                    temp_pcm,
+                )
+                .await;
                 return;
             }
             let steady = collected_frames
@@ -637,11 +715,16 @@ impl VideoRecorder {
         // 5. Clear the "Preparing to record" badge and wait up to 200ms for repaint confirmation
         let (painted_at, arming_deadline) = clear_arming_overlay(&bridge).await;
         if !self.try_arm(&stop_flag) {
-            cancel_before_start(&stop_flag, &frames_collector_stop, collector_task);
-            let _ = tokio::time::timeout(Duration::from_secs(2), &mut wgc_handle).await;
-            let _ = tauri::async_runtime::spawn_blocking(move || wasapi_handle.finish()).await;
-            let _ = std::fs::remove_file(&temp_video);
-            let _ = std::fs::remove_file(&temp_pcm);
+            abort_recording_workers(
+                &stop_flag,
+                &frames_collector_stop,
+                collector_task,
+                wgc_handle,
+                wasapi_handle,
+                temp_video,
+                temp_pcm,
+            )
+            .await;
             return;
         }
 
@@ -663,46 +746,55 @@ impl VideoRecorder {
             timer_flag.store(true, Ordering::SeqCst);
         });
 
-        // Notify user if audio loopback failed to initialize right after startup
+        // Notify user if audio loopback fails during startup or mid-recording (polling beyond
+        // WASAPI's 2s activation timeout so late failures are never missed).
         let audio_warn_flag = audio_init_failed.clone();
+        let audio_warn_sent = audio_warned.clone();
         let audio_warn_stop = stop_flag.clone();
         let audio_warn_bridge = bridge.clone();
         let audio_warn_app = app.clone();
         let audio_warn_task = tauri::async_runtime::spawn(async move {
-            for _ in 0..20 {
+            for _ in 0..AUDIO_WARN_MAX_POLLS {
                 if audio_warn_stop.load(Ordering::Relaxed) {
                     return;
                 }
                 if audio_warn_flag.load(Ordering::Relaxed) {
-                    audio_warn_bridge.send_watching_notice(
-                        &audio_warn_app,
-                        "warning",
-                        match lang {
-                            Lang::Ja => "音声なしで録画しています（音声デバイスの初期化に失敗しました）。",
-                            Lang::En => "Recording without audio — the audio device could not be started.",
-                        },
-                        false,
-                    );
+                    if !audio_warn_sent.swap(true, Ordering::SeqCst) {
+                        audio_warn_bridge.send_watching_notice(
+                            &audio_warn_app,
+                            "warning",
+                            match lang {
+                                Lang::Ja => "音声なしで録画しています（音声デバイスの初期化に失敗しました）。",
+                                Lang::En => "Recording without audio — the audio device could not be started.",
+                            },
+                            false,
+                        );
+                    }
                     return;
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::sleep(Duration::from_millis(AUDIO_WARN_POLL_MS)).await;
             }
         });
 
         let watchdog_timeout = Duration::from_secs(max_seconds + WATCHDOG_MARGIN_SEC);
-        let wgc_res = match tokio::time::timeout(watchdog_timeout, wgc_handle).await {
+        let mut wgc_handle = wgc_handle;
+        let wgc_res = match tokio::time::timeout(watchdog_timeout, &mut wgc_handle).await {
             Ok(res) => res,
             Err(_) => {
                 log_error("[clip] watchdog: recording exceeded maxSeconds + 30s, forcing reset");
                 max_timer.abort();
                 audio_warn_task.abort();
-                stop_flag.store(true, Ordering::SeqCst);
-                frames_collector_stop.store(true, Ordering::Relaxed);
-                collector_task.abort();
                 cleanup.release_ui_and_tray();
-                let _ = tauri::async_runtime::spawn_blocking(move || wasapi_handle.finish()).await;
-                let _ = std::fs::remove_file(&temp_video);
-                let _ = std::fs::remove_file(&temp_pcm);
+                abort_recording_workers(
+                    &stop_flag,
+                    &frames_collector_stop,
+                    collector_task,
+                    wgc_handle,
+                    wasapi_handle,
+                    temp_video,
+                    temp_pcm,
+                )
+                .await;
                 bridge.send_watching_notice(
                     &app,
                     "error",
@@ -806,7 +898,10 @@ impl VideoRecorder {
         }
 
         let registration_app = app.clone();
+        let audio_failed_for_finalize = audio_init_failed.clone();
+        let audio_warned_for_finalize = audio_warned.clone();
         let finalize_res = tauri::async_runtime::spawn_blocking(move || -> Result<FinalizedClip, String> {
+            let _temp_guard = super::TempFileGuard::new([temp_video_cleanup, temp_pcm_cleanup]);
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis() as i64)
@@ -849,11 +944,23 @@ impl VideoRecorder {
                         .map_err(|e| format!("Failed to save clip file: {e}"))?;
                 }
             }
-            if !muxed && audio_res.as_ref().is_some_and(|a| a.total_bytes > 0) {
-                super::notify_audio_fallback(&registration_app, lang);
+            match audio_warning(
+                muxed,
+                audio_res.as_ref(),
+                audio_failed_for_finalize.load(Ordering::Relaxed),
+                audio_warned_for_finalize.swap(true, Ordering::SeqCst),
+            ) {
+                Some(AudioWarning::VideoOnly) => super::notify_audio_fallback(&registration_app, lang),
+                Some(AudioWarning::Interrupted) => {
+                    let message = match lang {
+                        Lang::Ja => "録画中に音声の記録が途切れました。映像と、録れたところまでの音声を保存しました。",
+                        Lang::En => "Audio recording was interrupted. The video was saved with the audio captured up to that point.",
+                    };
+                    crate::system::window::emit_or_queue_notice(&registration_app, "warning", message, true);
+                }
+                None => {}
             }
-            let _ = std::fs::remove_file(&temp_video_cleanup);
-            let _ = std::fs::remove_file(&temp_pcm_cleanup);
+            drop(_temp_guard);
 
             let thumb_path = thumb_path_for(&db_save.paths, &final_path, ".png");
             let thumb_ok = extract_video_thumb(&ff_save, &final_path, &thumb_path).is_ok();
@@ -1587,6 +1694,22 @@ mod tests {
         assert_eq!(run(false), Ok(7));
         assert!(run(true).unwrap_err().contains("finalize task failed"));
         assert_eq!(finalize_outcome::<i32, String>(Ok(Err("disk full".into()))), Err("disk full".into()));
+    }
+
+    #[test]
+    fn audio_warning_distinguishes_partial_audio_from_video_only() {
+        use AudioWarning::*;
+        let mut audio = crate::win32::wasapi::WasapiRecordingResult {
+            pcm_path: PathBuf::new(), sample_rate: 48_000, channels: 2,
+            total_bytes: 800, interrupted: false,
+        };
+        assert_eq!(audio_warning(true, Some(&audio), false, false), None);
+        audio.interrupted = true;
+        assert_eq!(audio_warning(true, Some(&audio), false, false), Some(Interrupted));
+        assert_eq!(audio_warning(false, Some(&audio), false, false), Some(VideoOnly));
+        assert_eq!(audio_warning(false, None, true, false), Some(VideoOnly));
+        assert_eq!(audio_warning(false, None, true, true), None);
+        assert_eq!(audio_warning(false, None, false, false), None);
     }
 
     #[test]

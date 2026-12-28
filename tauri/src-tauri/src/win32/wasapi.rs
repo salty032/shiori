@@ -15,6 +15,7 @@ pub struct WasapiRecordingResult {
     pub sample_rate: u32,
     pub channels: u16,
     pub total_bytes: u64,
+    pub interrupted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -152,6 +153,7 @@ impl AudioRingBuffer {
         if total_bytes == 0 { return None; }
         Some(WasapiRecordingResult {
             pcm_path: pcm_path.to_path_buf(),
+            interrupted: false,
             sample_rate,
             channels,
             total_bytes,
@@ -466,6 +468,7 @@ fn capture_loopback_thread(
         };
         let mut writer = BufWriter::with_capacity(64 * 1024, file);
         let mut total_bytes: u64 = 0;
+        let mut interrupted = false;
 
         if audio_client.Start().is_err() {
             init_failed.store(true, Ordering::SeqCst);
@@ -474,20 +477,29 @@ fn capture_loopback_thread(
 
         let ch_usize = usize::from(channels);
         while !stop_flag.load(Ordering::Relaxed) {
-            let mut packet_frames = capture_client.GetNextPacketSize().unwrap_or(0);
+            let mut packet_frames = match capture_client.GetNextPacketSize() {
+                Ok(n) => n,
+                Err(err) => {
+                    log_info(&format!("[wasapi] loopback read failed: {err}"));
+                    interrupted = true;
+                    break;
+                }
+            };
             if packet_frames == 0 {
                 thread::sleep(Duration::from_millis(5));
                 continue;
             }
 
+            let mut fatal_read_err = false;
             while packet_frames > 0 {
                 let mut data_ptr: *mut u8 = std::ptr::null_mut();
                 let mut frames_read: u32 = 0;
                 let mut flags: u32 = 0;
-                if capture_client
+                if let Err(err) = capture_client
                     .GetBuffer(&mut data_ptr, &mut frames_read, &mut flags, None, None)
-                    .is_err()
                 {
+                    log_info(&format!("[wasapi] loopback GetBuffer failed: {err}"));
+                    fatal_read_err = true;
                     break;
                 }
 
@@ -497,25 +509,49 @@ fn capture_loopback_thread(
                         let zeros = vec![0u8; sample_count * 4];
                         if writer.write_all(&zeros).is_ok() {
                             total_bytes += zeros.len() as u64;
+                        } else {
+                            fatal_read_err = true;
                         }
                     } else {
                         let bytes = std::slice::from_raw_parts(data_ptr, sample_count * 4);
                         if writer.write_all(bytes).is_ok() {
                             total_bytes += bytes.len() as u64;
+                        } else {
+                            fatal_read_err = true;
                         }
                     }
                 }
 
                 let _ = capture_client.ReleaseBuffer(frames_read);
-                packet_frames = capture_client.GetNextPacketSize().unwrap_or(0);
+                if fatal_read_err {
+                    break;
+                }
+                packet_frames = match capture_client.GetNextPacketSize() {
+                    Ok(n) => n,
+                    Err(err) => {
+                        log_info(&format!("[wasapi] loopback packet check failed: {err}"));
+                        fatal_read_err = true;
+                        break;
+                    }
+                };
+            }
+            if fatal_read_err {
+                interrupted = true;
+                break;
             }
         }
 
         let _ = audio_client.Stop();
-        let _ = writer.flush();
+        if writer.flush().is_err() {
+            interrupted = true;
+        }
+        if interrupted && total_bytes == 0 {
+            init_failed.store(true, Ordering::SeqCst);
+        }
 
         Some(WasapiRecordingResult {
             pcm_path,
+            interrupted,
             sample_rate,
             channels,
             total_bytes,
@@ -547,53 +583,103 @@ fn capture_loopback_ring_thread(
     use windows::Win32::Media::Audio::IAudioCaptureClient;
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
+    const MAX_REOPEN_ATTEMPTS: usize = 3;
+
     unsafe {
         let co_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         let _com_guard = ComGuard(co_ok);
 
-        let opened = open_browser_audio(target_pid);
-
-        let Ok((audio_client, sample_rate, channels)) = opened else {
-            return;
-        };
-        let Ok(capture_client) = audio_client.GetService::<IAudioCaptureClient>() else {
-            return;
-        };
-        ring.set_format(sample_rate, channels);
-        if audio_client.Start().is_err() {
-            return;
-        }
-
+        let mut reopen_failures = 0usize;
         while !stop_flag.load(Ordering::Relaxed) {
-            let mut packet_frames = capture_client.GetNextPacketSize().unwrap_or(0);
-            if packet_frames == 0 {
-                thread::sleep(Duration::from_millis(8));
-                continue;
+            let (audio_client, sample_rate, channels) = match open_browser_audio(target_pid) {
+                Ok(v) => v,
+                Err(err) => {
+                    log_info(&format!("[wasapi] replay loopback init failed: {err}"));
+                    return;
+                }
+            };
+            let capture_client = match audio_client.GetService::<IAudioCaptureClient>() {
+                Ok(c) => c,
+                Err(err) => {
+                    log_info(&format!("[wasapi] replay GetService failed: {err}"));
+                    return;
+                }
+            };
+            ring.set_format(sample_rate, channels);
+            if let Err(err) = audio_client.Start() {
+                log_info(&format!("[wasapi] replay Start failed: {err}"));
+                return;
             }
-            while packet_frames > 0 {
-                let mut data_ptr: *mut u8 = std::ptr::null_mut();
-                let mut frames_read: u32 = 0;
-                let mut flags: u32 = 0;
-                if capture_client
-                    .GetBuffer(&mut data_ptr, &mut frames_read, &mut flags, None, None)
-                    .is_err()
-                {
+
+            let mut stream_lost = false;
+            while !stop_flag.load(Ordering::Relaxed) {
+                let mut packet_frames = match capture_client.GetNextPacketSize() {
+                    Ok(n) => n,
+                    Err(err) => {
+                        log_info(&format!("[wasapi] replay loopback interrupted: {err}"));
+                        stream_lost = true;
+                        break;
+                    }
+                };
+                if packet_frames == 0 {
+                    thread::sleep(Duration::from_millis(8));
+                    continue;
+                }
+                while packet_frames > 0 {
+                    let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                    let mut frames_read: u32 = 0;
+                    let mut flags: u32 = 0;
+                    if let Err(err) = capture_client
+                        .GetBuffer(&mut data_ptr, &mut frames_read, &mut flags, None, None)
+                    {
+                        log_info(&format!("[wasapi] replay GetBuffer interrupted: {err}"));
+                        stream_lost = true;
+                        break;
+                    }
+                    if frames_read > 0 {
+                        reopen_failures = 0;
+                        let now_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs_f64() * 1000.0)
+                            .unwrap_or(0.0);
+                        let pcm = convert_packet_to_f32le(data_ptr, frames_read, channels, flags);
+                        ring.push_chunk(now_ms, frames_read, pcm);
+                    }
+                    let _ = capture_client.ReleaseBuffer(frames_read);
+                    packet_frames = match capture_client.GetNextPacketSize() {
+                        Ok(n) => n,
+                        Err(err) => {
+                            log_info(&format!("[wasapi] replay packet check interrupted: {err}"));
+                            stream_lost = true;
+                            break;
+                        }
+                    };
+                }
+                if stream_lost {
                     break;
                 }
-                if frames_read > 0 {
-                    let now_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs_f64() * 1000.0)
-                        .unwrap_or(0.0);
-                    let pcm = convert_packet_to_f32le(data_ptr, frames_read, channels, flags);
-                    ring.push_chunk(now_ms, frames_read, pcm);
+            }
+
+            let _ = audio_client.Stop();
+            drop(capture_client);
+            drop(audio_client);
+
+            if !stream_lost || stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            reopen_failures += 1;
+            if reopen_failures > MAX_REOPEN_ATTEMPTS {
+                log_info("[wasapi] replay loopback stopped after repeated interruptions");
+                break;
+            }
+            // Brief backoff before re-opening process loopback (e.g. audio output device switch).
+            for _ in 0..10 {
+                if stop_flag.load(Ordering::Relaxed) {
+                    return;
                 }
-                let _ = capture_client.ReleaseBuffer(frames_read);
-                packet_frames = capture_client.GetNextPacketSize().unwrap_or(0);
+                thread::sleep(Duration::from_millis(50));
             }
         }
-
-        let _ = audio_client.Stop();
     }
 }
 
