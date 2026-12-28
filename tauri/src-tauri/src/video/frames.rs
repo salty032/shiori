@@ -392,6 +392,13 @@ pub fn find_clip_gaps(frames: &[StoredFrame]) -> Vec<ClipGap> {
     gaps
 }
 
+pub(crate) fn confirmed_start(frames: &[StoredFrame]) -> Option<f64> {
+    let first = frames.first()?;
+    (first.frame_index == 0 && first.captured && !first.misaligned && !first.unconfirmed
+        && first.media_time.is_finite() && first.media_time >= 0.0)
+        .then_some(first.media_time)
+}
+
 pub fn count_frame_table(frames: &[StoredFrame]) -> FrameCounts {
     // Which frames are missing or reused is unknown as long as the pairing itself is. The viewer
     // says so instead, and the detail panel must not show numbers the viewer does not.

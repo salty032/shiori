@@ -844,12 +844,51 @@ impl ShioriDb {
         Ok(out)
     }
 
+    /// Only a new recording/replay can move its provisional start during matching.
+    /// Trims already chose their start on insertion; maintenance must not rewrite old clips.
+    pub(crate) fn save_verified_clip(
+        &self,
+        image_id: i64,
+        frames: &[StoredFrame],
+        counts: FrameCounts,
+        ambiguous: Option<i32>,
+        recording: bool,
+    ) -> Result<FramesVerifiedEvent, String> {
+        let current_time = if recording {
+            crate::video::frames::confirmed_start(frames)
+        } else {
+            None
+        };
+        self.store_frame_table(image_id, frames, counts, ambiguous, current_time)?;
+        Ok(FramesVerifiedEvent {
+            id: image_id,
+            current_time,
+            uncaptured_frames: Some(counts.uncaptured),
+            ambiguous_frames: ambiguous,
+            source_frames: Some(counts.source_frames),
+            unreported_frames: Some(counts.unreported),
+            misaligned_frames: Some(counts.misaligned),
+            anime_missing_frames: Some(counts.anime_missing),
+        })
+    }
+
     pub fn save_video_frames_and_counts(
         &self,
         image_id: i64,
         frames: &[StoredFrame],
         counts: FrameCounts,
         ambiguous: Option<i32>,
+    ) -> Result<(), String> {
+        self.store_frame_table(image_id, frames, counts, ambiguous, None)
+    }
+
+    fn store_frame_table(
+        &self,
+        image_id: i64,
+        frames: &[StoredFrame],
+        counts: FrameCounts,
+        ambiguous: Option<i32>,
+        current_time: Option<f64>,
     ) -> Result<(), String> {
         if frames.is_empty() {
             return Ok(());
@@ -869,47 +908,28 @@ impl ShioriDb {
         )
         .map_err(|e| e.to_string())?;
 
-        if let Some(amb) = ambiguous {
-            tx.execute(
-                "UPDATE images
-                 SET uncaptured_frames = ?,
-                     ambiguous_frames = ?,
-                     source_frames = ?,
-                     unreported_frames = ?,
-                     misaligned_frames = ?,
-                     anime_missing_frames = ?
-                 WHERE id = ?",
-                params![
-                    counts.uncaptured,
-                    amb,
-                    counts.source_frames,
-                    counts.unreported,
-                    counts.misaligned,
-                    counts.anime_missing,
-                    image_id
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        } else {
-            tx.execute(
-                "UPDATE images
-                 SET uncaptured_frames = ?,
-                     source_frames = ?,
-                     unreported_frames = ?,
-                     misaligned_frames = ?,
-                     anime_missing_frames = ?
-                 WHERE id = ?",
-                params![
-                    counts.uncaptured,
-                    counts.source_frames,
-                    counts.unreported,
-                    counts.misaligned,
-                    counts.anime_missing,
-                    image_id
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        }
+        tx.execute(
+            "UPDATE images
+             SET uncaptured_frames = ?,
+                 ambiguous_frames = COALESCE(?, ambiguous_frames),
+                 source_frames = ?,
+                 unreported_frames = ?,
+                 misaligned_frames = ?,
+                 anime_missing_frames = ?,
+                 current_time = COALESCE(?, images.current_time)
+             WHERE id = ?",
+            params![
+                counts.uncaptured,
+                ambiguous,
+                counts.source_frames,
+                counts.unreported,
+                counts.misaligned,
+                counts.anime_missing,
+                current_time,
+                image_id
+            ],
+        )
+        .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -1596,6 +1616,7 @@ impl ShioriDb {
                             .is_ok()
                         {
                             verified_event = Some(FramesVerifiedEvent {
+                                current_time: None,
                                 id: image_id,
                                 uncaptured_frames: Some(counts.uncaptured),
                                 ambiguous_frames: stored_ambiguous,
@@ -1645,6 +1666,7 @@ impl ShioriDb {
                         .is_ok()
                     {
                         verified_event = Some(FramesVerifiedEvent {
+                            current_time: None,
                             id: image_id,
                             uncaptured_frames: Some(counts.uncaptured),
                             ambiguous_frames: next_amb,
@@ -1819,6 +1841,34 @@ mod tests {
             .unwrap();
         }
         (tmp, db)
+    }
+
+    #[test]
+    fn verified_clip_start_follows_the_picture_after_a_seek() {
+        let (_tmp, db) = make_test_db();
+        db.conn.lock().unwrap().execute("UPDATE images SET current_time = 16.183 WHERE id = 2", []).unwrap();
+        let row = StoredFrame {
+            media_time: 11.178, frame_index: 0, captured: true, verified: FrameVerify::Unknown,
+            misaligned: false, after_seek: true, unconfirmed: false, presented_frames: Some(101),
+            anime_gap_missing: None,
+        };
+        let rows = [row];
+        let position = || db.get_image(2).unwrap().unwrap().current_time.map(|t| t.0);
+        db.save_video_frames_and_counts(2, &rows, count_frame_table(&rows), None).unwrap();
+        assert_eq!(position(), Some(16.183)); // provisional / maintenance write
+        let event = db.save_verified_clip(2, &rows, count_frame_table(&rows), Some(0), true).unwrap();
+        assert_eq!(position(), Some(11.178));
+        assert_eq!(serde_json::to_value(event).unwrap()["current_time"], 11.178);
+
+        let mut missed = rows;
+        missed[0].media_time = 4.0;
+        db.save_verified_clip(2, &missed, count_frame_table(&missed), None, false).unwrap();
+        assert_eq!(position(), Some(11.178)); // trim verification leaves the chosen IN intact
+        missed[0].captured = false;
+        missed[0].media_time = 2.0;
+        let event = db.save_verified_clip(2, &missed, count_frame_table(&missed), None, true).unwrap();
+        assert_eq!(position(), Some(11.178));
+        assert!(serde_json::to_value(event).unwrap().get("current_time").is_none());
     }
 
     #[test]

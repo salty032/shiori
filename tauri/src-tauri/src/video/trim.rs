@@ -21,11 +21,18 @@ use crate::video::ffmpeg::{
     detect_recording_encoder, get_timeline_strip, get_video_duration, get_video_frame_pts,
     trim_webm,
 };
-use crate::video::frames::{count_frame_table, slice_frame_table};
+use crate::video::frames::{confirmed_start, count_frame_table, slice_frame_table, StoredFrame};
 use crate::video::recorder::verify_clip_frames;
 
 /// Matches `app/src/shared/constants.ts` (`MIN_TRIM_SECONDS = 0.1`).
 const MIN_TRIM_SECONDS: f64 = 0.1;
+
+fn trim_start(original: Option<f64>, in_sec: f64, sliced: &[StoredFrame]) -> Option<f64> {
+    if in_sec == 0.0 {
+        return original;
+    }
+    confirmed_start(sliced).or_else(|| original.map(|start| start + in_sec))
+}
 
 fn copy_without_audio(remove_audio: bool, whole_clip: Option<bool>, start: f64, end: f64, duration: Option<f64>) -> bool {
     // Only older callers need timestamp-based inference.
@@ -268,12 +275,31 @@ impl TrimCoordinator {
             .filter(|t| t.source == ImageTagSource::Manual)
             .collect();
 
+        // Choose the source time before announcing the clip. The recording clock
+        // keeps advancing through pauses and does not follow browser seeks.
+        let sliced = match db.get_video_frames(image_id) {
+            Some(table) if copy_video => table,
+            Some(table) if !table.is_empty() => {
+                let ff_pts = ffmpeg_path.clone();
+                let rp_pts = real_path.clone();
+                let out_pts = webm_out.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let orig_pts = get_video_frame_pts(&ff_pts, &rp_pts);
+                    let trimmed_pts = get_video_frame_pts(&ff_pts, &out_pts);
+                    slice_frame_table(&table, &orig_pts, &trimmed_pts, in_sec)
+                })
+                .await
+                .unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+
         let new_id = match db.insert_media_full(
             &webm_out.to_string_lossy(),
             ts,
             None,
             image.title.as_deref(),
-            image.current_time.map(|ct| ct.0 + in_sec),
+            trim_start(image.current_time.map(|ct| ct.0), in_sec, &sliced),
             image.url.as_deref(),
             image.width,
             image.height,
@@ -313,42 +339,21 @@ impl TrimCoordinator {
             spawn_auto_tag(app.clone(), db.clone(), tagger, new_id, thumb_out.clone(), false);
         }
 
-        // Best-effort carry over of sliced video_frames + async post-verification
-        if let Some(table) = db.get_video_frames(image_id) {
-            if !table.is_empty() {
-                let ff_pts = ffmpeg_path.clone();
-                let rp_pts = real_path.clone();
-                let out_pts = webm_out.clone();
-                let sliced = tauri::async_runtime::spawn_blocking(move || {
-                    // Stream copy preserves the frame indices even when removing
-                    // Opus changes the first packet timestamp.
-                    if copy_video {
-                        return table;
-                    }
-                    let orig_pts = get_video_frame_pts(&ff_pts, &rp_pts);
-                    let trimmed_pts = get_video_frame_pts(&ff_pts, &out_pts);
-                    slice_frame_table(&table, &orig_pts, &trimmed_pts, in_sec)
-                })
-                .await
-                .unwrap_or_default();
-
-                if !sliced.is_empty() {
-                    let counts = count_frame_table(&sliced);
-                    if db
-                        .save_video_frames_and_counts(new_id, &sliced, counts, None)
-                        .is_ok()
-                    {
-                        let app_v = app.clone();
-                        let db_v = db.clone();
-                        let ff_v = ffmpeg_path.clone();
-                        let path_v = webm_out.clone();
-                        tauri::async_runtime::spawn_blocking(move || {
-                            verify_clip_frames(
-                                &app_v, &db_v, &ff_v, new_id, &path_v, &sliced, None, None, &[],
-                            );
-                        });
-                    }
-                }
+        if !sliced.is_empty() {
+            let counts = count_frame_table(&sliced);
+            if db
+                .save_video_frames_and_counts(new_id, &sliced, counts, None)
+                .is_ok()
+            {
+                let app_v = app.clone();
+                let db_v = db.clone();
+                let ff_v = ffmpeg_path.clone();
+                let path_v = webm_out.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    verify_clip_frames(
+                        &app_v, &db_v, &ff_v, new_id, &path_v, &sliced, None, None, &[],
+                    );
+                });
             }
         }
 
@@ -364,6 +369,25 @@ impl TrimCoordinator {
 mod tests {
     use super::*;
     use crate::video::ffmpeg::{ffmpeg_command, get_video_meta};
+
+    #[test]
+    fn trim_start_uses_source_time_after_seek_and_preserves_an_unchanged_start() {
+        use crate::video::frames::FrameVerify;
+        let row = StoredFrame {
+            media_time: 3.879, frame_index: 2, captured: true, verified: FrameVerify::Unknown,
+            misaligned: false, after_seek: true, unconfirmed: false, presented_frames: Some(128),
+            anime_gap_missing: None,
+        };
+        let mut sliced = slice_frame_table(&[row], &[0.0, 1.68, 1.736], &[0.0, 0.042], 1.736);
+        let original = Some(21.897);
+        assert_eq!(trim_start(original, 1.736, &sliced), Some(3.879));
+        assert_eq!(trim_start(original, 0.0, &sliced), original);
+        assert_eq!(trim_start(None, 1.736, &sliced), Some(3.879));
+        sliced[0].unconfirmed = true;
+        assert_eq!(trim_start(original, 1.736, &sliced), Some(21.897 + 1.736));
+        assert_eq!(trim_start(None, 1.736, &[]), None);
+        assert_eq!(trim_start(original, 1.736, &[]), Some(21.897 + 1.736));
+    }
 
     #[test]
     fn explicit_range_wins_over_timestamp_rounding() {

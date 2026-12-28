@@ -110,6 +110,8 @@ struct StartDoubts {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FramesVerifiedEvent {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_time: Option<f64>,
     pub id: i64,
     pub uncaptured_frames: Option<i32>,
     pub ambiguous_frames: Option<i32>,
@@ -1308,6 +1310,7 @@ pub fn verify_clip_frames(
                         let _ = app.emit(
                             "shiori://frames-verified",
                             FramesVerifiedEvent {
+                                current_time: None,
                                 id: image_id,
                                 uncaptured_frames: None,
                                 ambiguous_frames: None,
@@ -1322,23 +1325,11 @@ pub fn verify_clip_frames(
                 }
                 if misaligned > 0 {
                     let counts = count_frame_table(&marked);
-                    if db
-                        .save_video_frames_and_counts(image_id, &marked, counts, None)
-                        .is_ok()
-                    {
+                    if let Ok(event) = db.save_verified_clip(
+                        image_id, &marked, counts, None, drawn_at.is_some(),
+                    ) {
                         db.invalidate_clip_frames_cache(image_id);
-                        let _ = app.emit(
-                            "shiori://frames-verified",
-                            FramesVerifiedEvent {
-                                id: image_id,
-                                uncaptured_frames: Some(counts.uncaptured),
-                                ambiguous_frames: None,
-                                source_frames: Some(counts.source_frames),
-                                unreported_frames: Some(counts.unreported),
-                                misaligned_frames: Some(counts.misaligned),
-                                anime_missing_frames: Some(counts.anime_missing),
-                            },
-                        );
+                        let _ = app.emit("shiori://frames-verified", event);
                     }
                     return Some(counts.uncaptured);
                 }
@@ -1360,6 +1351,7 @@ pub fn verify_clip_frames(
                         let _ = app.emit(
                             "shiori://frames-verified",
                             FramesVerifiedEvent {
+                                current_time: None,
                                 id: image_id,
                                 uncaptured_frames: None,
                                 ambiguous_frames: None,
@@ -1398,23 +1390,11 @@ pub fn verify_clip_frames(
             counts.anime_missing,
             t_start.elapsed().as_millis()
         ));
-        if db
-            .save_video_frames_and_counts(image_id, &with_gaps, counts, None)
-            .is_ok()
-        {
+        if let Ok(event) = db.save_verified_clip(
+            image_id, &with_gaps, counts, None, drawn_at.is_some(),
+        ) {
             db.invalidate_clip_frames_cache(image_id);
-            let _ = app.emit(
-                "shiori://frames-verified",
-                FramesVerifiedEvent {
-                    id: image_id,
-                    uncaptured_frames: Some(counts.uncaptured),
-                    ambiguous_frames: None,
-                    source_frames: Some(counts.source_frames),
-                    unreported_frames: Some(counts.unreported),
-                    misaligned_frames: Some(counts.misaligned),
-                    anime_missing_frames: Some(counts.anime_missing),
-                },
-            );
+            let _ = app.emit("shiori://frames-verified", event);
         }
         return Some(0);
     }
@@ -1431,23 +1411,11 @@ pub fn verify_clip_frames(
         final_counts.anime_missing,
         t_start.elapsed().as_millis()
     ));
-    if db
-        .save_video_frames_and_counts(image_id, &verified, final_counts, Some(ambiguous))
-        .is_ok()
-    {
+    if let Ok(event) = db.save_verified_clip(
+        image_id, &verified, final_counts, Some(ambiguous), drawn_at.is_some(),
+    ) {
         db.invalidate_clip_frames_cache(image_id);
-        let _ = app.emit(
-            "shiori://frames-verified",
-            FramesVerifiedEvent {
-                id: image_id,
-                uncaptured_frames: Some(final_counts.uncaptured),
-                ambiguous_frames: Some(ambiguous),
-                source_frames: Some(final_counts.source_frames),
-                unreported_frames: Some(final_counts.unreported),
-                misaligned_frames: Some(final_counts.misaligned),
-                anime_missing_frames: Some(final_counts.anime_missing),
-            },
-        );
+        let _ = app.emit("shiori://frames-verified", event);
     }
     Some(final_counts.uncaptured)
 }
@@ -1525,6 +1493,7 @@ pub async fn recheck_marked_clips(
             let _ = app.emit(
                 "shiori://frames-verified",
                 FramesVerifiedEvent {
+                    current_time: None,
                     id: target.image_id,
                     uncaptured_frames: Some(counts.uncaptured),
                     ambiguous_frames: None,

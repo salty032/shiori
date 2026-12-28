@@ -14,7 +14,7 @@ import type {
 export type FramesVerifiedColumn =
   'uncaptured_frames' | 'ambiguous_frames' | 'source_frames' | 'unreported_frames' | 'misaligned_frames'
   | 'anime_missing_frames'
-export type FramesVerified = { id: number } & { [K in FramesVerifiedColumn]-?: NonNullable<ImageRow[K]> | null }
+export type FramesVerified = { id: number; current_time?: number } & { [K in FramesVerifiedColumn]-?: NonNullable<ImageRow[K]> | null }
 
 // ライブラリ全体の書き出し（shareExport）の結果。
 export interface ShareExportResult {
