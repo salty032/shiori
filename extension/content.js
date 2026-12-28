@@ -22,6 +22,7 @@ function isValidCaptureKey(k) {
 let port = null
 let timecodeInterval = null
 let ytNavPoll = null
+let titlePollInterval = null
 let reconnectScheduled = false
 let hiddenEls = []
 let passiveHiddenEls = []
@@ -291,6 +292,7 @@ function retireOldScripts() {
   window.__shioriFrameStepKey = undefined
   clearInterval(timecodeInterval)
   clearInterval(ytNavPoll)
+  clearInterval(titlePollInterval)
   clearInterval(pingInterval)
   stopFrameReporting()
   stopFrameTracker()
@@ -324,7 +326,13 @@ function connectPort() {
       clearInterval(timecodeInterval)
       lastPayloadKey = ''
       timecodeInterval = setInterval(sendTimecode, TIMECODE_POLL_MS)
-      sendTimecode({ force: true })
+      // 初回導入や本体更新直後に Shiori 側を前面にして動画を一時停止している場合でも、
+      // 動画のある可視タブなら 1 回だけ送信して接続・バージョン確認を即座に完了させる。
+      if (!document.hidden && getVideo()) {
+        postTimecode(buildPayload(), { force: true })
+      } else {
+        sendTimecode({ force: true })
+      }
     } else if (safeMsg.type === 'ws-disconnected') {
       // **ポートは張り直さない。** これが届く＝SW は生きているので、WS の再接続は SW の
       // バックオフに任せる。以前はここで張り直しており、SW の onConnect が待ちを最短に
@@ -332,9 +340,12 @@ function connectPort() {
       // （タブの数だけ）。SW が死んだときは onDisconnect 側で張り直す。
       console.log('[Shiori] disconnected')
       clearInterval(timecodeInterval)
-      // 準備中の表示を消す合図（clip-armed / post-capture）はもう来ない。残すと映像の上に
-      // 出たままになる。コマ通知は止めない——アプリは繋ぎ直した後も録画を続けうる。
+      // 本体の終了・再起動で WS が切れたら、アプリ側の録画・リプレイも終了している。
+      // コマ通知（控え絵生成）と隠した UI を即座に片付け、視聴への負荷と固着を防ぐ。
+      frameConsumers.clear()
+      stopFrameReporting()
       hideArmingOverlay()
+      if (typeof restorePlayerUI === 'function') restorePlayerUI()
     } else if (safeMsg.type === 'request-timecode') {
       sendTimecodeNow(safeMsg.requestId, safeMsg.immediate)
     } else if (safeMsg.type === 'settings') {
@@ -379,6 +390,8 @@ function connectPort() {
   port.onDisconnect.addListener(() => {
     port = null
     clearInterval(timecodeInterval)
+    frameConsumers.clear()
+    stopFrameReporting()
     hideArmingOverlay()
     clearInterval(pingInterval)
     if (extensionReloaded()) { retireOldScripts(); return }
@@ -408,12 +421,14 @@ window.addEventListener('focus', () => sendTimecode({ force: true }))
 window.addEventListener('pagehide', () => {
   clearInterval(timecodeInterval)
   clearInterval(ytNavPoll)
+  clearInterval(titlePollInterval)
   clearInterval(pingInterval)
   restorePlayerUI()
 })
 
 // YouTube SPA ナビゲーション後、動画要素とタイトルが揃うまでポーリングして再送
 document.addEventListener('yt-navigate-finish', () => {
+  if (retired) return
   clearInterval(ytNavPoll)
   cachedTitle = '' // 前の動画のタイトルを新しい動画に持ち越さない
   let ticks = 0
@@ -432,7 +447,7 @@ document.addEventListener('yt-navigate-finish', () => {
 // 動画のあるページでは作品名を 1 秒おきに読んで覚えておく（getPageTitleCached）。撮った瞬間だけ
 // 読めないことがある（Prime Video で、プレーヤーの作品名が取れずタブ名もサイト共通の文だった）。
 // 定期送信（TIMECODE_POLL_MS）にも読む機会はあるが 5 秒おきで、再生してすぐ撮ると覚えた名前がまだ無い。
-setInterval(() => { if (getVideo()) getPageTitleCached() }, 1000)
+titlePollInterval = setInterval(() => { if (getVideo()) getPageTitleCached() }, 1000)
 
 // Netflix の一時停止広告を常に消す（中身は content-capture.js の hideNetflixPauseAd）。
 hideNetflixPauseAd()

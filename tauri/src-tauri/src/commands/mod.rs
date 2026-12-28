@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::browser::bridge::ExtensionBridge;
-use crate::browser::extension_updater::installed_extension_path;
+use crate::browser::extension_updater::{check_extension_update, installed_extension_path};
 use crate::browser::hotkey::normalize_capture_hotkey;
 use crate::capture::export::run_export_images;
 use crate::capture::import::{run_clipboard_copy_image, run_clipboard_paste, run_import_files};
@@ -484,12 +484,19 @@ pub fn get_extension_path(state: State<'_, AppState>) -> String {
 
 #[tauri::command]
 pub async fn show_extension_folder(state: State<'_, AppState>) -> Result<(), String> {
-    let ext_dir = installed_extension_path(&state.db.paths);
-    let manifest = ext_dir.join("manifest.json");
-    let target = if manifest.is_file() { manifest } else { ext_dir };
-    tauri::async_runtime::spawn_blocking(move || reveal_in_explorer(&target))
-        .await
-        .map_err(|e| format!("エクスプローラー起動失敗: {e}"))?
+    let paths = state.db.paths.clone();
+    let bridge = state.bridge.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(ver) = check_extension_update(&paths) {
+            bridge.set_bundled_version(ver);
+        }
+        let ext_dir = installed_extension_path(&paths);
+        let manifest = ext_dir.join("manifest.json");
+        let target = if manifest.is_file() { manifest } else { ext_dir };
+        reveal_in_explorer(&target)
+    })
+    .await
+    .map_err(|e| format!("エクスプローラー起動失敗: {e}"))?
 }
 
 #[tauri::command]

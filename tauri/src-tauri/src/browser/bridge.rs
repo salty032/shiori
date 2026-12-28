@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -48,6 +49,19 @@ pub struct ExtensionTimecodeEvent {
     pub version_mismatch: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RefreshAction {
+    None,
+    Reload,
+    Notify(String, String),
+}
+
+struct ReloadRequest {
+    version: String,
+    sent: Instant,
+    notified: bool,
+}
+
 #[derive(Default)]
 struct ExtensionStateInner {
     last_timecode: Option<CaptureTimecode>,
@@ -60,14 +74,22 @@ struct ExtensionStateInner {
     last_playing: Option<bool>,
     last_frame_dur_ms: Option<f64>,
     suppress_target_updates: bool,
-    reload_requested_for: Option<String>,
-    reload_requested_at: Option<Instant>,
-    reload_notified: bool,
+    bundled_version: Option<String>,
+    reloads: HashMap<u64, ReloadRequest>,
+    disconnected_reloads: HashMap<String, ReloadRequest>,
     last_extension_version: Option<String>,
 }
 
 impl ExtensionStateInner {
     fn hide_target(&mut self, hidden: TabSource) -> bool {
+        if hidden.tab.is_none() {
+            if let Some(request) = self.reloads.remove(&hidden.client) {
+                self.disconnected_reloads.insert(request.version.clone(), request);
+            }
+            if let Some(status) = &mut self.last_status {
+                status.version_mismatch = !self.reloads.is_empty();
+            }
+        }
         if !self.last_timecode.as_ref().is_some_and(|tc| hidden.covers(tc.source)) {
             return false;
         }
@@ -132,6 +154,73 @@ impl ExtensionStateInner {
         true
     }
 
+    fn decide_refresh(
+        &mut self,
+        running: Option<&str>,
+        client_id: u64,
+        now: Instant,
+        is_busy: bool,
+    ) -> RefreshAction {
+        let Some(bundled) = self.bundled_version.as_deref() else {
+            return RefreshAction::None;
+        };
+        let Some(running) = running else {
+            return RefreshAction::None;
+        };
+        if compare_versions(bundled, running) != Ordering::Greater {
+            self.reloads.remove(&client_id);
+            return RefreshAction::None;
+        }
+        if is_busy || self.suppress_target_updates {
+            return RefreshAction::None;
+        }
+        // A reload changes the socket ID. Reuse a recently disconnected request
+        // when the same old version returns, without sharing live clients' timers.
+        self.disconnected_reloads.retain(|_, r| {
+            now.saturating_duration_since(r.sent) <= Duration::from_millis(EXTENSION_RELOAD_GRACE_MS)
+        });
+        if !self.reloads.get(&client_id).is_some_and(|r| r.version == running) {
+            if let Some(previous) = self.disconnected_reloads.remove(running) {
+                self.reloads.insert(client_id, previous);
+            } else {
+                self.reloads.insert(client_id, ReloadRequest {
+                    version: running.to_string(),
+                    sent: now,
+                    notified: false,
+                });
+                return RefreshAction::Reload;
+            }
+        }
+        match self.check_pending_refresh_timeout(now, false, |id| id == client_id) {
+            Some((from, to)) => RefreshAction::Notify(from, to),
+            None => RefreshAction::None,
+        }
+    }
+
+    // A paused player may only send heartbeats. Check live sockets before notifying.
+    fn check_pending_refresh_timeout(
+        &mut self,
+        now: Instant,
+        is_busy: bool,
+        has_client: impl Fn(u64) -> bool,
+    ) -> Option<(String, String)> {
+        if is_busy || self.suppress_target_updates {
+            return None;
+        }
+        let bundled = self.bundled_version.as_deref()?;
+        for (&id, request) in &mut self.reloads {
+            if !request.notified
+                && now.saturating_duration_since(request.sent) >= Duration::from_millis(EXTENSION_RELOAD_GRACE_MS)
+                && has_client(id)
+                && compare_versions(bundled, &request.version) == Ordering::Greater
+            {
+                request.notified = true;
+                return Some((request.version.clone(), bundled.to_string()));
+            }
+        }
+        None
+    }
+
     // A heartbeat updates the connection indicator only. It must never revive
     // a stale capture target or change the playback timeline.
     fn heartbeat(&mut self, now: Instant) -> Option<ExtensionTimecodeEvent> {
@@ -155,16 +244,22 @@ impl ExtensionStateInner {
 #[derive(Clone)]
 pub struct ExtensionBridge {
     hub: WsHub,
-    bundled_version: Option<String>,
     inner: Arc<Mutex<ExtensionStateInner>>,
 }
 
 impl ExtensionBridge {
     pub fn new(hub: WsHub, bundled_version: Option<String>) -> Self {
+        let mut inner = ExtensionStateInner::default();
+        inner.bundled_version = bundled_version;
         Self {
             hub,
-            bundled_version,
-            inner: Arc::new(Mutex::new(ExtensionStateInner::default())),
+            inner: Arc::new(Mutex::new(inner)),
+        }
+    }
+
+    pub fn set_bundled_version(&self, version: String) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.bundled_version = Some(version);
         }
     }
 
@@ -192,11 +287,28 @@ impl ExtensionBridge {
                         }
                     }
                     Ok(ExtensionMessage::Ping) => {
-                        let status = bridge
+                        let now = Instant::now();
+                        let is_busy = app
+                            .try_state::<AppState>()
+                            .map(|s| s.capture.is_capturing() || s.recorder.is_in_progress())
+                            .unwrap_or(false);
+                        let (status, fallback_notify) = bridge
                             .inner
                             .lock()
                             .ok()
-                            .and_then(|mut g| g.heartbeat(Instant::now()));
+                            .map(|mut g| {
+                                let status = g.heartbeat(now);
+                                let notify = g.check_pending_refresh_timeout(
+                                    now,
+                                    is_busy,
+                                    |client_id| bridge.hub.has_client(client_id),
+                                );
+                                (status, notify)
+                            })
+                            .unwrap_or((None, None));
+                        if let Some((from_v, to_v)) = fallback_notify {
+                            bridge.emit_reload_fallback_notice(&app, &from_v, &to_v);
+                        }
                         if let Some(status) = status {
                             let _ = app.emit("shiori://extension-timecode", status);
                         }
@@ -214,17 +326,27 @@ impl ExtensionBridge {
         });
     }
 
+    fn emit_reload_fallback_notice(&self, app: &AppHandle, from_v: &str, to_v: &str) {
+        let lang = app
+            .try_state::<AppState>()
+            .map(|s| s.settings.get().language)
+            .unwrap_or(Lang::Ja);
+        let text = match lang {
+            Lang::Ja => format!(
+                "ブラウザ拡張を {from_v} → {to_v} に更新しました。ブラウザの拡張機能ページで再読み込みするまで、更新前のバージョンが動作します。"
+            ),
+            Lang::En => format!(
+                "The browser extension was updated from {from_v} to {to_v}. It keeps running the old version until you reload it on your browser’s extensions page."
+            ),
+        };
+        emit_or_queue_notice(app, "info", &text, true);
+    }
+
     fn handle_timecode(&self, app: &AppHandle, msg: TimecodeMessage) {
         let now = Instant::now();
         let mut selected = false;
-        let mut should_reload = false;
-        let mut fallback_notify: Option<(String, String)> = None;
-        let version_mismatch = match (self.bundled_version.as_deref(), msg.version.as_deref()) {
-            (Some(bundled), Some(running)) => {
-                compare_versions(bundled, running) == Ordering::Greater
-            }
-            _ => false,
-        };
+        let mut refresh_action = RefreshAction::None;
+        let mut version_mismatch = false;
         let is_busy = app
             .try_state::<AppState>()
             .map(|s| s.capture.is_capturing() || s.recorder.is_in_progress())
@@ -234,30 +356,23 @@ impl ExtensionBridge {
             if let Some(ref ver) = msg.version {
                 guard.last_extension_version = Some(ver.clone());
             }
+            version_mismatch = match (guard.bundled_version.as_deref(), msg.version.as_deref()) {
+                (Some(bundled), Some(running)) => {
+                    compare_versions(bundled, running) == Ordering::Greater
+                }
+                _ => false,
+            };
             let disconnected = guard.last_timecode.as_ref().is_some_and(|prev| {
                 prev.source.client != msg.source.client && !self.hub.has_client(prev.source.client)
             });
             selected = guard.update_target(&msg, now, disconnected);
-
-            if version_mismatch && !is_busy && !guard.suppress_target_updates {
-                if let (Some(running), Some(bundled)) =
-                    (msg.version.as_ref(), self.bundled_version.as_ref())
-                {
-                    if guard.reload_requested_for.as_deref() != Some(running.as_str()) {
-                        guard.reload_requested_for = Some(running.clone());
-                        guard.reload_requested_at = Some(now);
-                        should_reload = true;
-                    } else if let Some(req_at) = guard.reload_requested_at {
-                        if now.duration_since(req_at)
-                            >= Duration::from_millis(EXTENSION_RELOAD_GRACE_MS)
-                            && !guard.reload_notified
-                        {
-                            guard.reload_notified = true;
-                            fallback_notify = Some((running.clone(), bundled.clone()));
-                        }
-                    }
-                }
-            }
+            refresh_action = guard.decide_refresh(
+                msg.version.as_deref(),
+                msg.source.client,
+                now,
+                is_busy,
+            );
+            version_mismatch |= !guard.reloads.is_empty();
         }
 
         if selected {
@@ -265,22 +380,15 @@ impl ExtensionBridge {
                 state.replay.on_target_timecode(&msg);
             }
         }
-        if should_reload {
-            self.hub.broadcast(&AppToExtensionMessage::ReloadExtension);
-        } else if let Some((from_v, to_v)) = fallback_notify {
-            let lang = app
-                .try_state::<AppState>()
-                .map(|s| s.settings.get().language)
-                .unwrap_or(Lang::Ja);
-            let text = match lang {
-                Lang::Ja => format!(
-                    "ブラウザ拡張を {from_v} → {to_v} に更新しました。ブラウザの拡張機能ページで再読み込みするまで、更新前のバージョンが動作します。"
-                ),
-                Lang::En => format!(
-                    "The browser extension was updated from {from_v} to {to_v}. It keeps running the old version until you reload it on your browser’s extensions page."
-                ),
-            };
-            emit_or_queue_notice(app, "info", &text, true);
+        match refresh_action {
+            RefreshAction::Reload => {
+                self.hub
+                    .send_to_client(msg.source.client, &AppToExtensionMessage::ReloadExtension);
+            }
+            RefreshAction::Notify(from_v, to_v) => {
+                self.emit_reload_fallback_notice(app, &from_v, &to_v);
+            }
+            RefreshAction::None => {}
         }
 
         let payload = ExtensionTimecodeEvent {
@@ -654,5 +762,91 @@ pub(crate) mod tests {
         }
         assert_eq!(state.last_timecode_at, Some(now));
         assert_eq!(state.last_playing, Some(false));
+    }
+
+    #[test]
+    fn refresh_resets_notice_for_new_old_version_and_fires_during_paused_pings() {
+        let mut state = ExtensionStateInner::default();
+        let t0 = Instant::now();
+        // Before bundled_version is synced (e.g. startup sync failed), no reload is requested.
+        assert_eq!(
+            state.decide_refresh(Some("1.9.3"), 1, t0, false),
+            RefreshAction::None
+        );
+        // Once synced later (e.g. via show_extension_folder), reload is requested once.
+        state.bundled_version = Some("2.0.0".into());
+        assert_eq!(
+            state.decide_refresh(Some("1.9.3"), 1, t0, false),
+            RefreshAction::Reload
+        );
+        state.last_status = Some(ExtensionTimecodeEvent {
+            title: "Anime".into(),
+            current_time: Some(1.0),
+            url: None,
+            version_mismatch: true,
+        });
+        // If the old client already disconnected (e.g. reloaded into 2.0.0 on non-video tabs),
+        // a ping from another client must not trigger a stale fallback notice.
+        assert_eq!(
+            state.check_pending_refresh_timeout(
+                t0 + Duration::from_millis(EXTENSION_RELOAD_GRACE_MS),
+                false,
+                |_| false
+            ),
+            None
+        );
+        // While the outdated client stays connected and paused (only ping arrives), 15s triggers notice.
+        assert_eq!(
+            state.check_pending_refresh_timeout(
+                t0 + Duration::from_millis(EXTENSION_RELOAD_GRACE_MS - 1),
+                false,
+                |id| id == 1
+            ),
+            None
+        );
+        assert_eq!(
+            state.check_pending_refresh_timeout(
+                t0 + Duration::from_millis(EXTENSION_RELOAD_GRACE_MS),
+                false,
+                |id| id == 1
+            ),
+            Some(("1.9.3".into(), "2.0.0".into()))
+        );
+        // Fires only once for the same version.
+        assert_eq!(
+            state.check_pending_refresh_timeout(
+                t0 + Duration::from_millis(EXTENSION_RELOAD_GRACE_MS + 5000),
+                false,
+                |id| id == 1
+            ),
+            None
+        );
+        let t1 = t0 + Duration::from_secs(30);
+        assert_eq!(state.decide_refresh(Some("1.9.2"), 2, t1, false), RefreshAction::Reload);
+        state.hide_target(TabSource { client: 2, tab: None });
+        assert_eq!(
+            state.decide_refresh(Some("1.9.2"), 3, t1 + Duration::from_secs(15), false),
+            RefreshAction::Notify("1.9.2".into(), "2.0.0".into())
+        );
+        state.decide_refresh(Some("2.0.0"), 3, t1 + Duration::from_secs(20), false);
+        assert!(!state.reloads.contains_key(&3));
+        assert!(state.reloads.contains_key(&1));
+    }
+
+    #[test]
+    fn two_browsers_reload_independently_and_reconnection_does_not_loop() {
+        let mut state = ExtensionStateInner::default();
+        state.bundled_version = Some("2.0.0".into());
+        let now = Instant::now();
+        let old = Some("1.9.3");
+        assert_eq!(state.decide_refresh(old, 1, now, false), RefreshAction::Reload);
+        assert_eq!(state.decide_refresh(old, 2, now, false), RefreshAction::Reload);
+        state.decide_refresh(Some("2.0.0"), 2, now, false);
+        assert_eq!(state.decide_refresh(old, 1, now, false), RefreshAction::None);
+        state.hide_target(TabSource { client: 1, tab: None });
+        assert_eq!(state.decide_refresh(old, 3, now, false), RefreshAction::None);
+        let later = now + Duration::from_secs(16);
+        assert_eq!(state.check_pending_refresh_timeout(later, false, |id| id == 2), None);
+        assert!(state.check_pending_refresh_timeout(later, false, |id| id == 3).is_some());
     }
 }

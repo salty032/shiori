@@ -112,27 +112,34 @@ fn sync_bundle(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Best-effort sync of the bundled browser extension on startup.
-/// Does NOT notify on copy — the bridge asks the running extension to auto-reload first and
-/// only notifies if it still reports an older version after 15s (matching Electron `extension-updater.ts`).
-pub fn check_extension_update(paths: &AppPaths) -> Option<String> {
-    let bundled = bundled_ext_path()?;
-    let bundled_ver = read_version(&bundled)?;
-    let installed = installed_extension_path(paths);
-    let installed_ver = read_version(&installed);
+fn sync_extension_dir(bundled: &Path, installed: &Path) -> Option<String> {
+    let bundled_ver = read_version(bundled)?;
+    let installed_ver = read_version(installed);
 
     let needs_copy = match installed_ver.as_deref() {
         None => true,
         Some(iv) => compare_versions(&bundled_ver, iv) != Ordering::Less,
     };
     if needs_copy {
-        if let Err(err) = sync_bundle(&bundled, &installed) {
+        if let Err(err) = sync_bundle(bundled, installed) {
             crate::system::diag_log::log_warn(&format!(
                 "[ext-update] sync failed (non-fatal): {err}"
             ));
+            // Do not report `bundled_ver` as installed when disk sync failed; otherwise the
+            // bridge would loop `reload-extension` against an outdated directory.
+            return read_version(installed);
         }
     }
     Some(bundled_ver)
+}
+
+/// Best-effort sync of the bundled browser extension on startup.
+/// Does NOT notify on copy — the bridge asks the running extension to auto-reload first and
+/// only notifies if it still reports an older version after 15s (matching Electron `extension-updater.ts`).
+pub fn check_extension_update(paths: &AppPaths) -> Option<String> {
+    let bundled = bundled_ext_path()?;
+    let installed = installed_extension_path(paths);
+    sync_extension_dir(&bundled, &installed)
 }
 
 #[cfg(test)]
@@ -171,5 +178,18 @@ mod tests {
         assert_eq!(read_version(&dst).as_deref(), Some("2.0.0"));
         assert!(dst.join("background.js").is_file());
         assert!(dst.join("obsolete.js").exists());
+    }
+
+    #[test]
+    fn failed_sync_reports_on_disk_version_instead_of_unwritten_bundle_version() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("manifest.json"), r#"{"version":"2.0.0"}"#).unwrap();
+
+        // Point destination at an existing regular file so `create_dir_all` fails reliably.
+        let blocked_dst = tmp.path().join("blocked");
+        std::fs::write(&blocked_dst, b"not a directory").unwrap();
+        assert_eq!(sync_extension_dir(&src, &blocked_dst), None);
     }
 }

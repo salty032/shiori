@@ -159,20 +159,139 @@ it('シーク後のコマ通知が1件落ちても再生区間の番号が中継
 it('スクショの終了後もリプレイのコマ通知を続ける', () => {
   const listener = contentJs.slice(contentJs.indexOf('port.onMessage.addListener'), contentJs.indexOf('port.onDisconnect.addListener'))
   const receive = new Function('normalizePortMessage', `
-    let handler, reportingFrames = false
+    let handler, reportingFrames = false, restored = 0
     const frameConsumers = new Set(), document = { hidden: false }
     const port = { onMessage: { addListener(cb) { handler = cb } } }
     function startFrameReporting() { reportingFrames = true }
     function stopFrameReporting() { reportingFrames = false }
     function hideArmingOverlay() {}
     function scheduleRestorePlayerUI() {}
+    function restorePlayerUI() { restored++ }
+    function clearInterval() {}
+    const timecodeInterval = null
     ${extractFunction(contentJs, 'setFrameReporting')}
     ${listener}
-    return msg => { handler(msg); return reportingFrames }
+    return { send: msg => handler(msg), state: () => ({ reportingFrames, restored }) }
   `)(loadContentNormalizer())
-  expect(receive(TO_EXTENSION['replay-frames'])).toBe(true)
-  expect(receive(TO_EXTENSION['post-capture'])).toBe(true)
-  expect(receive({ type: 'replay-frames', active: false })).toBe(false)
+  receive.send(TO_EXTENSION['replay-frames'])
+  expect(receive.state().reportingFrames).toBe(true)
+  receive.send(TO_EXTENSION['post-capture'])
+  expect(receive.state().reportingFrames).toBe(true)
+  receive.send({ type: 'ws-disconnected' })
+  expect(receive.state()).toEqual({ reportingFrames: false, restored: 1 })
+  receive.send(TO_EXTENSION['replay-frames'])
+  expect(receive.state().reportingFrames).toBe(true)
+  receive.send({ type: 'replay-frames', active: false })
+  expect(receive.state().reportingFrames).toBe(false)
+})
+
+it('SW 再起動で port が切れたらコマ通知を止め、拡張再読み込み時は定期タイマーを全て解放する', () => {
+  const onDisc = contentJs.slice(
+    contentJs.indexOf('port.onDisconnect.addListener'),
+    contentJs.indexOf('\n}\n\n// スクショの post-capture'),
+  )
+  const run = new Function(`
+    let onDisconnect, port = {}, reportingFrames = true, scheduled = 0, retiredCount = 0
+    let retired = false, reloaded = false
+    const cleared = []
+    const frameConsumers = new Set(['replay'])
+    const window = { __shioriFrameStepKey: () => {} }
+    let timecodeInterval = 1, ytNavPoll = 2, titlePollInterval = 3, pingInterval = 4
+    const clearInterval = (id) => cleared.push(id)
+    const stopFrameReporting = () => { reportingFrames = false }
+    const stopFrameTracker = () => {}
+    const hideArmingOverlay = () => {}
+    const restorePlayerUI = () => {}
+    const extensionReloaded = () => reloaded
+    const scheduleReconnect = () => { scheduled++ }
+    ${extractFunction(contentJs, 'retireOldScripts')}
+    port = { onDisconnect: { addListener(cb) { onDisconnect = cb } } }
+    ${onDisc}
+    onDisconnect()
+    const afterSwRestart = { reportingFrames, consumers: frameConsumers.size, scheduled, retired }
+    reloaded = true
+    cleared.length = 0
+    onDisconnect()
+    return { afterSwRestart, afterReload: { retired, cleared } }
+  `)()
+  expect(run.afterSwRestart).toEqual({ reportingFrames: false, consumers: 0, scheduled: 1, retired: false })
+  expect(run.afterReload.retired).toBe(true)
+  expect(run.afterReload.cleared).toContain(3)
+})
+
+it('別ウィンドウへフォーカスが移っても post-capture は録画・撮影開始タブへ届き、タブ移動後もウィンドウを追従する', () => {
+  let onConnect!: (port: unknown) => void
+  let onAttached!: (tabId: number, info: { newWindowId: number }) => void
+  let wsMessage!: (ev: { data: string }) => void
+  let lastFocusedWindow = 10
+  const activeByWindow = new Map<number, number>([[10, 1], [20, 2]])
+  const sentToWs: unknown[] = []
+  const receivedByTab = new Map<number, unknown[]>([[1, []], [2, []]])
+  const chrome = {
+    windows: {
+      get(id: number, _opts: unknown, cb: (win: unknown) => void) {
+        cb({ id, state: 'normal', left: id * 10, top: 0, tabs: [{ id: activeByWindow.get(id), active: true }] })
+      },
+      getLastFocused(_opts: unknown, cb: (win: unknown) => void) {
+        cb({ id: lastFocusedWindow })
+      },
+    },
+    tabs: {
+      query(q: { windowId: number }, cb: (tabs: unknown[]) => void) {
+        const id = activeByWindow.get(q.windowId)
+        cb(id != null ? [{ id }] : [])
+      },
+      onActivated: { addListener: () => {} },
+      onAttached: { addListener: (cb: typeof onAttached) => { onAttached = cb } },
+    },
+    runtime: {
+      onConnect: { addListener: (cb: typeof onConnect) => { onConnect = cb } },
+      onInstalled: { addListener: () => {} },
+      onStartup: { addListener: () => {} },
+    },
+  }
+  class FakeWebSocket {
+    static CONNECTING = 0
+    static OPEN = 1
+    static CLOSING = 2
+    static CLOSED = 3
+    readyState = FakeWebSocket.OPEN
+    addEventListener(type: string, cb: (ev: { data: string }) => void): void {
+      if (type === 'message') wsMessage = cb
+    }
+    close(): void {}
+    send(data: string): void { sentToWs.push(JSON.parse(data)) }
+  }
+  const quiet = { log: () => {}, warn: () => {}, error: () => {} }
+  new Function('chrome', 'WebSocket', 'console', 'setTimeout', 'clearTimeout', backgroundJs)(
+    chrome, FakeWebSocket, quiet, () => 0, () => {},
+  )
+
+  const portHandlers = new Map<number, (msg: unknown) => void>()
+  for (const [tabId, windowId] of [[1, 10], [2, 20]] as const) {
+    onConnect({
+      name: 'shiori',
+      sender: { tab: { id: tabId, windowId } },
+      onMessage: { addListener: (cb: (msg: unknown) => void) => portHandlers.set(tabId, cb) },
+      onDisconnect: { addListener: () => {} },
+      postMessage: (m: unknown) => receivedByTab.get(tabId)!.push(m),
+    })
+  }
+
+  // 窓 10 (タブ 1) で pre-capture → その後、別モニターの窓 20 (タブ 2) にフォーカスが移った状態で post-capture
+  wsMessage({ data: JSON.stringify({ type: 'pre-capture', holdMs: 40000, video: true }) })
+  lastFocusedWindow = 20
+  wsMessage({ data: JSON.stringify({ type: 'post-capture', immediate: true }) })
+  expect(receivedByTab.get(1)!.some((m) => (m as { type?: string }).type === 'post-capture')).toBe(true)
+
+  expect(receivedByTab.get(2)!.some((m) => (m as { type?: string }).type === 'post-capture')).toBe(false)
+
+  // タブ 1 を窓 20 へドラッグ移動しても、古い窓 10 ではなく新しい窓 20 のアクティブ状態・座標を使う
+  activeByWindow.set(10, 99)
+  activeByWindow.set(20, 1)
+  onAttached(1, { newWindowId: 20 })
+  portHandlers.get(1)!({ ...FROM_EXTENSION.timecode, focused: false })
+  expect(sentToWs.at(-1)).toMatchObject({ type: 'timecode', tabId: 1, windowLeft: 200 })
 })
 
 describe('アプリ → 拡張：送った項目が 1 つも欠けずにページまで届く', () => {

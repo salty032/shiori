@@ -276,6 +276,22 @@ impl WsHub {
         map.retain(|_, tx| tx.send(json.clone()).is_ok());
     }
 
+    pub fn send_to_client(&self, client_id: u64, msg: &AppToExtensionMessage) -> bool {
+        let Ok(json) = serde_json::to_string(msg) else {
+            return false;
+        };
+        let Ok(mut map) = self.clients.lock() else {
+            return false;
+        };
+        if let Some(tx) = map.get(&client_id) {
+            if tx.send(json).is_ok() {
+                return true;
+            }
+            map.remove(&client_id);
+        }
+        false
+    }
+
     pub fn start(&self, on_all_ports_busy: impl FnOnce() + Send + 'static) {
         let hub = self.clone();
         tauri::async_runtime::spawn(async move {

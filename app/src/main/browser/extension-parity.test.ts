@@ -222,7 +222,8 @@ describe('拡張を読み込み直したとき（更新）', () => {
     const fn = extractFunction(backgroundJs, 'reinjectContentScripts')
     expect(fn).toContain("entry.world !== 'MAIN'")
     expect(fn).toContain('chrome.scripting.executeScript')
-    expect(backgroundJs).toContain("if (reason === 'update') void reinjectContentScripts()")
+    expect(backgroundJs).toContain("if (reason === 'install' || reason === 'update') void reinjectContentScripts()")
+    expect(backgroundJs).toContain('chrome.runtime.onStartup?.addListener')
     expect((JSON.parse(manifestJson) as { permissions?: string[] }).permissions).toContain('scripting')
   })
 

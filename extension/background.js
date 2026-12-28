@@ -72,8 +72,10 @@ function isValidCaptureKey(k) {
 let cachedSettings = null      // 最後に受信した settings メッセージ（新規タブ接続時に送る）
 const portSet = new Set()      // 全 port（ブロードキャスト用）
 const portByTab = new Map()    // tabId -> port（アクティブタブ特定用）
+const tabWindowId = new Map()  // tabId -> 最新の windowId（タブを別ウィンドウへ移動しても追従する）
 let lastActiveTabId = null     // 直近にタイムコードを送ってきたタブ
 let lastFocusedTabId = null    // 直近にフォーカス状態でタイムコードを送ってきたタブ
+let captureTabId = null        // 直近に pre-capture / clip-arming を送ったタブ（UI 復帰漏れ防止）
 
 function byteLength(value) {
   return new TextEncoder().encode(value).length
@@ -310,9 +312,16 @@ function hideTab(tabId) {
 
 chrome.tabs?.onActivated?.addListener(({ windowId, tabId }) => {
   for (const [id, port] of portByTab) {
-    if (port.sender.tab.windowId === windowId && id !== tabId) hideTab(id)
+    const winId = tabWindowId.get(id) ?? port.sender?.tab?.windowId
+    if (winId === windowId && id !== tabId) hideTab(id)
   }
   hiddenTabs.delete(tabId)
+})
+
+chrome.tabs?.onAttached?.addListener((tabId, { newWindowId }) => {
+  if (portByTab.has(tabId) && newWindowId != null) {
+    tabWindowId.set(tabId, newWindowId)
+  }
 })
 
 function notifyAllPorts(msg) {
@@ -321,32 +330,41 @@ function notifyAllPorts(msg) {
   }
 }
 
-// request-timecode / pre-capture / post-capture は「最後にフォーカスされた Chrome ウィンドウのアクティブタブ」に送る
-// そのタブに port がなければ lastActiveTabId にフォールバック
+function postToTab(tabId, msg) {
+  const port = tabId != null ? portByTab.get(tabId) : null
+  if (!port) return false
+  if (msg.type === 'pre-capture' || msg.type === 'clip-arming') captureTabId = tabId
+  try { port.postMessage(msg) } catch {}
+  return true
+}
+
 function notifyActiveTab(msg) {
+  // 撮影後の復帰は、途中でフォーカスが移っても開始時のタブだけに送る。
+  if ((msg.type === 'post-capture' || msg.type === 'clip-armed') && captureTabId != null) {
+    const tabId = captureTabId
+    if (msg.type === 'post-capture') captureTabId = null
+    if (postToTab(tabId, msg)) return
+  }
+  const deliver = (tabId) => postToTab(tabId, msg)
   chrome.windows.getLastFocused({ windowTypes: ['normal', 'popup'] }, (win) => {
     if (win?.id) {
       chrome.tabs.query({ active: true, windowId: win.id }, (tabs) => {
         const tabId = tabs[0]?.id
-        const port = tabId != null ? portByTab.get(tabId) : null
-        if (port) {
-          try { port.postMessage(msg) } catch {}
+        if (tabId != null && portByTab.has(tabId)) {
+          deliver(tabId)
           return
         }
-        sendToLastActive(msg)
+        sendToLastActive(deliver)
       })
     } else {
-      sendToLastActive(msg)
+      sendToLastActive(deliver)
     }
   })
 }
 
-function sendToLastActive(msg) {
-  // フォーカスされていたタブを優先、なければ直近送信タブ
+function sendToLastActive(deliver) {
   const tabId = lastFocusedTabId ?? lastActiveTabId
-  if (tabId == null || hiddenTabs.has(tabId)) return
-  const port = portByTab.get(tabId)
-  if (port) try { port.postMessage(msg) } catch {}
+  if (tabId != null && !hiddenTabs.has(tabId)) deliver(tabId)
 }
 
 function connectWS() {
@@ -385,6 +403,7 @@ function connectWS() {
 
   ws.addEventListener('close', () => {
     ws = null
+    captureTabId = null
     notifyAllPorts({ type: 'ws-disconnected' })
     clearTimeout(reconnectTimer)
 
@@ -425,7 +444,10 @@ async function reinjectContentScripts() {
   }
 }
 chrome.runtime.onInstalled.addListener(({ reason }) => {
-  if (reason === 'update') void reinjectContentScripts()
+  if (reason === 'install' || reason === 'update') void reinjectContentScripts()
+})
+chrome.runtime.onStartup?.addListener(() => {
+  connectWS()
 })
 
 chrome.runtime.onConnect.addListener((port) => {
@@ -434,6 +456,7 @@ chrome.runtime.onConnect.addListener((port) => {
   const tabId = port.sender?.tab?.id
   if (tabId != null) {
     portByTab.set(tabId, port)
+    if (port.sender?.tab?.windowId != null) tabWindowId.set(tabId, port.sender.tab.windowId)
     hiddenTabs.delete(tabId)
   }
 
@@ -453,7 +476,7 @@ chrome.runtime.onConnect.addListener((port) => {
     if (safeMsg.type === 'timecode') {
       // window.screenLeft/Top は popup ウィンドウで不正な値を返すことがある。
       // chrome.windows API 経由で実際の画面座標に上書きする。
-      const windowId = port.sender?.tab?.windowId
+      const windowId = tabWindowId.get(tabId) ?? port.sender?.tab?.windowId
       if (windowId != null) {
         const epoch = tabEpoch.get(tabId)
         chrome.windows.get(windowId, { populate: true }, (win) => {
@@ -481,11 +504,13 @@ chrome.runtime.onConnect.addListener((port) => {
     if (tabId != null && portByTab.get(tabId) === port) {
       hideTab(tabId)
       portByTab.delete(tabId)
+      tabWindowId.delete(tabId)
       hiddenTabs.delete(tabId)
       tabEpoch.delete(tabId)
+      if (lastActiveTabId === tabId) lastActiveTabId = null
+      if (lastFocusedTabId === tabId) lastFocusedTabId = null
+      if (captureTabId === tabId) captureTabId = null
     }
-    if (lastActiveTabId === tabId) lastActiveTabId = null
-    if (lastFocusedTabId === tabId) lastFocusedTabId = null
   })
 
   if (ws && ws.readyState === WebSocket.OPEN) {
