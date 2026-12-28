@@ -329,6 +329,7 @@ export const en: Record<keyof typeof ja, string> = {
   'timesheet.copied': 'Copied',
   'timesheet.copyHint': 'Copies in a form you can paste into timesheet software ({sec}s {frames}f)',
   'shortcuts.viewerTimesheet': 'Type a drawing number / confirm and step on',
+  'shortcuts.timesheetEnds': 'First / last frame of this clip',
   'shortcuts.viewerTimesheetSymbols': '○ inbetween / ● reverse sheet / × empty cell (numpad / - * also work)',
   'shortcuts.group.trim': 'Trimming',
   'shortcuts.frameStep': 'Step a frame',

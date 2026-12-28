@@ -63,7 +63,9 @@ export function shortcutGroups(t: Translate['t'], hotkeys: { capture: string; cl
       title: t('shortcuts.group.timesheet'),
       items: [
         { keys: '0-9 / Enter', desc: t('shortcuts.viewerTimesheet') },
+        { keys: 'Home / End', desc: t('shortcuts.timesheetEnds') },
         { keys: 'F1 / F2 / F3', desc: t('shortcuts.viewerTimesheetSymbols') },
+        { keys: 'Ctrl+Z / Ctrl+Y', desc: t('shortcuts.undoRedo') },
       ],
     },
     {

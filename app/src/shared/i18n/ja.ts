@@ -383,6 +383,7 @@ export const ja = {
   'timesheet.copied': 'コピーしました',
   'timesheet.copyHint': 'タイムシートソフトに貼り付けられる形式でコピーします（{sec} 秒 {frames} コマ）',
   'shortcuts.viewerTimesheet': '動画番号を入力 / 確定して次のコマへ',
+  'shortcuts.timesheetEnds': 'この動画の先頭 / 末尾のコマへ',
   'shortcuts.viewerTimesheetSymbols': '○ 中割り / ● 逆シート / × カラ（テンキーの / - * でも打てます）',
   'shortcuts.group.trim': 'トリミング',
   'shortcuts.frameStep': 'コマ送り',

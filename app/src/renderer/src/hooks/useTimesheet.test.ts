@@ -3,6 +3,7 @@ import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { encodeTimesheet } from '../../../shared/timesheet'
 import { FRAME_QUALITY, type ClipFrames } from '../../../shared/api.video'
+import { useModal } from './useModal'
 import { useTimesheet } from './useTimesheet'
 
 // 保存済みのタイムシートを読めていないときに打つと、空の表＋1 件で上書きされる（打鍵は作り直せない）。
@@ -93,7 +94,7 @@ async function openSheet(saved: Parameters<typeof encodeTimesheet>[0]) {
   const at = { idx: 0, gap: 0 }
   const player = {
     stepFrame: vi.fn((dir: number) => { at.idx = Math.max(0, Math.min(99, at.idx + dir)); result.current.onFrameIndex(at.idx, 0) }),
-    goToFrame: vi.fn(),
+    goToFrame: vi.fn((idx: number) => { at.idx = idx; at.gap = 0; result.current.onFrameIndex(idx, 0) }),
     // 実物と同じく、位置が変わっていたら知らせてから返す。
     stopHere: vi.fn(() => {
       if (at.idx !== result.current.current) result.current.onFrameIndex(at.idx, at.gap)
@@ -204,5 +205,175 @@ describe('撮り逃したコマ', () => {
     act(() => result.current.onFrameIndex(5, 1))
     press('Backspace')
     expect(result.current.marks).toHaveLength(1)
+  })
+})
+
+describe('元に戻す・やり直す', () => {
+  const undo = { ctrlKey: true }
+
+  it('打った・打ち直した・消したを 1 つずつ戻し、同じ順にやり直す', async () => {
+    const { result, press, show } = await openSheet([{ frame: 0, value: '1' }])
+    press('2'); press('Enter')                   // 0 コマ目を 1 → 2
+    press('ArrowRight'); press('Enter')          // 1 コマ目の B に自動の番号
+    press('ArrowLeft'); show(0); press('Backspace')
+    const done = [{ frame: 1, track: 1 }]
+    expect(result.current.marks).toEqual(done)
+
+    press('z', undo)
+    expect(result.current.marks).toEqual([{ frame: 0, value: '2' }, { frame: 1, track: 1 }])
+    press('z', undo)
+    expect(result.current.marks).toEqual([{ frame: 0, value: '2' }])
+    press('z', undo)
+    expect(result.current.marks).toEqual([{ frame: 0, value: '1' }])
+    press('z', undo)                             // もう戻すものが無い
+    expect(result.current.marks).toEqual([{ frame: 0, value: '1' }])
+
+    press('y', undo)
+    press('Z', { ctrlKey: true, shiftKey: true })
+    press('y', undo)
+    expect(result.current.marks).toEqual(done)
+    expect(saveTimesheet.mock.lastCall).toEqual([1, encodeTimesheet(done), 'k'])
+  })
+
+  it('戻したマスへ移って見せる（列も）', async () => {
+    const { result, press, show } = await openSheet([])
+    press('ArrowRight'); press('7'); press('Enter')
+    press('ArrowLeft'); show(50)
+    press('z', undo)
+    expect([result.current.current, result.current.track, result.current.marks]).toEqual([0, 1, []])
+  })
+
+  it('再生中なら止めてから戻す', async () => {
+    const { player, at, press } = await openSheet([])
+    press('7'); press('Enter')
+    player.stopHere.mockClear()
+    at.idx = 20
+    press('z', undo)
+    expect(player.stopHere).toHaveBeenCalled()
+    expect(at.idx).toBe(0)
+  })
+
+  // 入力中の文字は、確定するまで記入ではない。
+  it('入力中は、入力中の文字だけを消す。確定した記入には触れない', async () => {
+    const { result, press } = await openSheet([])
+    press('7'); press('Enter'); press('8'); press('9')
+    press('z', undo)
+    expect([result.current.pending, result.current.marks]).toEqual(['', [{ frame: 0, value: '7' }]])
+    press('y', undo)                             // 消した入力中の文字は、記入としてよみがえらない
+    expect(result.current.marks).toEqual([{ frame: 0, value: '7' }])
+    press('z', undo)
+    expect(result.current.marks).toEqual([])
+    press('5')                                   // 入力中のやり直しは、打っている文字を捨てない
+    press('y', undo)
+    expect([result.current.pending, result.current.marks]).toEqual(['5', []])
+  })
+
+  it('新しく打ったら、やり直しは無くなる', async () => {
+    const { result, press } = await openSheet([])
+    press('7'); press('Enter'); press('z', undo)
+    press('8'); press('Enter'); press('y', undo)
+    expect(result.current.marks).toEqual([{ frame: 0, value: '8' }])
+  })
+
+  it('同じ番号を打ち直しても、戻す回数は増えない', async () => {
+    const { result, press, show } = await openSheet([])
+    press('7'); press('Enter'); show(0); press('7'); press('Enter')
+    expect(saveTimesheet).toHaveBeenCalledTimes(1)
+    press('z', undo)
+    expect(result.current.marks).toEqual([])
+  })
+
+  it('表を閉じて開き直しても戻せる。別のクリップには持ち越さない', async () => {
+    getTimesheet.mockResolvedValue('[]')
+    const { result, rerender } = renderHook(({ id }) => useTimesheet(id, 24), { initialProps: { id: 1 } })
+    const key = (k: string, init: KeyboardEventInit = {}): void => act(() => { result.current.handleKey(new KeyboardEvent('keydown', { key: k, ...init })) })
+    const open = (): void => act(() => { result.current.onFramesReady(frames); result.current.setOpen(true) })
+    await act(async () => {})
+    open(); key('7'); key('Enter')
+    act(() => result.current.setOpen(false))
+    open(); key('z', undo)
+    expect(result.current.marks).toEqual([])
+    key('y', undo)
+    expect(result.current.marks).toHaveLength(1)
+
+    rerender({ id: 2 })
+    await act(async () => {})
+    open()
+    saveTimesheet.mockClear()
+    key('z', undo)
+    expect(saveTimesheet).not.toHaveBeenCalled()
+  })
+
+  // 流すと、見えていない一覧の選択や削除が戻る。
+  it('戻すものが無くても、押しっぱなしでも、一覧へは流さない', async () => {
+    const { press, result } = await openSheet([])
+    expect([press('z', undo), press('y', undo)]).toEqual([true, true])
+    press('7'); press('Enter'); press('8'); press('Enter')
+    press('z', undo)
+    expect(press('z', { ctrlKey: true, repeat: true })).toBe(true)
+    expect(result.current.marks).toHaveLength(1)
+  })
+})
+
+describe('押し間違いで消えないように', () => {
+  it('Backspace を押し続けても、入力中の文字の下にある記入までは消さない', async () => {
+    const { result, press } = await openSheet([{ frame: 0, value: '5' }])
+    press('1'); press('2')
+    press('Backspace')
+    for (let i = 0; i < 5; i++) press('Backspace', { repeat: true })
+    expect([result.current.pending, result.current.marks]).toEqual(['', [{ frame: 0, value: '5' }]])
+    press('Backspace')                           // 離して押し直せば消える
+    expect(result.current.marks).toEqual([])
+  })
+
+  it('Home と End は同じ列の先頭・末尾へ。端では打ちかけを維持し、移動元の記入だけを戻せる', async () => {
+    const { result, press } = await openSheet([])
+    press('ArrowRight')
+    press('7')
+    expect([press('Home'), result.current.pending]).toEqual([true, '7'])
+    expect(press('End')).toBe(true)
+    expect([result.current.current, result.current.track, result.current.pending]).toEqual([99, 1, ''])
+    expect(result.current.marks).toEqual([{ frame: 0, track: 1, value: '7' }])
+    press('8')
+    press('End')
+    expect(result.current.pending).toBe('8')
+    press('Home')
+    expect(result.current.current).toBe(0)
+    expect(result.current.marks[1]).toEqual({ frame: 99, track: 1, value: '8' })
+    press('z', { ctrlKey: true })
+    expect(result.current.current).toBe(99)
+    expect(result.current.marks).toHaveLength(1)
+    act(() => result.current.setOpen(false))
+    expect(press('Home')).toBe(false)
+  })
+
+  it('東映で確認した4方向の移動で元のマスに番号を確定し、移動だけなら記入を増やさない', async () => {
+    const { result, press } = await openSheet([])
+    for (const key of ['ArrowDown', '1', '2', 'ArrowDown', '3', 'ArrowRight', '4', 'ArrowUp', '5', 'ArrowLeft']) press(key)
+    expect([result.current.current, result.current.track]).toEqual([1, 0])
+    expect(result.current.marks).toEqual([
+      { frame: 1, value: '12' }, { frame: 1, value: '5', track: 1 },
+      { frame: 2, value: '3' }, { frame: 2, value: '4', track: 1 },
+    ])
+    expect(saveTimesheet).toHaveBeenCalledTimes(4)
+  })
+
+  it('再生で打ち始めた位置を離れていたら移動先にも停止位置にも書き込まない', async () => {
+    const { at, press, result } = await openSheet([])
+    press('5')
+    at.idx = 10
+    press('End')
+    expect([result.current.current, result.current.pending]).toEqual([99, ''])
+    expect(saveTimesheet).not.toHaveBeenCalled()
+  })
+
+  // 設定画面はトレイからも開ける。裏の表に打つと、見えないところで記入が変わる。
+  it('設定画面などが重なっている間は、キーを受け取らない', async () => {
+    const { result, press } = await openSheet([{ frame: 0, value: '5' }])
+    const modal = renderHook(() => useModal(() => {}))
+    expect([press('Backspace'), press('Escape'), press('z', { ctrlKey: true })]).toEqual([false, false, false])
+    expect([result.current.visible, result.current.marks.length]).toEqual([true, 1])
+    modal.unmount()
+    expect(press('Backspace')).toBe(true)
   })
 })

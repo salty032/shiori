@@ -26,13 +26,25 @@ While the sheet is open, the keys follow Toei Digital Timesheet.
 | `Enter` | Confirm and move to the next frame. Without typing a number, an empty frame gets a serial number |
 | `Backspace` | Delete |
 | `↑` / `↓` | Step frames |
+| `Home` / `End` | Go to the first / last frame in the same column |
 | `←` / `→` | Move between cell columns (you can enter into any column from A to G) |
 | `F1` / `F2` / `F3` | ○ (in-between) / ● (reverse sheet) / × (empty). The numeric keypad `/` `-` `*` also work |
+| `Ctrl+Z` | Undo |
+| `Ctrl+Y` / `Ctrl+Shift+Z` | Redo |
 
-While the sheet is open, `←` / `→` do not move to the previous or next clip.
+Moving to another cell with the arrow keys, `Home` or `End` confirms the number or symbol in the cell you leave. If you reach an edge and cannot move, you can keep typing. Press `Esc` before moving to cancel.
 
 If you type during playback, the video stops and the entry goes into the frame it stopped on.
 Pressing `Enter` without typing does not change a number you already entered. To switch it to a serial number, delete it with `Backspace`, then press `Enter`.
+
+### Undo
+
+`Ctrl+Z` undoes entries and deletions one at a time, and moves to the frame that changed.
+If you press it before confirming with `Enter`, it only clears what you are typing. Numbers you already confirmed do not change.
+
+You can undo only while that clip is open. Moving to another clip or closing the viewer clears the history.
+
+Clicking another cell discards an unconfirmed entry.
 
 ## Grayed-out rows
 

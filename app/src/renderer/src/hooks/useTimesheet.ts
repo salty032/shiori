@@ -5,6 +5,7 @@ import {
   expandMarks, isToeiSymbol, normalizeTimesheetValue, TIMESHEET_TRACKS, timesheetRows, TOEI_SYMBOL, trackOf,
   type TimesheetMark
 } from '../../../shared/timesheet'
+import { isModalOpen } from './useModal'
 
 // 記号の入力キー。**東映デジタルタイムシートの割り当てをそのまま使う**（F1/F2/F3 と
 // テンキーの / - *）。`-` はビューアのズームアウトとぶつかるが、表を開いている間は
@@ -34,6 +35,8 @@ const SYMBOL_KEYS: Record<string, string> = {
 //   ↑ / ↓      … 1 コマ戻る / 進む（, / . と同じ動き。東映のカーソル移動に合わせる）
 //   ← / →      … 打つ列を A〜G で移る（東映のカーソル移動に合わせる）
 //   Escape     … 打ちかけを捨てる。空なら表を閉じる
+//   Ctrl+Z     … 打ちかけを捨てる。空なら、確定した記入を 1 つ戻す
+//   Ctrl+Y / Ctrl+Shift+Z … 戻した記入をやり直す
 
 export type TimesheetPlayer = {
   stepFrame: (dir: number) => void
@@ -41,6 +44,18 @@ export type TimesheetPlayer = {
   /** 流れていれば止め、いま映っているコマを返す */
   stopHere: () => { idx: number; gap: number }
 }
+
+// 確定した記入の変更 1 つ。**1 回の変更は必ず 1 マスだけ**なので、表全体ではなくそのマスの前後を持つ。
+type SheetEdit = {
+  frame: number
+  track: number
+  before: TimesheetMark | undefined
+  after: TimesheetMark | undefined
+}
+type SheetHistory = { undo: SheetEdit[]; redo: SheetEdit[] }
+const NO_HISTORY: SheetHistory = { undo: [], redo: [] }
+
+const isAt = (m: TimesheetMark, frame: number, track: number): boolean => m.frame === frame && trackOf(m) === track
 
 export function useTimesheet(imageId: number | null, fps: number | null) {
   const [clipFrames, setClipFrames] = useState<ClipFrames | null>(null)
@@ -50,13 +65,15 @@ export function useTimesheet(imageId: number | null, fps: number | null) {
   // 打つ列（0 起点。A が 0）。
   const [track, setTrackState] = useState(0)
   const [marks, setMarks] = useState<TimesheetMark[]>([])
+  // 確定した記入だけの履歴。**打ちかけは入れない**（まだ記入ではない。Ctrl+Z でも別に扱う）。
+  const [history, setHistory] = useState<SheetHistory>(NO_HISTORY)
   // 保存済みの打鍵を読み終えたか。**読み終えるまで・読めなかったときは打たせない**——空の表に
   // 1 つ打つと、保存してあった表がその 1 件だけで上書きされる（打鍵は作り直せない）。
   const [loadState, setLoadState] = useState<'loading' | 'loaded' | 'failed'>('loading')
   const editable = loadState === 'loaded'
   const [open, setOpen] = useState(false)
   const [copied, setCopied] = useState(false)
-  // 打ちかけの動画番号。確定するまで保存もコピーもされない（東映と同じく Enter で確定）。
+  // 打ちかけは Enter またはキーで別のマスに移るときに確定する。
   const [pending, setPending] = useState('')
   // 映像を動かす口。表はビューアの外（詳細パネルの場所）にいるので、プレーヤーへは
   // ビューアに預けてもらったこの参照から届く。
@@ -90,6 +107,7 @@ export function useTimesheet(imageId: number | null, fps: number | null) {
     setCurrentGap(0)
     setTrackState(0)
     setMarks([])
+    setHistory(NO_HISTORY)
     setPending('')
     setCopied(false)
     setOpen(false)
@@ -118,15 +136,28 @@ export function useTimesheet(imageId: number | null, fps: number | null) {
     setPending('')
   }, [])
 
-  const apply = useCallback((next: TimesheetMark[]): void => {
+  // 1 マスを書き換えて保存する（mark が無ければ消す）。
+  const setCell = useCallback((frame: number, cellTrack: number, mark: TimesheetMark | undefined): void => {
     if (!editable) return
+    const next = marks.filter((m) => !isAt(m, frame, cellTrack))
+    if (mark) next.push(mark)
+    next.sort((a, b) => a.frame - b.frame || trackOf(a) - trackOf(b))
     setMarks(next)
     setCopied(false)
     if (imageId != null) {
       window.api.saveTimesheet(imageId, encodeTimesheet(next), clipFrames?.rowKey)
         .catch((err) => console.warn('[timesheet] save failed', err))
     }
-  }, [imageId, editable, clipFrames])
+  }, [imageId, editable, clipFrames, marks])
+
+  // 打つ・消す操作。中身が変わるときだけ保存し、履歴に積む（変わらない操作を積むと、戻しても何も起きない）。
+  const edit = useCallback((frame: number, mark: TimesheetMark | undefined): void => {
+    if (!editable) return
+    const before = marks.find((m) => isAt(m, frame, track))
+    if (before === mark || (before && mark && before.value === mark.value)) return
+    setCell(frame, track, mark)
+    setHistory((h) => ({ undo: [...h.undo, { frame, track, before, after: mark }], redo: [] }))
+  }, [editable, marks, track, setCell])
 
   // 列を移ったら打ちかけは捨てる（コマを動かしたときと同じ理由）。
   const setTrack = useCallback((next: number): void => {
@@ -151,6 +182,8 @@ export function useTimesheet(imageId: number | null, fps: number | null) {
   // 表を開いている間だけ、キーをこちらで取る。取ったら true を返す。
   const handleKey = useCallback((e: KeyboardEvent): boolean => {
     if (!visible) return false
+    // 設定画面（トレイからも開く）などが上に重なっている。見えない表に打たせない。
+    if (isModalOpen()) return false
     const player = playerRef.current
 
     const bare = !e.ctrlKey && !e.metaKey && !e.altKey
@@ -173,7 +206,53 @@ export function useTimesheet(imageId: number | null, fps: number | null) {
         dropped: moved && pending !== '',
       }
     }
-    const isHere = (m: TimesheetMark, frame: number): boolean => m.frame === frame && trackOf(m) === track
+
+    // 元に戻す・やり直す。**戻すものが無くても、ほかへ流さない**——流すと、見えていない一覧の選択や
+    // 削除の方が戻る（useSelection も同じキーを聞いている）。
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && /^[zy]$/i.test(e.key)) {
+      e.preventDefault()
+      // 押しっぱなしでは続けない。打ちかけを捨てた後、そのまま確定した記入まで戻ってしまう。
+      if (e.repeat || !editable) return true
+      const redo = e.shiftKey || e.key.toLowerCase() === 'y'
+      if (pending) {
+        // 打ちかけがあるうちは、確定した記入に触れない。やり直しは、打っている文字を捨てないよう何もしない。
+        if (!redo) setPending('')
+        return true
+      }
+      const from = redo ? history.redo : history.undo
+      const step = from[from.length - 1]
+      if (!step) return true
+      player?.stopHere()
+      setCell(step.frame, step.track, redo ? step.after : step.before)
+      setHistory(redo
+        ? { undo: [...history.undo, step], redo: from.slice(0, -1) }
+        : { undo: from.slice(0, -1), redo: [...history.redo, step] })
+      // 変わったマスへ移って見せる。離れた所の記入が黙って変わると、何が戻ったのか分からない。
+      setTrack(step.track)
+      player?.goToFrame(step.frame)
+      return true
+    }
+
+    // キー移動では移動元に確定する。再生・シーク・クリックの位置通知では保存しない。
+    const commitBeforeMove = (): void => {
+      if (!pending) return
+      const { frame, inGap, dropped } = stopAndLocate()
+      if (!inGap && !dropped) {
+        edit(frame, { frame, value: pending, ...(track > 0 ? { track } : {}) })
+      }
+      setPending('')
+    }
+
+    if (e.key === 'Home' || e.key === 'End') {
+      e.preventDefault()
+      const target = e.key === 'Home' ? 0 : total - 1
+      if (!player || total === 0 || (pending && current === target && !currentGap)) return true
+      if (pending) commitBeforeMove()
+      else player.stopHere()
+      player.goToFrame(target)
+      return true
+    }
+
     // ○ / ● / × は 1 つで 1 マスぶんなので、打ちかけがあっても置き換える。
     if (bare && SYMBOL_KEYS[e.key]) {
       e.preventDefault()
@@ -197,13 +276,12 @@ export function useTimesheet(imageId: number | null, fps: number | null) {
       if (dropped) { setPending(''); return true }
       const value = normalizeTimesheetValue(pending)
       // 記入のあるマスの空 Enter は進むだけ。置き換えると、打った番号が自動の番号に変わる。
-      const filled = marks.some((m) => isHere(m, frame))
+      const filled = marks.some((m) => isAt(m, frame, track))
       if (inGap || (!value && filled)) { player?.stepFrame(1); return true }
-      const without = marks.filter((m) => !isHere(m, frame))
       const mark: TimesheetMark = { frame }
       if (value) mark.value = value
       if (track > 0) mark.track = track
-      apply([...without, mark].sort((a, b) => a.frame - b.frame || trackOf(a) - trackOf(b)))
+      edit(frame, mark)
       setPending('')
       player?.stepFrame(1)
       return true
@@ -211,24 +289,32 @@ export function useTimesheet(imageId: number | null, fps: number | null) {
 
     if (e.key === 'Backspace' || e.key === 'Delete') {
       e.preventDefault()
+      // 押し続けて消すのは打ちかけの文字まで。確定した記入は、押し直したときだけ消す。
+      if (e.repeat && !pending) return true
       const { frame, canErase, dropped } = stopAndLocate()
       if (dropped) { setPending(''); return true }
       if (!canErase) return true
       // 記号は 1 文字ずつ削れない（綴りが崩れるだけ）ので、まるごと捨てる。
       if (pending) setPending((p) => (isToeiSymbol(p) ? '' : p.slice(0, -1)))
-      else if (marks.some((m) => isHere(m, frame))) apply(marks.filter((m) => !isHere(m, frame)))
+      else edit(frame, undefined)
       return true
     }
 
     if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
       e.preventDefault()
-      player?.stepFrame(e.key === 'ArrowDown' ? 1 : -1)
+      const dir = e.key === 'ArrowDown' ? 1 : -1
+      if (!player || (pending && (current + dir < 0 || current + dir >= total))) return true
+      commitBeforeMove()
+      player.stepFrame(dir)
       return true
     }
 
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
       e.preventDefault()
-      setTrack(track + (e.key === 'ArrowRight' ? 1 : -1))
+      const next = track + (e.key === 'ArrowRight' ? 1 : -1)
+      if (next < 0 || next >= TIMESHEET_TRACKS) return true
+      commitBeforeMove()
+      setTrack(next)
       return true
     }
 
@@ -240,7 +326,7 @@ export function useTimesheet(imageId: number | null, fps: number | null) {
     }
 
     return false
-  }, [visible, pending, marks, current, currentGap, unseen, track, apply, setTrack, editable])
+  }, [visible, pending, marks, history, current, currentGap, total, unseen, track, edit, setCell, setTrack, editable])
 
   return {
     ready, visible, open, setOpen, total, rows, current, currentGap, track, marks, pending, copied, reused, unseen,

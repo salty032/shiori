@@ -66,3 +66,5 @@ In the app, you can open the same list from the "?" in the sidebar.
 |---|---|
 | `0`–`9` / `Enter` | Enter a drawing number / confirm and move to the next frame |
 | `F1` / `F2` / `F3` | ○ (in-between) / ● (reverse sheet) / × (empty). The numeric keypad `/` `-` `*` also work |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / redo entries |
+| `Home` / `End` | First / last frame of the clip |

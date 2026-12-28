@@ -30,6 +30,11 @@ function handleWheel(e: WheelEvent): void {
   e.preventDefault()
 }
 
+/** モーダルが開いているか。window の capture で先にキーを取る側（タイムシート）が、譲るかを決めるのに使う。 */
+export function isModalOpen(): boolean {
+  return stack.length > 0
+}
+
 function push(entry: Entry): void {
   stack.push(entry)
   if (stack.length !== 1) return
