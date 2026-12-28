@@ -160,6 +160,15 @@ impl ShioriDb {
         }
     }
 
+    fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
+        let reader = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        reader.busy_timeout(std::time::Duration::from_millis(5_000))?;
+        Ok(reader)
+    }
+
     pub fn open(paths: AppPaths) -> Result<Self, DbInitError> {
         let mut conn = Connection::open_with_flags(
             &paths.db_path,
@@ -178,14 +187,10 @@ impl ShioriDb {
 
         let report = init_database(&mut conn, &paths.db_path)?;
 
-        let read_conn = Connection::open_with_flags(
-            &paths.db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|e| DbInitError::Other {
-            detail: format!("Failed to open read-only DB ({}): {e}", paths.db_path.display()),
-        })?;
-        let _ = read_conn.busy_timeout(std::time::Duration::from_millis(5_000));
+        let read_conn = Self::open_reader(&paths.db_path)
+            .map_err(|e| DbInitError::Other {
+                detail: format!("Failed to open read-only DB ({}): {e}", paths.db_path.display()),
+            })?;
 
         Ok(Self {
             paths,
@@ -976,158 +981,80 @@ impl ShioriDb {
         Ok(())
     }
 
-    /// Recomputes and backfills the 5 count columns on `images` from stored usable `video_frames`.
-    /// Direct port of `backfillFrameCounts` in `app/src/main/db/db-video-frames.ts`.
-    /// Decodes JSON outside the SQLite lock and batches updates in one transaction to avoid UI stalls.
-    pub fn backfill_frame_counts(&self) -> usize {
-        let rows: Vec<(
-            i64,
-            String,
-            Option<i32>,
-            Option<i32>,
-            Option<i32>,
-            Option<i32>,
-            Option<i32>,
-        )> = {
-            let Ok(conn) = self.read_conn.lock() else {
-                return 0;
-            };
-            let Ok(mut stmt) = conn.prepare(
-                "SELECT v.image_id, v.data,
-                        i.uncaptured_frames, i.source_frames,
-                        i.unreported_frames, i.misaligned_frames, i.anime_missing_frames
-                 FROM video_frames v
-                 JOIN images i ON i.id = v.image_id",
-            ) else {
-                return 0;
-            };
-            stmt.query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                ))
-            })
-            .ok()
-            .map(|it| it.flatten().collect())
-            .unwrap_or_default()
-        };
-
-        // Decode frame tables and compute diffs outside the DB lock
+    /// One pass for both the displayed counts and startup rechecks. A dedicated
+    /// WAL reader keeps JSON decoding off the media server's connection.
+    pub(crate) fn scan_frame_tables(&self) -> rusqlite::Result<(usize, Vec<RecheckTarget>)> {
+        let reader = Self::open_reader(&self.paths.db_path)?;
+        let mut stmt = reader.prepare(
+            "SELECT v.image_id, v.data, i.uncaptured_frames, i.source_frames,
+                    i.unreported_frames, i.misaligned_frames, i.anime_missing_frames,
+                    i.filepath, i.captured_at,
+                    (i.frames_rechecked_with IS NULL OR i.frames_rechecked_with < ?)
+             FROM video_frames v JOIN images i ON i.id = v.image_id",
+        )?;
+        let mut rows = stmt.query([RECHECK_VERSION])?;
+        let mut targets = Vec::new();
         let mut updates = Vec::new();
-        for (image_id, data, uncap, total, unrep, mis, anime) in rows {
-            let Some(frames) = decode_frames(&data) else {
+        let mut fixed = 0;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let Ok(ValueRef::Text(bytes)) = row.get_ref(1) else { continue };
+            let Ok(raw) = std::str::from_utf8(bytes) else { continue };
+            let Some((frames, unusable)) = crate::video::frames::decode_for_maintenance(raw) else {
                 continue;
             };
-            if frames.is_empty() {
-                continue;
+            if !unusable {
+                let counts = count_frame_table(&frames);
+                let wanted = [
+                    counts.uncaptured, counts.source_frames, counts.unreported,
+                    counts.misaligned, counts.anime_missing,
+                ];
+                if wanted.iter().enumerate().any(|(i, &value)| row.get::<_, i32>(i + 2).ok() != Some(value)) {
+                    updates.push((id, counts, raw.to_owned()));
+                    if updates.len() == 32 {
+                        fixed += self.apply_frame_counts(&updates);
+                        updates.clear();
+                    }
+                }
             }
-            let counts = count_frame_table(&frames);
-            if uncap == Some(counts.uncaptured)
-                && total == Some(counts.source_frames)
-                && unrep == Some(counts.unreported)
-                && mis == Some(counts.misaligned)
-                && anime == Some(counts.anime_missing)
-            {
-                continue;
-            }
-            updates.push((image_id, counts));
-        }
-
-        if updates.is_empty() {
-            return 0;
-        }
-
-        let Ok(mut conn) = self.conn.lock() else {
-            return 0;
-        };
-        let Ok(tx) = conn.transaction() else {
-            return 0;
-        };
-        let mut fixed = 0usize;
-        if let Ok(mut stmt) = tx.prepare(
-            "UPDATE images
-             SET uncaptured_frames = ?,
-                 source_frames = ?,
-                 unreported_frames = ?,
-                 misaligned_frames = ?,
-                 anime_missing_frames = ?
-             WHERE id = ?",
-        ) {
-            for (image_id, counts) in updates {
-                if stmt
-                    .execute(params![
-                        counts.uncaptured,
-                        counts.source_frames,
-                        counts.unreported,
-                        counts.misaligned,
-                        counts.anime_missing,
-                        image_id
-                    ])
-                    .is_ok()
-                {
-                    fixed += 1;
+            // Unconfirmed tables can report zero misaligned frames even when
+            // individual rows need a recheck. Inspect the stored rows directly.
+            if row.get::<_, bool>(9)? && (unusable || frames.iter().any(|f| f.misaligned)) {
+                let Ok(filepath) = row.get::<_, String>(7) else { continue };
+                if !filepath.is_empty() {
+                    targets.push(RecheckTarget {
+                        image_id: id, filepath, frames, captured_at: row.get(8).unwrap_or(None),
+                    });
                 }
             }
         }
-        if tx.commit().is_ok() {
-            fixed
-        } else {
-            0
-        }
+        Ok((fixed + self.apply_frame_counts(&updates), targets))
     }
 
-    /// Lists clips with marked/unusable frame tables that haven't been rechecked with `RECHECK_VERSION`.
-    /// Direct port of `listClipsForRecheck` in `app/src/main/db/db-video-frames.ts`.
-    pub fn list_clips_for_recheck(&self) -> Vec<RecheckTarget> {
-        let rows: Vec<(i64, String, String, Option<i64>)> = {
-            let Ok(conn) = self.read_conn.lock() else {
-                return Vec::new();
-            };
-            let Ok(mut stmt) = conn.prepare(
-                "SELECT v.image_id, v.data, i.filepath, i.captured_at
-                 FROM video_frames v
-                 JOIN images i ON i.id = v.image_id
-                 WHERE i.filepath IS NOT NULL
-                   AND i.filepath <> ''
-                   AND (i.frames_rechecked_with IS NULL OR i.frames_rechecked_with < ?)",
-            ) else {
-                return Vec::new();
-            };
-            stmt.query_map([RECHECK_VERSION], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })
-            .ok()
-            .map(|it| it.flatten().collect())
-            .unwrap_or_default()
-        };
-
-        let mut out = Vec::new();
-        for (image_id, data, filepath, captured_at) in rows {
-            let unusable = read_unusable_reason(&data).is_some();
-            let frames = if unusable {
-                read_unusable_frames(&data)
-            } else {
-                decode_frames(&data)
-            };
-            let Some(frames) = frames else {
-                continue;
-            };
-            if !unusable && !frames.iter().any(|f| f.misaligned) {
-                continue;
-            }
-            out.push(RecheckTarget {
-                image_id,
-                filepath,
-                frames,
-                captured_at,
-            });
+    fn apply_frame_counts(&self, updates: &[(i64, FrameCounts, String)]) -> usize {
+        if updates.is_empty() {
+            return 0;
         }
-        out
+        let Ok(mut conn) = self.conn.lock() else { return 0 };
+        let Ok(tx) = conn.transaction() else { return 0 };
+        // Another task may have finished verification since the reader's snapshot.
+        let mut fixed = 0;
+        if let Ok(mut stmt) = tx.prepare(
+            "UPDATE images
+             SET uncaptured_frames = ?, source_frames = ?, unreported_frames = ?,
+                 misaligned_frames = ?, anime_missing_frames = ?
+             WHERE id = ? AND EXISTS (
+                 SELECT 1 FROM video_frames WHERE image_id = images.id AND data = ?
+             )",
+        ) {
+            for (id, counts, raw) in updates {
+                fixed += stmt.execute(params![
+                    counts.uncaptured, counts.source_frames, counts.unreported,
+                    counts.misaligned, counts.anime_missing, id, raw,
+                ]).unwrap_or(0);
+            }
+        }
+        if tx.commit().is_ok() { fixed } else { 0 }
     }
 
     pub fn mark_frames_rechecked(&self, image_id: i64) {
@@ -1844,6 +1771,45 @@ mod tests {
     }
 
     #[test]
+    fn frame_scan_repairs_stale_counts_without_skipping_unconfirmed_rechecks() {
+        let (_tmp, db) = make_test_db();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO video_frames (image_id, data) VALUES (2, '[[0,0,1,0,1,1,-1,0,1]]');
+                 UPDATE images SET source_frames=1, misaligned_frames=0,
+                     uncaptured_frames=0, unreported_frames=0, anime_missing_frames=0 WHERE id=2;
+                 WITH RECURSIVE ids(n) AS (VALUES(3) UNION ALL SELECT n+1 FROM ids WHERE n<36)
+                 INSERT INTO images(id,filepath,captured_at,media_type,source_frames)
+                 SELECT n,'test' || n || '.mp4',1,'video',99 FROM ids;
+                 INSERT INTO video_frames(image_id,data)
+                 SELECT id, CASE WHEN id=3 THEN 'broken' ELSE '[[0,0,1]]' END FROM images WHERE id>=3;",
+            ).unwrap();
+        }
+        // 33 fixes cross the write batch boundary. The damaged table is untouched.
+        let (fixed, targets) = db.scan_frame_tables().unwrap();
+        assert_eq!(fixed, 33);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].image_id, 2);
+        assert!(targets[0].frames[0].misaligned);
+        assert_eq!(db.get_image(3).unwrap().unwrap().source_frames, Some(99));
+        db.mark_frames_rechecked(2);
+        let (fixed, targets) = db.scan_frame_tables().unwrap();
+        assert_eq!(fixed, 0);
+        assert!(targets.is_empty());
+    }
+
+    #[test]
+    fn outdated_frame_scan_cannot_overwrite_new_counts() {
+        let (_tmp, db) = make_test_db();
+        let frames = decode_frames("[[0,0,1],[0.04,1,1]]").unwrap();
+        db.save_video_frames_and_counts(2, &frames, count_frame_table(&frames), None).unwrap();
+        let stale = (2, count_frame_table(&frames[..1]), encode_frames(&frames[..1]));
+        assert_eq!(db.apply_frame_counts(&[stale]), 0);
+        assert_eq!(db.get_image(2).unwrap().unwrap().source_frames, Some(2));
+    }
+
+    #[test]
     fn verified_clip_start_follows_the_picture_after_a_seek() {
         let (_tmp, db) = make_test_db();
         db.conn.lock().unwrap().execute("UPDATE images SET current_time = 16.183 WHERE id = 2", []).unwrap();
@@ -2110,12 +2076,12 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(db.backfill_frame_counts(), 1);
+        assert_eq!(db.scan_frame_tables().unwrap().0, 1);
         let row2 = db.get_image(2).unwrap().unwrap();
         assert_eq!(row2.source_frames, Some(3));
         assert_eq!(row2.unreported_frames, Some(3));
         assert_eq!(row2.anime_missing_frames, Some(0));
-        assert_eq!(db.backfill_frame_counts(), 0);
+        assert_eq!(db.scan_frame_tables().unwrap().0, 0);
 
         // mark_video_frames_unusable wraps once and never double-wraps
         db.mark_video_frames_unusable(2, "first-reason").unwrap();
@@ -2129,9 +2095,9 @@ mod tests {
             })
             .unwrap();
         assert_eq!(read_unusable_reason(&raw).as_deref(), Some("first-reason"));
-        assert_eq!(db.list_clips_for_recheck().len(), 1);
+        assert_eq!(db.scan_frame_tables().unwrap().1.len(), 1);
         db.mark_frames_rechecked(2);
-        assert!(db.list_clips_for_recheck().is_empty());
+        assert!(db.scan_frame_tables().unwrap().1.is_empty());
     }
 
     #[test]

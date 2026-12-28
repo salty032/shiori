@@ -1428,15 +1428,9 @@ pub async fn recheck_marked_clips(
     db: ShioriDb,
     ffmpeg_path: PathBuf,
     recorder: VideoRecorder,
+    targets: Vec<crate::db::RecheckTarget>,
 ) {
-    if !ffmpeg_path.is_file() {
-        return;
-    }
-    let db_list = db.clone();
-    let targets = tauri::async_runtime::spawn_blocking(move || db_list.list_clips_for_recheck())
-        .await
-        .unwrap_or_default();
-    if targets.is_empty() {
+    if !ffmpeg_path.is_file() || targets.is_empty() {
         return;
     }
     log_info(&format!(

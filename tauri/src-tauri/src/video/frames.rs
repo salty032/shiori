@@ -173,13 +173,24 @@ fn decode_frames_value(parsed: &Value) -> Option<Vec<StoredFrame>> {
     Some(out)
 }
 
+/// Startup needs the rows and the unusable marker from the same JSON parse.
+pub(crate) fn decode_for_maintenance(raw: &str) -> Option<(Vec<StoredFrame>, bool)> {
+    let parsed: Value = serde_json::from_str(raw).ok()?;
+    let unusable = unusable_reason(&parsed).is_some();
+    let rows = if unusable { parsed.get("frames")? } else { &parsed };
+    Some((decode_frames_value(rows)?, unusable))
+}
+
 pub fn read_unusable_reason(raw: &str) -> Option<String> {
     let parsed: Value = serde_json::from_str(raw).ok()?;
+    unusable_reason(&parsed).map(str::to_string)
+}
+
+fn unusable_reason(parsed: &Value) -> Option<&str> {
     let obj = parsed.as_object()?;
     obj.get("unusable")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
 }
 
 pub fn read_unusable_frames(raw: &str) -> Option<Vec<StoredFrame>> {

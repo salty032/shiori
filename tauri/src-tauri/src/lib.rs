@@ -687,7 +687,7 @@ pub fn run() {
 
             // Deferred follow-up maintenance after renderer ready (+5s grace, 30s safety timeout),
             // running in lightest-first order (matches bootstrap.ts:313-347):
-            // 1. backfill_frame_counts (DB only)
+            // 1. scan_frame_tables (counts and recheck candidates)
             // 2. recheck_marked_clips (yields while recording)
             // 3. sweep_orphan_thumbs_if_due (disk scan, weekly throttled)
             let app_bg = app.handle().clone();
@@ -708,18 +708,21 @@ pub fn run() {
                 })
                 .await;
 
-                let fixed = tauri::async_runtime::spawn_blocking(move || {
-                    db_counts.backfill_frame_counts()
+                let (fixed, targets) = tauri::async_runtime::spawn_blocking(move || {
+                    db_counts.scan_frame_tables().unwrap_or_else(|err| {
+                        crate::system::diag_log::log_warn(&format!("[frame-counts] scan failed: {err}"));
+                        Default::default()
+                    })
                 })
                 .await
-                .unwrap_or(0);
+                .unwrap_or_default();
                 if fixed > 0 {
                     crate::system::diag_log::log_info(&format!(
                         "[frame-counts] recounted {fixed} clip(s) from the stored frame tables"
                     ));
                 }
 
-                recheck_marked_clips(app_bg, db_bg.clone(), ffmpeg_bg, recorder_bg.clone()).await;
+                recheck_marked_clips(app_bg, db_bg.clone(), ffmpeg_bg, recorder_bg.clone(), targets).await;
 
                 let db_sweep = db_bg.clone();
                 let _ = tauri::async_runtime::spawn_blocking(move || {
