@@ -27,6 +27,22 @@ fn marker(image: &[u8]) -> Option<(u32, u32)> {
         .then_some((rate, number))
 }
 
+// A source position may appear in several consecutive captures. Count it once,
+// and count it again after a seek if another position intervened. No browser
+// report is required: losing the very first or last report is what we test.
+fn unselected_positions(labels: &[(u32, u32)], used: &[bool]) -> Vec<u32> {
+    let mut offset = 0;
+    let mut omitted = Vec::new();
+    for run in labels.chunk_by(|a, b| a == b) {
+        let end = offset + run.len();
+        if !used[offset..end].iter().any(|&selected| selected) {
+            omitted.push(run[0].1);
+        }
+        offset = end;
+    }
+    omitted
+}
+
 pub(super) fn score(
     source: &[SourceFrame],
     drawn: &[f64],
@@ -126,8 +142,11 @@ pub(super) fn score(
         _ => "delay_ms=unavailable".to_owned(),
     };
     let unused = used.iter().filter(|&&u| !u).count();
+    let omitted = unselected_positions(&labels, &used);
+    let unselected = omitted.len();
+    let first_unselected = omitted.first().map_or_else(|| "none".into(), u32::to_string);
     Ok(format!(
-        "fps={fps:.3} rows={} correct={correct} wrong={wrong} missing={missing} unused={unused} outside={outside} recovered={recovered} {clock}",
+        "fps={fps:.3} rows={} correct={correct} wrong={wrong} missing={missing} unused={unused} outside={outside} recovered={recovered} unselected={unselected} first_unselected={first_unselected} {clock}",
         result.matches.len()
     ))
 }
@@ -170,6 +189,13 @@ mod tests {
     }
 
     #[test]
+    fn counts_unused_positions_once_per_run_even_on_replay() {
+        let labels = [(1, 7), (1, 7), (1, 8), (1, 8), (1, 7), (1, 7)];
+        let used = [false, true, false, false, false, false];
+        assert_eq!(unselected_positions(&labels, &used), [8, 7]);
+    }
+
+    #[test]
     fn scores_recovered_picture_without_using_its_answer_band() {
         let mut images = [
             0x10001996, 0x10002d57, 0x1000311b, 0x100044dc, 0x1000589d, 0x10006c5e, 0x10007022,
@@ -183,11 +209,16 @@ mod tests {
         }
         let mut source = notifications(&images);
         let drawn: Vec<_> = source.iter().map(|f| f.display_at + 5.0).collect();
+        for (reports, number) in [(&source[1..], 1), (&source[..11], 12)] {
+            let score = score(reports, &drawn, &images).unwrap();
+            assert!(score.contains("wrong=0 missing=0"), "{score}");
+            assert!(score.contains(&format!("unselected=1 first_unselected={number} ")), "{score}");
+        }
         source.remove(5);
         let baseline = score(&source, &drawn, &images).unwrap();
         assert!(
             baseline
-                .contains("rows=12 correct=12 wrong=0 missing=0 unused=0 outside=0 recovered=1"),
+                .contains("rows=12 correct=12 wrong=0 missing=0 unused=0 outside=0 recovered=1 unselected=0 "),
             "{baseline}"
         );
 
