@@ -251,12 +251,38 @@ impl CaptureTiming<'_> {
             row.after_seek && self.source.get(j + 1).is_some_and(|next|
                 next.display_at - self.source[j].display_at < half)
         };
+        // A missing successor can leave the landing with the next picture's
+        // thumbnail. Only trust this correction for a gap on the other side.
+        let missed_predecessor = |j: usize| {
+            let counter = |i: usize| self.source.get(i)?.presented_frames;
+            let Some(prev) = j.checked_sub(1).and_then(counter) else { return false };
+            let Some(now) = counter(j) else { return false };
+            let Some(next) = counter(j + 1) else { return false };
+            now.checked_sub(prev) == Some(2) && next.checked_sub(now) == Some(1)
+                && self.source[j].seek_id == self.source[j + 1].seek_id
+        };
         let mut chosen = Vec::with_capacity(rows.len());
         for (k, row) in rows.iter().enumerate() {
             let q = first + k;
             let j = self.indices[q];
             let reference = own[q].as_deref()?;
             let pick = picks[j].and_then(|(i, _)| {
+                // After a seek the preceding drawing can lack a report. The
+                // noise tolerance must not displace a strong picture match
+                // already assigned to this same notification by the clock.
+                let prior = row.frame_index;
+                let i = if row.after_seek && row.captured && prior != i
+                    && missed_predecessor(j)
+                    && matches!(owners.get(prior), Some(Some((owner, _))) if *owner == j)
+                    && (NOISY_SIMILARITY..ROW_SIMILARITY)
+                        .contains(&cosine_sim(reference, recorded[i].as_deref()?))
+                    && recorded[prior].as_deref().is_some_and(|image|
+                        cosine_sim(reference, image) >= CLOCK_SIMILARITY)
+                {
+                    prior
+                } else {
+                    i
+                };
                 let image = recorded[i].as_deref()?;
                 // A compressed seek landing is ambiguous when the next
                 // notification shows the same drawing. The old time match
@@ -1166,6 +1192,45 @@ mod tests {
     fn a_picture_of_something_else_is_still_a_missed_frame() {
         let rows = rows_with_grain(20, -1.0..NOISY_SIMILARITY);
         assert!(rows[21..].iter().all(|r| !r.captured));
+    }
+
+    #[test]
+    fn weak_time_match_after_seek_preserves_the_stronger_picture_in_its_window() {
+        assert_eq!(landing_index_with_missing_report(true), 9);
+    }
+
+    #[test]
+    fn missing_next_report_does_not_promote_its_picture_to_the_landing() {
+        assert_eq!(landing_index_with_missing_report(false), 8);
+    }
+
+    fn landing_index_with_missing_report(missing_before: bool) -> usize {
+        let mut recorded: Vec<_> = (0..32).map(make_pattern).collect();
+        let source: Vec<_> = recorded.iter().enumerate().map(|(k, image)| SourceFrame {
+            media_time: k as f64 * 0.04 + if k >= 8 { 5.0 } else { 0.0 },
+            display_at: k as f64 * 40.0,
+            presented_at: None,
+            called_at: None,
+            presented_frames: Some(k as i64 + 1 + i64::from(k > 8 || (k == 8 && missing_before))),
+            seek_id: Some(u64::from(k >= 8)),
+            thumb: Some(b64(image)),
+        }).collect();
+        // Same two captures. If the next report is missing, the thumbnail
+        // may already show that next picture when the landing is reported.
+        let earlier: Vec<_> = recorded[8].iter().zip(make_pattern(97))
+            .map(|(&p, g)| ((u16::from(p) * 45 + u16::from(g) * 55) / 100) as u8)
+            .collect();
+        let similarity = cosine_sim(
+            &normalize_pixels(&recorded[8]).unwrap(), &normalize_pixels(&earlier).unwrap(),
+        );
+        assert!((NOISY_SIMILARITY..ROW_SIMILARITY).contains(&similarity));
+        let mut drawn: Vec<_> = source.iter().map(|r| r.display_at + 8.0).collect();
+        drawn.insert(9, drawn[8] + 10.0);
+        recorded.insert(8, earlier);
+        let result = rematch_from_pictures(&source, &drawn, &recorded, true).unwrap();
+        let row = result.matches.iter().find(|r| r.after_seek).unwrap();
+        assert!(row.captured);
+        row.frame_index
     }
 
     #[test]
