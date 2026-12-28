@@ -506,7 +506,7 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
       notice.emit({
         level: 'warning',
         message: isEn
-          ? 'Shiori could not back up your database before changing its structure, so it cannot be rolled back. Check your free disk space.'
+          ? 'Shiori could not back up your database. If something goes wrong, changes made since the last successful backup may not be recoverable. Check your free disk space.'
           : 'データベースをバックアップできませんでした。次に問題が発生した場合、最後に成功したバックアップ以降の変更を復元できない可能性があります。ディスクの空き容量を確認してください。',
       }),
     )

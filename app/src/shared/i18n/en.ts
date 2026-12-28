@@ -112,7 +112,7 @@ export const en: Record<keyof typeof ja, string> = {
   'notice.dbRestored':
     'Your database was damaged, so Shiori restored the backup from {date}. Anything added after that is not included.',
   'notice.dbBackupFailed':
-    'Shiori could not back up your database before changing its structure, so it cannot be rolled back. Check your free disk space.',
+    'Shiori could not back up your database. If something goes wrong, changes made since the last successful backup may not be recoverable. Check your free disk space.',
   'notice.settingsPersistFailed':
     'Shiori could not write your settings to disk. This change will be lost when you quit. Check your antivirus software and free disk space.',
   'notice.portInUse':

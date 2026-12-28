@@ -25,7 +25,7 @@ use crate::capture::tagger::TaggerService;
 use crate::capture::thumb::{backfill_missing_thumbnails, migrate_thumbnails_to_own_dir};
 use crate::commands::AppState;
 use crate::db::schema::{
-    consume_restore_marker, list_backups, replace_damaged_database,
+    consume_restore_marker, list_recovery_backups, replace_damaged_database,
     write_restore_marker, DbInitError,
 };
 use crate::db::ShioriDb;
@@ -144,10 +144,13 @@ fn valid_recovery_backup(path: &Path) -> bool {
             .is_ok()
 }
 
+fn newest_recovery_backup(db_path: &Path) -> Option<std::path::PathBuf> {
+    list_recovery_backups(db_path).into_iter().find(|p| valid_recovery_backup(p))
+}
+
 fn recover_damaged_database(paths: &AppPaths, lang: Lang) -> Option<()> {
     let db_path_str = paths.db_path.to_string_lossy();
-    let backups = list_backups(&paths.db_path);
-    let Some(newest) = backups.iter().find(|p| valid_recovery_backup(p)) else {
+    let Some(newest) = newest_recovery_backup(&paths.db_path) else {
         let msg = match lang {
             Lang::Ja => format!(
                 "データベースが壊れており、戻せるバックアップがありませんでした。\n\n\
@@ -165,7 +168,7 @@ fn recover_damaged_database(paths: &AppPaths, lang: Lang) -> Option<()> {
         show_error_dialog("Shiori", &msg);
         return None;
     };
-    let date_label = backup_date_label(newest);
+    let date_label = backup_date_label(&newest);
     let (title, body) = match lang {
         Lang::Ja => (
             "データベースの復元",
@@ -193,7 +196,7 @@ fn recover_damaged_database(paths: &AppPaths, lang: Lang) -> Option<()> {
     if !show_confirm_dialog_default_no(title, &body) {
         return None;
     }
-    let restore_res = replace_damaged_database(&paths.db_path, newest)
+    let restore_res = replace_damaged_database(&paths.db_path, &newest)
         .map(|broken| {
             write_restore_marker(&paths.db_path, &date_label);
             eprintln!(
@@ -691,6 +694,38 @@ mod tests {
         assert!(valid_recovery_backup(&path));
         assert!(backup_pre_v2_if_needed(&path, &dir.path().join("settings.json"),
             &dir.path().join("backups"), "2.0.0").unwrap().is_some());
+    }
+
+    #[test]
+    fn recovery_offers_the_upgrade_snapshot_when_it_is_the_newest_good_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("Shiori.db");
+        let backups = dir.path().join("backups");
+        let make = |path: &Path| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            rusqlite::Connection::open(path).unwrap()
+                .execute_batch("CREATE TABLE images(id, filepath)").unwrap();
+        };
+        let age = |path: &Path, hours: u64| {
+            std::fs::OpenOptions::new().write(true).open(path).unwrap()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(hours * 3600)).unwrap();
+        };
+        let snapshot = backups.join("pre-v2").join("Shiori.db");
+        make(&snapshot);
+        age(&snapshot, 5);
+        assert_eq!(newest_recovery_backup(&db), Some(snapshot.clone()));
+        let older = backups.join("Shiori-20261201-000000.db");
+        make(&older);
+        age(&older, 20);
+        assert_eq!(newest_recovery_backup(&db), Some(snapshot.clone()));
+        let newer = backups.join("Shiori-20261202-000000.db");
+        make(&newer);
+        assert_eq!(newest_recovery_backup(&db), Some(newer.clone()));
+        std::fs::write(&newer, b"damaged").unwrap();
+        assert_eq!(newest_recovery_backup(&db), Some(snapshot.clone()));
+        // Rotation must never count or remove the upgrade snapshot.
+        db::schema::prune_backups(&db, 0);
+        assert!(snapshot.is_file() && !older.exists());
     }
 
     #[test]

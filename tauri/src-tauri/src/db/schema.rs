@@ -490,6 +490,29 @@ pub fn list_backups(db_path: &Path) -> Vec<PathBuf> {
     items.into_iter().map(|(p, _)| p).collect()
 }
 
+/// Copies a damaged database can be restored from, newest first. Unlike `list_backups` this
+/// includes the snapshots taken before the v2 upgrade, which rotation must never remove.
+pub fn list_recovery_backups(db_path: &Path) -> Vec<PathBuf> {
+    let mtime = |p: &PathBuf| {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+    };
+    let name = db_path.file_name().unwrap_or_default();
+    let mut items = list_backups(db_path);
+    if let Ok(entries) = std::fs::read_dir(backup_dir_for(db_path)) {
+        items.extend(
+            entries
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("pre-v2"))
+                .map(|e| e.path().join(name))
+                .filter(|p| p.is_file()),
+        );
+    }
+    items.sort_by_key(|p| std::cmp::Reverse(mtime(p)));
+    items
+}
+
 pub fn backup_is_due(db_path: &Path, interval: Duration) -> bool {
     let Some(newest) = list_backups(db_path).into_iter().next() else {
         return true;

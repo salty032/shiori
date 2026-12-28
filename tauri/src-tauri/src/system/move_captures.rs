@@ -103,7 +103,11 @@ impl MoveLog {
     }
 }
 
-fn same_contents(a: &Path, b: &Path, stop: &mut impl FnMut() -> bool) -> io::Result<bool> {
+pub(super) fn same_contents(
+    a: &Path,
+    b: &Path,
+    stop: &mut impl FnMut() -> bool,
+) -> io::Result<bool> {
     let mut src = std::fs::File::open(a)?;
     let mut dst = std::fs::File::open(b)?;
     if src.metadata()?.len() != dst.metadata()?.len() {

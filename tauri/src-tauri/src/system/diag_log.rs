@@ -176,6 +176,12 @@ pub fn backup_pre_v2_if_needed(
     let settings = match super::settings::read_bytes_with_retry(settings_path) {
         Ok(bytes) => Some(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        // SettingsStore runs on defaults and leaves an unreadable file alone. Only a library
+        // that has never been opened by v2 needs the original settings before continuing.
+        Err(e) if opened_by_v2(db_path) => {
+            log_warn(&format!("[upgrade-backup] settings.json unreadable, already on v2: {e}"));
+            return Ok(None);
+        }
         Err(e) => return Err(format!("settings.json: {e}")),
     };
     let json = settings
@@ -215,6 +221,11 @@ pub fn backup_pre_v2_if_needed(
             return Err("settings.json verification failed".into());
         }
     }
+    // A launch that fails after this point runs again with the same data. Keeping one more
+    // copy each time would use up the disk space the user is trying to free.
+    if let Some(same) = find_same_snapshot(backups_dir, staging.path()) {
+        return Ok(Some(same));
+    }
     let meta = format!(
         "previous_version={previous}\ncurrent_version={current_version}\ntimestamp={}\n",
         Local::now().to_rfc3339()
@@ -231,6 +242,37 @@ pub fn backup_pre_v2_if_needed(
         dest.display()
     ));
     Ok(Some(dest))
+}
+
+/// `image_ocr` exists only after v2 has opened the library (v1.9.x never creates it).
+fn opened_by_v2(db_path: &Path) -> bool {
+    rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'image_ocr')",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn find_same_snapshot(backups_dir: &Path, staging: &Path) -> Option<PathBuf> {
+    let same = |a: &Path, b: &Path| {
+        super::move_captures::same_contents(a, b, &mut || false).unwrap_or(false)
+    };
+    std::fs::read_dir(backups_dir).ok()?.flatten().map(|e| e.path()).find(|dir| {
+        let named = dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("pre-v2"));
+        let (old, new) = (dir.join("settings.json"), staging.join("settings.json"));
+        named
+            && dir.join("upgrade-info.txt").is_file()
+            && match (old.exists(), new.exists()) {
+                (false, false) => true,
+                (true, true) => same(&old, &new),
+                _ => false,
+            }
+            && same(&dir.join("Shiori.db"), &staging.join("Shiori.db"))
+    })
 }
 
 fn snapshot_sqlite_readonly(src_path: &Path, dst_path: &Path) -> Result<(), String> {
@@ -332,6 +374,47 @@ mod tests {
         );
         std::fs::write(&settings, r#"{"lastRunVersion":"2.0.0-alpha.0"}"#).unwrap();
         assert!(run().unwrap().is_none());
+    }
+
+    fn snapshots(backups: &Path) -> usize {
+        std::fs::read_dir(backups).map_or(0, |d| d.count())
+    }
+
+    #[test]
+    fn repeated_failed_launches_do_not_pile_up_identical_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("Shiori.db");
+        let settings = dir.path().join("settings.json");
+        let backups = dir.path().join("backups");
+        let run = || backup_pre_v2_if_needed(&db, &settings, &backups, "2.0.0");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES(42);")
+            .unwrap();
+        std::fs::write(&settings, br#"{"lastRunVersion":"1.9.3"}"#).unwrap();
+        let first = run().unwrap().unwrap();
+        // Startup stopped later (disk full, locked database), so 1.9.3 is still recorded.
+        assert_eq!(run().unwrap(), Some(first.clone()));
+        assert_eq!(snapshots(&backups), 1);
+        // The user went back to 1.9.3 and kept working. That state needs its own copy.
+        conn.execute_batch("INSERT INTO t VALUES(43)").unwrap();
+        assert_ne!(run().unwrap(), Some(first));
+        assert_eq!(snapshots(&backups), 2);
+    }
+
+    #[test]
+    fn unreadable_settings_do_not_block_a_library_already_on_v2() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("Shiori.db");
+        let settings = dir.path().join("settings.json");
+        let backups = dir.path().join("backups");
+        let run = || backup_pre_v2_if_needed(&db, &settings, &backups, "2.0.0");
+        std::fs::create_dir(&settings).unwrap(); // cannot be read as a file
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE images(id)").unwrap();
+        assert!(run().is_err(), "a v1 library must not be migrated without its settings");
+        conn.execute_batch("CREATE TABLE image_ocr(image_id)").unwrap();
+        assert_eq!(run().unwrap(), None);
+        assert_eq!(snapshots(&backups), 0);
     }
 
     #[test]

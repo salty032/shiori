@@ -125,6 +125,17 @@ pub struct ShioriDb {
     pending_clips: PendingClips,
 }
 
+fn write_image_paths(conn: &mut Connection, updates: &[(i64, String)]) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    {
+        let mut stmt = tx.prepare("UPDATE images SET filepath = ? WHERE id = ?")?;
+        for (id, filepath) in updates {
+            stmt.execute(params![filepath, id])?;
+        }
+    }
+    tx.commit()
+}
+
 impl ShioriDb {
     // Publish the pending state atomically with registration. No database lock
     // is held while a viewer waits for the final frame table.
@@ -763,18 +774,12 @@ impl ShioriDb {
             return Ok(());
         }
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
-        {
-            let mut stmt = tx
-                .prepare("UPDATE images SET filepath = ? WHERE id = ?")
-                .map_err(|e| e.to_string())?;
-            for (id, filepath) in updates {
-                stmt.execute(params![filepath, id])
-                    .map_err(|e| e.to_string())?;
-            }
-        }
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok(())
+        // The caller deletes the originals at the old paths next. With NORMAL a power cut can
+        // still roll this commit back, leaving every row pointing at a deleted file.
+        conn.execute_batch("PRAGMA synchronous = FULL").map_err(|e| e.to_string())?;
+        let result = write_image_paths(&mut conn, updates).map_err(|e| e.to_string());
+        let _ = conn.execute_batch("PRAGMA synchronous = NORMAL");
+        result
     }
 
     pub fn add_tags_for_image(&self, image_id: i64, tags_list: &[ImageTag]) -> Result<(), String> {
@@ -1693,6 +1698,33 @@ fn row_to_image(r: &Row<'_>) -> rusqlite::Result<ImageRow> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn moved_paths_are_flushed_before_originals_are_removed() {
+        let (_tmp, db) = make_test_db();
+        let id = db
+            .insert_image("C:\\old\\a.png", 1, None, None, None, None, None, "image", None)
+            .unwrap();
+        let level = |db: &ShioriDb| -> i64 {
+            db.conn.lock().unwrap().query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(level(&db), 1);
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TABLE seen(level);
+                 CREATE TEMP TRIGGER t AFTER UPDATE OF filepath ON images BEGIN
+                   INSERT INTO seen SELECT synchronous FROM pragma_synchronous;
+                 END;",
+            )
+            .unwrap();
+        db.set_image_paths(&[(id, "D:\\new\\a.png".into())]).unwrap();
+        let during: i64 = db.conn.lock().unwrap()
+            .query_row("SELECT level FROM seen", [], |r| r.get(0)).unwrap();
+        assert_eq!(during, 2, "a power cut could keep the old path after its file is gone");
+        assert_eq!(level(&db), 1);
+    }
 
     fn make_test_db() -> (tempfile::TempDir, ShioriDb) {
         let tmp = tempdir().unwrap();
