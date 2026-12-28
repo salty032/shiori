@@ -14,7 +14,7 @@ The frame number is still correct. Stepping through, you do stop on this frame.
 But the picture shown belongs to the previous frame, so **if a new drawing starts on this frame, you cannot see it on screen.**
 If you are using "the picture does not change" to judge timing, do not judge on a missed frame.
 
-Missed frames always appear in 60fps video ([About frame accuracy](frame-accuracy.md)).
+Shiori omits the missed frame count for 60fps recordings ([About frame accuracy](frame-accuracy.md)).
 
 ## frames missing ("8 frames missing" and so on)
 

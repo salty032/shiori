@@ -222,6 +222,12 @@ describe('clipStatus - この録画の状態', () => {
   const C = FRAME_QUALITY.captured
   const texts = (f: ClipFrames): string[] => clipStatus(f, buildGapIndex(f), tr).map((l) => `${l.label}:${l.text}`)
 
+  it('コマ表がなければ撮り逃しを判定せず、取り込み動画とは区別する', () => {
+    const f = frames({ sourceBased: false, quality: [] })
+    expect(texts(f)).toEqual(['viewer.frameUnguaranteed:viewer.statusFileOnly'])
+    expect(clipStatus(f, buildGapIndex(f), tr, true, 'import').map(l => l.text)).toEqual(['viewer.statusImported'])
+  })
+
   it('何も見つからなければ、ラベルの無い 1 行だけ', () => {
     const f = frames()
     expect(clipStatus(f, buildGapIndex(f), tr)).toEqual([

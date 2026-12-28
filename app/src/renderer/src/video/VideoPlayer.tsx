@@ -749,7 +749,7 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
           <div
             style={frameLegendStyle}
             onClick={(e) => { e.stopPropagation(); setLegendOpen(false) }}>
-            {clipStatus(framesRef.current, gapIndexRef.current, t, isPrecisionGuaranteed(clipFps)).map((line, i) => (
+            {clipStatus(framesRef.current, gapIndexRef.current, t, isPrecisionGuaranteed(clipFps), clipSource).map((line, i) => (
               line.label === null
                 ? <span key={i} style={{ gridColumn: '1 / -1' }}>{line.text}</span>
                 : (

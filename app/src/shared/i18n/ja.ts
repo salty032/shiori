@@ -328,6 +328,8 @@ export const ja = {
   'viewer.statusGap': '{places} か所で、合わせて {count} コマ抜けています（最初はコマ {from} の次）。',
   'viewer.statusGapUnknown': 'コマ数の分からない抜けが {places} か所あります（最初はコマ {from} の次）。',
   'viewer.statusReused': '{count} コマで絵が撮れず、直前の絵が出ています（最初はコマ {from}）。',
+  'viewer.statusFileOnly': '元の動画のコマ表がないため、録画ファイルのフレーム単位で送っています。撮り逃しは判定できません。',
+  'viewer.statusImported': '取り込んだ動画のフレーム単位で送っています。',
   'viewer.statusClean': '撮り逃し・抜け・ずれは見つかっていません。',
   // 抜け（コマ自体が無い）とずれ（絵が別のコマのもの）をまとめた注記。
   // **コマ単位で「数えられる」と請け合わない。** どちらも周りを巻き込むので、当てに

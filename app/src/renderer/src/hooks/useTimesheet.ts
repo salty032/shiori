@@ -217,6 +217,7 @@ export function useTimesheet(imageId: number | null, fps: number | null) {
 
   return {
     ready, visible, open, setOpen, total, rows, current, currentGap, track, marks, pending, copied, reused, unseen,
+    unconfirmed: clipFrames?.unconfirmed === true,
     loadFailed: loadState === 'failed',
     onFramesReady, onFrameIndex, setTrack, copy, handleKey, bindPlayer, seek,
   }

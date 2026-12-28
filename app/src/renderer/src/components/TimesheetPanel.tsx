@@ -143,10 +143,12 @@ export default function TimesheetPanel({ sheet, fps }: Props) {
           <span style={{ color: c.counterInk, fontSize: font.xs }}>
             {t('timesheet.count', { marks: String(marks.length), total: String(total) })}
           </span>
-          {/* 撮り逃したコマ数。**打っている間ずっと見えている必要がある**——そのコマは
-              直前と同じ絵が出ているだけなので、新しい絵が始まっていても画面からは
-              分からない。0 のときは出さない（出ないこと自体が「全コマ専用の絵がある」）。 */}
-          {sheet.reused > 0 && (
+          {/* 対応が未確認なら撮り逃しの件数も確定できない。編集中も注意を残す。 */}
+          {sheet.unconfirmed ? (
+            <span style={{ color: c.warnInk, fontSize: font.xs }} title={t('viewer.statusUnconfirmed')}>
+              {t('viewer.frameUnguaranteed')}
+            </span>
+          ) : sheet.reused > 0 && (
             <span style={{ color: c.warnInk, fontSize: font.xs }} title={t('timesheet.reusedHint')}>
               {t('timesheet.reused', { frames: String(sheet.reused) })}
             </span>

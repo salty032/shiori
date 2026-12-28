@@ -300,6 +300,8 @@ export const en: Record<keyof typeof ja, string> = {
   'viewer.statusGap': 'Gaps: {places}, with {count} frames missing in all (first after frame {from}).',
   'viewer.statusGapUnknown': 'Gaps of unknown length: {places} (first after frame {from}).',
   'viewer.statusReused': 'Pictures not captured: {count} (first at frame {from}); the previous picture is shown.',
+  'viewer.statusFileOnly': 'No source frame table is available. Stepping through the recording file cannot reveal whether any source frames were missed.',
+  'viewer.statusImported': 'Stepping through the frames of the imported video.',
   'viewer.statusClean': 'No missed frames, gaps or misalignment were found.',
   'viewer.frameGapAfterEstimated': '~{count} frames missing',
   'viewer.frameGapUnknown': 'gap - frame count unknown',

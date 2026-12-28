@@ -113,8 +113,13 @@ export interface ClipStatusLine {
   text: string
 }
 
-export function clipStatus(frames: ClipFrames | null, index: GapIndex, tr: Translate['t'], guaranteed = true): ClipStatusLine[] {
+export function clipStatus(frames: ClipFrames | null, index: GapIndex, tr: Translate['t'], guaranteed = true, clipSource?: string): ClipStatusLine[] {
   if (!frames || frames.pts.length === 0) return []
+  // ファイルの時刻だけでは、元動画からの撮り逃しを判定できない。
+  if (!frames.sourceBased) {
+    if (clipSource === 'import') return [{ label: null, color: FRAME_COLOR.ok, text: tr('viewer.statusImported') }]
+    return [{ label: tr('viewer.frameUnguaranteed'), color: FRAME_COLOR.muted, text: tr('viewer.statusFileOnly') }]
+  }
   // 対応を確認できていない録画では、抜けや撮り逃しの数も当てにならないので数え上げない。
   if (frames.unconfirmed) return [{ label: tr('viewer.frameUnguaranteed'), color: FRAME_COLOR.muted, text: tr('viewer.statusUnconfirmed') }]
   // 精度を保証しない素材（shared/frame-severity.ts の isPrecisionGuaranteed）では、問題を数え上げない。

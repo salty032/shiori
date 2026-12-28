@@ -38,6 +38,19 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+it('対応が未確認でも既存の打鍵を開け、注意表示は現在のコマ表に従う', async () => {
+  getTimesheet.mockResolvedValue(encodeTimesheet([{ frame: 0, value: '1' }]))
+  const { result } = renderHook(() => useTimesheet(1, 24))
+  await waitFor(() => expect(result.current.marks).toHaveLength(1))
+  act(() => { result.current.onFramesReady({ ...frames, unconfirmed: true }) })
+  act(() => { result.current.setOpen(true) })
+  expect(result.current.visible).toBe(true)
+  expect(result.current.unconfirmed).toBe(true)
+  expect(result.current.marks).toHaveLength(1)
+  act(() => { result.current.onFramesReady(frames) })
+  expect(result.current.unconfirmed).toBe(false)
+})
+
 describe('保存済みのタイムシートを読めなかったとき', () => {
   it('読めなかったことを返し、打っても保存しない', async () => {
     getTimesheet.mockRejectedValue(new Error('db locked'))
