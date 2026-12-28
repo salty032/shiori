@@ -1126,6 +1126,8 @@ mod tests {
         let source: Vec<_> = pictures.iter().enumerate().map(|(k, image)| SourceFrame {
             media_time: k as f64 * 0.04,
             display_at: k as f64 * 40.0,
+            presented_at: None,
+            called_at: None,
             presented_frames: Some(k as i64 + 1),
             seek_id: None,
             thumb: Some(b64(image)),
@@ -1181,6 +1183,8 @@ mod tests {
         let source: Vec<_> = pictures.iter().enumerate().map(|(k, image)| SourceFrame {
             media_time: k as f64 * 0.04,
             display_at: k as f64 * 40.0,
+            presented_at: None,
+            called_at: None,
             presented_frames: Some(k as i64 + 1),
             seek_id: None,
             thumb: Some(b64(image)),
@@ -1227,6 +1231,8 @@ mod tests {
         let source: Vec<_> = pictures.iter().enumerate().map(|(k, image)| SourceFrame {
             media_time: k as f64 * 0.04,
             display_at: k as f64 * 40.0,
+            presented_at: None,
+            called_at: None,
             presented_frames: Some(k as i64 + 1),
             seek_id: None,
             thumb: Some(b64(image)),
@@ -1281,6 +1287,8 @@ mod tests {
         let source: Vec<_> = pictures.iter().enumerate().map(|(k, image)| SourceFrame {
             media_time: k as f64 * 0.04,
             display_at: k as f64 * 40.0,
+            presented_at: None,
+            called_at: None,
             presented_frames: Some(k as i64 + 1),
             seek_id: None,
             thumb: Some(b64(image)),
@@ -1298,6 +1306,8 @@ mod tests {
         let source: Vec<_> = pictures.iter().enumerate().map(|(k, image)| SourceFrame {
             media_time: k as f64 * 0.04,
             display_at: k as f64 * 40.0,
+            presented_at: None,
+            called_at: None,
             presented_frames: Some(k as i64 + 1),
             seek_id: None,
             thumb: Some(b64(image)),
@@ -1320,6 +1330,8 @@ mod tests {
         let source: Vec<_> = pictures.iter().enumerate().map(|(k, image)| SourceFrame {
             media_time: k as f64 * 0.04,
             display_at: k as f64 * 40.0,
+            presented_at: None,
+            called_at: None,
             presented_frames: Some(k as i64 + 1),
             seek_id: Some(0),
             thumb: Some(b64(image)),
@@ -1392,6 +1404,8 @@ mod tests {
         let source: Vec<_> = (0..50).map(|k| SourceFrame {
             media_time: k as f64 * 0.04,
             display_at: k as f64 * 40.0,
+            presented_at: None,
+            called_at: None,
             presented_frames: Some(k + 1),
             seek_id: None,
             thumb: None,
@@ -1425,6 +1439,8 @@ mod tests {
         let source: Vec<_> = pictures.iter().enumerate().map(|(k, image)| SourceFrame {
             media_time: k as f64 * 0.04 + if k >= 24 { 10.0 } else { 0.0 },
             display_at: k as f64 * 40.0 - if k > 24 { 69.0 } else if k == 24 { 39.0 } else { 0.0 },
+            presented_at: None,
+            called_at: None,
             presented_frames: Some(k as i64 + 1 + i64::from(k >= 24)),
             seek_id: Some(u64::from(k >= 24)),
             thumb: Some(b64(image)),
@@ -1451,6 +1467,8 @@ mod tests {
         let source: Vec<_> = pictures.iter().enumerate().map(|(k, image)| SourceFrame {
             media_time: k as f64 * 0.04 + if k >= 24 { 10.0 } else { 0.0 },
             display_at: k as f64 * 40.0 - if k > 24 { 30.0 } else { 0.0 },
+            presented_at: None,
+            called_at: None,
             presented_frames: Some(k as i64 + 1),
             seek_id: Some(u64::from(k >= 24)),
             thumb: Some(b64(image)),
@@ -1474,6 +1492,8 @@ mod tests {
         let source: Vec<_> = (0..5).map(|i| SourceFrame {
             media_time: i as f64 * 0.04,
             display_at: i as f64 * 40.0,
+            presented_at: None,
+            called_at: None,
             presented_frames: Some(i + 1),
             seek_id: None,
             thumb: None,
@@ -1524,6 +1544,8 @@ mod tests {
         let mut source: Vec<_> = (0..4).map(|i| SourceFrame {
             media_time: i as f64 * 0.04,
             display_at: i as f64 * 40.0,
+            presented_at: None,
+            called_at: None,
             presented_frames: Some(i + 1),
             seek_id: None,
             thumb: None,
@@ -1629,6 +1651,8 @@ mod tests {
         let source: Vec<_> = (0..48).map(|k| SourceFrame {
             media_time: (k % 24) as f64 / 24.0,
             display_at: 1000.0 + k as f64 * 1000.0 / 24.0,
+            presented_at: None,
+            called_at: None,
             presented_frames: Some(k + 1),
             seek_id: None,
             thumb: Some(b64(&make_pattern((k % 24) as u8))),
@@ -1654,6 +1678,8 @@ mod tests {
             let source: Vec<SourceFrame> = (0..count).map(|k| SourceFrame {
                 media_time: k as f64 / 24.0,
                 display_at: shown(k),
+                presented_at: None,
+                called_at: None,
                 seek_id: None,
                 presented_frames: Some(k as i64),
                 thumb: thumb.then(|| b64(&make_pattern((k % 24) as u8))),
@@ -1669,7 +1695,7 @@ mod tests {
         assert!(recorded(10, uneven, false), "too short to measure");
         let aligned = RematchRefinement::WholeRecording { delay_ms: 22, moved: 0 };
         assert!(is_unconfirmed(
-            &[SourceFrame { media_time: 0.0, display_at: 0.0, seek_id: None, presented_frames: None, thumb: None }],
+            &[SourceFrame { media_time: 0.0, display_at: 0.0, presented_at: None, called_at: None, seek_id: None, presented_frames: None, thumb: None }],
             Some(&aligned),
         ));
         assert!(!recorded(96, [0.0; 3], true), "reference pictures decide");
@@ -1683,6 +1709,8 @@ mod tests {
             .map(|k| SourceFrame {
                 media_time: (k as f64) * period_ms / 1000.0,
                 display_at: 1000.0 + (k as f64) * period_ms,
+                presented_at: None,
+                called_at: None,
                 seek_id: None,
                 presented_frames: Some(k as i64),
                 thumb: None,
@@ -1708,6 +1736,8 @@ mod tests {
             .map(|k| SourceFrame {
                 media_time: (k as f64) * period_ms / 1000.0,
                 display_at: 10_000.0 + (k as f64) * period_ms,
+                presented_at: None,
+                called_at: None,
                 seek_id: None,
                 presented_frames: Some(k as i64),
                 thumb: None,

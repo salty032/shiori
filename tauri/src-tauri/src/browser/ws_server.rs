@@ -748,6 +748,35 @@ mod tests {
     }
 
     #[test]
+    fn frame_diagnostic_clocks_are_optional_and_bounded() {
+        let valid = r#"{"type":"frame","displayAt":123456.5,"mediaTime":1.0,"presentedAt":123440.25,"calledAt":123441.5}"#;
+        let Some(ExtensionMessage::Frame {
+            display_at,
+            presented_at,
+            called_at,
+            ..
+        }) = parse_client_message(valid, 1)
+        else {
+            panic!("invalid frame")
+        };
+        assert_eq!(display_at, 123456.5);
+        assert_eq!(presented_at, Some(123440.25));
+        assert_eq!(called_at, Some(123441.5));
+
+        let out_of_range = r#"{"type":"frame","displayAt":123456.5,"mediaTime":1.0,"presentedAt":-1,"calledAt":99999999999999}"#;
+        let Some(ExtensionMessage::Frame {
+            presented_at,
+            called_at,
+            ..
+        }) = parse_client_message(out_of_range, 1)
+        else {
+            panic!("invalid frame")
+        };
+        assert_eq!(presented_at, None);
+        assert_eq!(called_at, None);
+    }
+
+    #[test]
     fn frames_are_scoped_to_browser_connection_and_tab() {
         let raw = r#"{"type":"frame","tabId":42,"displayAt":123456,"mediaTime":1}"#;
         for client in [1, 2] {

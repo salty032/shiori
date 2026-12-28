@@ -44,7 +44,7 @@ fn write_to(dir: &Path, r: &Recording) -> std::io::Result<PathBuf> {
         "units": {
             "drawnAt": "epoch-ms",
             "pts": "seconds",
-            "source": "mediaTime seconds, displayAt epoch-ms",
+            "source": "mediaTime seconds, displayAt/presentedAt/calledAt epoch-ms",
         },
         "context": { "appVersion": env!("CARGO_PKG_VERSION") },
         "drawnAt": r.drawn_at,
@@ -59,6 +59,8 @@ fn write_to(dir: &Path, r: &Recording) -> std::io::Result<PathBuf> {
         "source": r.source.iter().map(|f| serde_json::json!({
             "mediaTime": f.media_time,
             "displayAt": f.display_at,
+            "presentedAt": f.presented_at,
+            "calledAt": f.called_at,
             "seekId": f.seek_id,
             "presentedFrames": f.presented_frames,
             "thumb": f.thumb,
@@ -102,10 +104,17 @@ fn prune(dir: &Path) {
 mod tests {
     use super::*;
 
-    fn source(media_time: f64, display_at: f64) -> SourceFrame {
+    fn source(
+        media_time: f64,
+        display_at: f64,
+        presented_at: Option<f64>,
+        called_at: Option<f64>,
+    ) -> SourceFrame {
         SourceFrame {
             media_time,
             display_at,
+            presented_at,
+            called_at,
             seek_id: Some(1),
             presented_frames: Some(7),
             thumb: None,
@@ -115,7 +124,10 @@ mod tests {
     #[test]
     fn keeps_the_clocks_in_the_format_the_frame_test_tool_reads() {
         let dir = tempfile::tempdir().unwrap();
-        let source = [source(1.0, 1000.0), source(1.042, 1042.0)];
+        let source = [
+            source(1.0, 1000.0, Some(983.5), Some(985.0)),
+            source(1.042, 1042.0, None, None),
+        ];
         let file = write_to(dir.path(), &Recording {
             image_id: 12,
             drawn_at: &[1003.0, 1045.0],
@@ -129,9 +141,17 @@ mod tests {
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
         assert_eq!(saved["schemaVersion"], 1);
+        assert_eq!(
+            saved["units"]["source"],
+            "mediaTime seconds, displayAt/presentedAt/calledAt epoch-ms"
+        );
         assert_eq!(saved["drawnAt"], serde_json::json!([1003.0, 1045.0]));
         assert_eq!(saved["pts"], serde_json::json!([0.0, 0.042]));
+        assert_eq!(saved["source"][0]["presentedAt"], 983.5);
+        assert_eq!(saved["source"][0]["calledAt"], 985.0);
         assert_eq!(saved["source"][1]["displayAt"], 1042.0);
+        assert!(saved["source"][1]["presentedAt"].is_null());
+        assert!(saved["source"][1]["calledAt"].is_null());
         assert!(saved["source"][1]["thumb"].is_null());
         assert_eq!(saved["videoPath"], "C:/clips/a.mp4");
     }

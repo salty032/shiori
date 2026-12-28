@@ -944,8 +944,9 @@ impl ReplayManager {
                         display_at,
                         presented_frames,
                         seek_id,
+                        presented_at,
+                        called_at,
                         thumb,
-                        ..
                     }) => {
                         let running = active_ref.lock().is_ok_and(|g| {
                             g.as_ref().is_some_and(|sess| sess.source == source)
@@ -966,6 +967,8 @@ impl ReplayManager {
                             q.push_back(SourceFrame {
                                 media_time,
                                 display_at,
+                                presented_at,
+                                called_at,
                                 presented_frames: presented_frames.map(|v| v.round() as i64),
                                 seek_id,
                                 thumb,

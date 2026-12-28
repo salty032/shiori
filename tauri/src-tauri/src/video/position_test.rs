@@ -197,6 +197,8 @@ mod tests {
                 SourceFrame {
                     media_time,
                     display_at: 1000.0 + media_time * 1000.0,
+                    presented_at: None,
+                    called_at: None,
                     seek_id: Some(0),
                     presented_frames: Some(i as i64 + 1),
                     thumb: Some(STANDARD.encode(image)),

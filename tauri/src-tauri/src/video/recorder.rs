@@ -489,8 +489,9 @@ impl VideoRecorder {
                         display_at,
                         presented_frames,
                         seek_id,
+                        presented_at,
+                        called_at,
                         thumb,
-                        ..
                     })) => {
                         if source != target_source {
                             continue;
@@ -506,6 +507,8 @@ impl VideoRecorder {
                             list.push(SourceFrame {
                                 media_time,
                                 display_at,
+                                presented_at,
+                                called_at,
                                 presented_frames: presented_frames.map(|v| v.round() as i64),
                                 seek_id,
                                 thumb,

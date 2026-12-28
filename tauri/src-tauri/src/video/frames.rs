@@ -65,6 +65,8 @@ pub const RECHECK_VERSION: i32 = 5;
 pub struct SourceFrame {
     pub media_time: f64,
     pub display_at: f64,
+    pub presented_at: Option<f64>,
+    pub called_at: Option<f64>,
     pub seek_id: Option<u64>,
     pub presented_frames: Option<i64>,
     pub thumb: Option<String>,
@@ -336,6 +338,8 @@ pub fn collapse_duplicate_reports(source: &[SourceFrame]) -> Vec<SourceFrame> {
         frames.push(SourceFrame {
             media_time: f.media_time,
             display_at: f.display_at,
+            presented_at: f.presented_at,
+            called_at: f.called_at,
             seek_id: f.seek_id,
             presented_frames: f.presented_frames.map(|p| p - dup_count),
             thumb: f.thumb.clone(),
@@ -1039,6 +1043,8 @@ mod tests {
         let make = |k: usize| SourceFrame {
             media_time: k as f64 * dt / 1000.0 + if k >= 30 { 5.0 } else { 0.0 },
             display_at: 1000.0 + k as f64 * dt,
+            presented_at: None,
+            called_at: None,
             seek_id: Some(if k >= 30 { 1 } else { 0 }),
             presented_frames: Some(k as i64 + 1),
             thumb: None,
@@ -1197,6 +1203,8 @@ mod tests {
             .map(|k| SourceFrame {
                 media_time: (k as f64) / 24.0,
                 display_at: 1000.0 + (k as f64) * period_ms,
+                presented_at: None,
+                called_at: None,
                 seek_id: None,
                 presented_frames: Some(k as i64),
                 thumb: None,

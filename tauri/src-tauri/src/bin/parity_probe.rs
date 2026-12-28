@@ -259,6 +259,8 @@ fn run_probe(req: ProbeRequest) -> Result<Value, String> {
                 .map(|s| SourceFrame {
                     media_time: s.media_time,
                     display_at: s.display_at,
+                    presented_at: None,
+                    called_at: None,
                     presented_frames: s.presented_frames,
                     seek_id: s.seek_id,
                     thumb: None,

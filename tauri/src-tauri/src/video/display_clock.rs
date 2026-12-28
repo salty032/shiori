@@ -209,6 +209,8 @@ mod tests {
         SourceFrame {
             media_time: j as f64 / 24.0,
             display_at,
+            presented_at: None,
+            called_at: None,
             seek_id: Some(1),
             presented_frames: Some(j as i64),
             thumb: None,

@@ -93,6 +93,8 @@ fn compare_position_traces() {
                 |(media_time, display_at, seek_id, presented_frames, thumb)| SourceFrame {
                     media_time,
                     display_at,
+                    presented_at: None,
+                    called_at: None,
                     seek_id,
                     presented_frames,
                     thumb,
