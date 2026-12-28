@@ -7,8 +7,9 @@ pub fn bundled_ext_path() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("extension"));
+            // Shipped here. An older dev build may have left a stale copy in the other one.
             candidates.push(dir.join("resources").join("extension"));
+            candidates.push(dir.join("extension"));
             // Dev workspace: tauri/src-tauri/target/debug -> ../../../../extension
             if let Some(root) = dir
                 .parent()
@@ -146,6 +147,27 @@ pub fn check_extension_update(paths: &AppPaths) -> Option<String> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    // An automatic update puts 2.0 in v1.9.3's default folder. The v1.9.3 installer refuses to
+    // run when it finds an image there, except under resources\\extension.
+    #[test]
+    fn v1_9_3_can_be_installed_over_the_bundled_files() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../../tauri.conf.json")).unwrap();
+        let resources = conf["bundle"]["resources"].as_object().unwrap();
+        let mut icons = 0;
+        for (src, dst) in resources {
+            let src = src.to_ascii_lowercase();
+            if ["png", "jpg", "jpeg", "gif", "webp", "mp4", "webm"].iter().any(|e| src.ends_with(e)) {
+                assert_eq!(dst, "resources/extension/", "{src}");
+                icons += 1;
+            }
+        }
+        assert_eq!(icons, 1);
+        for ext in ["js", "json"] {
+            assert_eq!(resources[&format!("../../extension/*.{ext}")], "resources/extension/");
+        }
+    }
 
     #[test]
     fn compares_semver_versions() {

@@ -608,6 +608,9 @@ pub fn run() {
             tauri::RunEvent::Exit => {
                 log_lifecycle("[shutdown] app exiting");
                 run_shutdown_teardown(app_handle);
+                if let Some(state) = tauri::Manager::try_state::<AppState>(app_handle) {
+                    state.db.checkpoint_for_exit();
+                }
             }
             _ => {}
         });

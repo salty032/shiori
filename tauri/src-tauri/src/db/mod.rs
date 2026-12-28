@@ -194,6 +194,31 @@ impl ShioriDb {
         })
     }
 
+    /// Folds the WAL into Shiori.db. The process exits without closing its connections, so the
+    /// WAL would stay behind, and a backup copied over Shiori.db by hand would then be damaged
+    /// by it. Best-effort: exit must not hang on a busy database.
+    pub fn checkpoint_for_exit(&self) {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let conn = loop {
+            match self.conn.try_lock() {
+                Ok(conn) => break conn,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                Err(_) => {
+                    crate::system::diag_log::log_warn("[db] exit checkpoint skipped: database is busy");
+                    return;
+                }
+            }
+        };
+        let _ = conn.busy_timeout(Duration::from_secs(1));
+        match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0)) {
+            Ok(0) => {}
+            Ok(_) => crate::system::diag_log::log_warn("[db] exit checkpoint incomplete: database is busy"),
+            Err(err) => crate::system::diag_log::log_warn(&format!("[db] exit checkpoint failed: {err}")),
+        }
+    }
+
     pub fn consume_backup_failed(&self) -> bool {
         self.backup_failed_on_init.swap(false, Ordering::SeqCst)
     }
@@ -1698,6 +1723,52 @@ fn row_to_image(r: &Row<'_>) -> rusqlite::Result<ImageRow> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn a_backup_copied_over_the_library_after_exit_opens_cleanly() {
+        let (_tmp, db) = make_test_db();
+        let path = db.paths.db_path.clone();
+        let add = |from: i64, to: i64| {
+            for i in from..to {
+                let name = format!("C:\\old\\{i}-{}.png", "x".repeat(200));
+                db.insert_image(&name, i, None, None, None, None, None, "image", None).unwrap();
+            }
+        };
+        let before: i64 = db.conn.lock().unwrap()
+            .query_row("SELECT COUNT(*) FROM images", [], |r| r.get(0)).unwrap();
+        add(0, 300);
+        let backup = schema::backup_database(&db.conn.lock().unwrap(), &path).unwrap();
+        add(300, 900);
+        db.checkpoint_for_exit();
+
+        // Exiting never closes the connections, so copy the files as the process leaves them.
+        let left = tempdir().unwrap();
+        let restored = left.path().join("Shiori.db");
+        let wal = PathBuf::from(format!("{}-wal", path.display()));
+        std::fs::copy(&wal, left.path().join("Shiori.db-wal")).unwrap();
+        std::fs::copy(&path, &restored).unwrap();
+        let count = || {
+            let conn = Connection::open(&restored).unwrap();
+            let ok: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0)).unwrap();
+            assert_eq!(ok, "ok");
+            conn.query_row("SELECT COUNT(*) FROM images", [], |r| r.get::<_, i64>(0)).unwrap()
+        };
+        std::fs::copy(&backup, &restored).unwrap();
+        assert_eq!(count(), before + 300);
+        // The main file alone must hold everything, in case only it is copied elsewhere.
+        let _ = std::fs::remove_file(left.path().join("Shiori.db-wal"));
+        std::fs::copy(&path, &restored).unwrap();
+        assert_eq!(count(), before + 900);
+    }
+
+    #[test]
+    fn exit_does_not_wait_forever_for_a_busy_database() {
+        let (_tmp, db) = make_test_db();
+        let _busy = db.conn.lock().unwrap();
+        let started = std::time::Instant::now();
+        db.checkpoint_for_exit();
+        assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    }
 
     #[test]
     fn moved_paths_are_flushed_before_originals_are_removed() {

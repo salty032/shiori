@@ -25,9 +25,9 @@
     "resources": {
       "../../app/resources/ffmpeg.exe": "ffmpeg.exe",
       "../../app/resources/ffmpeg-LICENSE.txt": "ffmpeg-LICENSE.txt",
-      "../../extension/*.js": "extension/",
-      "../../extension/*.json": "extension/",
-      "../../extension/*.png": "extension/",
+      "../../extension/*.js": "resources/extension/",
+      "../../extension/*.json": "resources/extension/",
+      "../../extension/*.png": "resources/extension/",
       "redist/*.dll": "./",
       "redist/THIRD-PARTY-LICENSES.txt": "THIRD-PARTY-LICENSES.txt",
       "../../LICENSE": "LICENSE.txt",
