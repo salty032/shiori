@@ -133,15 +133,24 @@ fn recording_with_live_copy() {
     } else {
         ffmpeg::detect_recording_encoder(&ff)
     };
-    for (trial, enabled) in [false, true, true, false, true, false, false, true]
-        .into_iter()
-        .enumerate()
-    {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Mode { Off, Delta, Deferred, Forced }
+    use Mode::*;
+    let modes: &[Mode] = if std::env::var_os("SHIORI_BENCH_FORCE_COPY").is_some() {
+        &[Off, Forced, Forced, Off, Forced, Off, Off, Forced]
+    } else {
+        &[Off, Delta, Deferred, Delta, Deferred, Off, Deferred, Off, Delta]
+    };
+    for (trial, &mode) in modes.iter().enumerate() {
         let (tmp, db) = unwatched_library(10_000);
         exec(&db, "INSERT OR REPLACE INTO video_frames(image_id,data) SELECT id,zeroblob(8000) FROM images");
-        if enabled {
+        if mode != Off {
             db.watch_changes().unwrap();
         }
+        if mode == Delta {
+            db.start_live_copy().unwrap();
+        }
+        let deferred_db = db.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let start = Arc::new(AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
@@ -196,13 +205,13 @@ fn recording_with_live_copy() {
                 let mut flush_ms = Vec::new();
                 for i in 1..=5 {
                     std::thread::sleep(Duration::from_secs(i).saturating_sub(t.elapsed()));
-                    if i == 1 && enabled {
+                    if i == 1 && mode == Forced {
                         let now = Instant::now();
                         db.start_live_copy().unwrap();
                         copy_ms = now.elapsed().as_millis();
                     }
                     exec(&db, "UPDATE images SET memo = memo || 'x' WHERE id = 7");
-                    if enabled {
+                    if matches!(mode, Delta | Forced) {
                         let now = Instant::now();
                         db.flush_live_copy().unwrap();
                         flush_ms.push(now.elapsed().as_micros());
@@ -210,9 +219,31 @@ fn recording_with_live_copy() {
                 }
                 std::thread::sleep(Duration::from_millis(6200).saturating_sub(t.elapsed()));
                 s.store(true, Ordering::Relaxed);
-                println!("trial={trial} live={enabled} copy_ms={copy_ms} flush_us={flush_ms:?}");
+                println!("trial={trial} mode={mode:?} copy_ms={copy_ms} flush_us={flush_ms:?}");
             })
         };
+        let finalized = Arc::new(AtomicBool::new(false));
+        let deferred = (mode == Deferred).then(|| {
+            let running = started.clone();
+            let finished = finalized.clone();
+            std::thread::spawn(move || {
+                while !running.load(Ordering::Acquire) && !finished.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                std::thread::sleep(Duration::from_secs(1));
+                let polls = std::cell::Cell::new(0);
+                deferred_db.copy_between_recordings(|| {
+                    if finished.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    polls.set(polls.get() + 1);
+                    true
+                }).unwrap();
+                assert!(finished.load(Ordering::Acquire) && polls.get() > 0);
+                deferred_db.flush_live_copy().unwrap();
+                println!("trial={trial} deferred_polls={}", polls.get());
+            })
+        });
         let result = run_wgc_recording(
             "",
             crop,
@@ -230,9 +261,13 @@ fn recording_with_live_copy() {
             Default::default(),
             stop.clone(),
         );
+        finalized.store(true, Ordering::Release);
         stop.store(true, Ordering::Relaxed);
         let rendered = window.join().unwrap();
         worker.join().unwrap();
+        if let Some(copy) = deferred {
+            copy.join().unwrap();
+        }
         let result = result.unwrap();
         let decoded = ffmpeg::get_frame_signatures(&ff, &path).unwrap();
         let mut seen = [false; COUNT];
@@ -251,7 +286,7 @@ fn recording_with_live_copy() {
         let mut gaps: Vec<_> = result.drawn_at.windows(2).map(|w| w[1] - w[0]).collect();
         gaps.sort_by(f64::total_cmp);
         assert!(!gaps.is_empty());
-        println!("trial={trial} live={enabled} encoder={} decoded={} drawn={} p99_ms={:.1} max_ms={:.1} skipped={skipped:?} missing={missing:?}",
+        println!("trial={trial} mode={mode:?} encoder={} decoded={} drawn={} p99_ms={:.1} max_ms={:.1} skipped={skipped:?} missing={missing:?}",
             encoder.name(), decoded.signatures.len(), result.drawn_at.len(), gaps[gaps.len()*99/100], gaps.last().unwrap());
         assert_eq!(decoded.signatures.len(), result.drawn_at.len());
         assert!(
