@@ -11,8 +11,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { bundledExtension } from './bundled-extension.mjs'
 
 const root = fileURLToPath(new URL('../../', import.meta.url))
+const source = process.argv.includes('--bundled') ? bundledExtension(root) : join(root, 'extension')
 const { WebSocketServer } = createRequire(join(root, 'app/package.json'))('ws')
 const dir = mkdtempSync(join(tmpdir(), 'shiori-edge-test-'))
 const profile = join(dir, 'profile')
@@ -62,7 +64,6 @@ try {
   ]).toString('base64')
   site.listen(0, '127.0.0.1')
   await once(site, 'listening')
-  const candidate = join(root, 'tauri/src-tauri/target/release')
   const upgrade = process.argv.includes('--upgrade')
   function stageExtension(old) {
     if (old) {
@@ -73,8 +74,7 @@ try {
         writeFileSync(join(ext, name), git('show', 'v1.9.3:extension/' + name))
       }
     } else {
-      const source = process.argv.includes('--bundled') ? candidate : root
-      cpSync(join(source, 'extension'), ext, { recursive: true })
+      cpSync(source, ext, { recursive: true })
     }
     // Only the port changes. Never connect to an installed Shiori process.
     const bg = join(ext, 'background.js')
