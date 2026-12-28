@@ -34,6 +34,38 @@ fn trim_start(original: Option<f64>, in_sec: f64, sliced: &[StoredFrame]) -> Opt
     confirmed_start(sliced).or_else(|| original.map(|start| start + in_sec))
 }
 
+// Muxing audio can shift every video PTS by the same amount. When the entire
+// selected sequence survived, use its indices: nearest absolute PTS can assign
+// two different pictures to the same frame. Keep time matching for rate changes.
+fn trimmed_table(
+    table: &[StoredFrame],
+    original: &[f64],
+    output: &[f64],
+    start: f64,
+    end: f64,
+) -> Vec<StoredFrame> {
+    let first = original.partition_point(|&t| t < start);
+    let limit = original.partition_point(|&t| t < end);
+    if !output.is_empty() && limit.checked_sub(first) == Some(output.len()) {
+        let selected = &original[first..limit];
+        // FFmpeg encodes these timestamps at millisecond resolution.
+        let same_timing = selected.iter().zip(output).all(|(a, b)| {
+            ((a - selected[0]) - (b - output[0])).abs() <= 0.001 + 1e-9
+        });
+        if same_timing {
+            return table.iter()
+                .filter(|row| (first..limit).contains(&row.frame_index))
+                .cloned()
+                .map(|mut row| {
+                    row.frame_index -= first;
+                    row
+                })
+                .collect();
+        }
+    }
+    slice_frame_table(table, original, output, start)
+}
+
 fn copy_without_audio(remove_audio: bool, whole_clip: Option<bool>, start: f64, end: f64, duration: Option<f64>) -> bool {
     // Only older callers need timestamp-based inference.
     remove_audio && whole_clip.unwrap_or_else(|| {
@@ -286,7 +318,7 @@ impl TrimCoordinator {
                 tauri::async_runtime::spawn_blocking(move || {
                     let orig_pts = get_video_frame_pts(&ff_pts, &rp_pts);
                     let trimmed_pts = get_video_frame_pts(&ff_pts, &out_pts);
-                    slice_frame_table(&table, &orig_pts, &trimmed_pts, in_sec)
+                    trimmed_table(&table, &orig_pts, &trimmed_pts, in_sec, out_sec)
                 })
                 .await
                 .unwrap_or_default()
@@ -369,6 +401,27 @@ impl TrimCoordinator {
 mod tests {
     use super::*;
     use crate::video::ffmpeg::{ffmpeg_command, get_video_meta};
+
+    #[test]
+    fn mux_offset_preserves_picture_order_and_missed_rows() {
+        let table = crate::video::frames::decode_frames(
+            "[[5,0,1],[5.04,1,1],[5.08,2,1],[5.12,2,0],[5.16,3,1],[5.20,4,1]]",
+        ).unwrap();
+        let pts = [0.165, 0.205, 0.245, 0.285, 0.336];
+        for base in [0.0, 0.007, 0.021, 0.050] {
+            let output = [base, base + 0.040, base + 0.080];
+            let rows = trimmed_table(&table, &pts, &output, 0.205, 0.336);
+            let indices: Vec<_> = rows.iter().map(|r| (r.frame_index, r.captured)).collect();
+            assert_eq!(indices, [(0, true), (1, true), (1, false), (2, true)]);
+            assert_eq!(trim_start(Some(5.0), 0.205, &rows), Some(5.04));
+        }
+        for output in [&[0.0, 0.080][..], &[0.0, 0.010, 0.080]] {
+            assert_eq!(
+                trimmed_table(&table, &pts, output, 0.205, 0.336),
+                slice_frame_table(&table, &pts, output, 0.205),
+            );
+        }
+    }
 
     #[test]
     fn trim_start_uses_source_time_after_seek_and_preserves_an_unchanged_start() {
