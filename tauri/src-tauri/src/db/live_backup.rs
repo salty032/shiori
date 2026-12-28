@@ -19,7 +19,9 @@ use crate::system::diag_log::{log_info, log_warn};
 pub const LATEST_PREFIX: &str = "latest-";
 const STAGING_PREFIX: &str = ".latest-";
 const CHANGES_FILE: &str = "changes.db";
-const FLUSH_EVERY: Duration = Duration::from_secs(1);
+// Only the recovery copy is batched. Normal saves commit immediately, and
+// checkpoint_for_exit flushes pending edits without waiting for this interval.
+const FLUSH_EVERY: Duration = Duration::from_secs(5 * 60);
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 const ROWS_PER_LOCK: usize = 200;
 
