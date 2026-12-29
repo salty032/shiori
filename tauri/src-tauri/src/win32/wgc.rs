@@ -131,6 +131,7 @@ pub fn window_target_can_contain_video(
 
 #[derive(Debug, Clone)]
 pub struct WgcRecordingResult {
+    pub stopped_ms: f64,
     pub video_path: PathBuf,
     pub drawn_at: Vec<f64>,
     /// In-flight 32×32 grayscale signatures (1:1 with `drawn_at`) computed directly from raw WGC
@@ -1153,6 +1154,9 @@ pub fn run_wgc_recording(
         std::thread::sleep(Duration::from_millis(15));
     }
 
+    // Measure before draining the encoder: its shutdown time is not part of the clip.
+    let stopped_ms = SystemTime::now().duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.).unwrap_or_default();
     // Drop any unclaimed sender so the writer thread sees EOF even if zero frames arrived.
     let _ = frame_tx_slot.lock().map(|mut g| g.take());
     let stop_res = control.stop();
@@ -1165,6 +1169,7 @@ pub fn run_wgc_recording(
         // Short/empty recordings emit zero frames; return empty `drawn_at` so caller shows the
         // empty-recording warning rather than an encoder failure error.
         return Ok(WgcRecordingResult {
+            stopped_ms,
             video_path: out_video_webm,
             drawn_at,
             signatures,
@@ -1206,6 +1211,7 @@ pub fn run_wgc_recording(
     ));
 
     Ok(WgcRecordingResult {
+        stopped_ms,
         video_path: out_video_webm,
         drawn_at,
         signatures,
@@ -1338,6 +1344,7 @@ pub fn start_wgc_replay_stream(
     );
 
     struct ReplayFlags {
+        paused: Arc<AtomicBool>,
         crop: WgcCrop,
         window_target: Option<WgcWindowTarget>,
         even_w: u32,
@@ -1350,6 +1357,7 @@ pub fn start_wgc_replay_stream(
     }
 
     struct ReplayHandler {
+        paused: Arc<AtomicBool>,
         crop: WgcCrop,
         window_target: Option<WgcWindowTarget>,
         last_window_crop: Option<(u32, u32)>,
@@ -1406,6 +1414,7 @@ pub fn start_wgc_replay_stream(
         fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
             let frame_bytes = ctx.flags.frame_bytes;
             Ok(Self {
+                paused: ctx.flags.paused,
                 crop: ctx.flags.crop,
                 window_target: ctx.flags.window_target,
                 last_window_crop: None,
@@ -1435,6 +1444,8 @@ pub fn start_wgc_replay_stream(
                 return Ok(());
             }
 
+            // Pause before the GPU readback. Keep the time origin across resume.
+            if self.paused.load(Ordering::Acquire) { return Ok(()); }
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs_f64() * 1000.0)
@@ -1502,6 +1513,7 @@ pub fn start_wgc_replay_stream(
     let free_rx_slot = Arc::new(Mutex::new(None));
 
     let make_flags = |wt: Option<WgcWindowTarget>| ReplayFlags {
+        paused: video_ring.paused.clone(),
         crop,
         window_target: wt,
         even_w,
@@ -1578,17 +1590,34 @@ pub fn start_wgc_replay_stream(
                 alive_for_writer.store(false, Ordering::SeqCst);
                 return;
             };
-            while let Ok((captured_ms, buf)) = frame_rx.recv() {
-                match mkv.write_frame(captured_ms, &buf) {
-                    Ok(pts_ms) => {
-                        let sig = compute_bgra_signature_32x32(&buf, even_w, even_h);
-                        ring_for_writer.record_drawn_frame(pts_ms, captured_ms, sig);
-                        let _ = free_tx.try_send(buf);
+            // Retain one pooled buffer until its successor arrives. When a pause
+            // cuts off input, one held copy closes the last Matroska cluster.
+            // No new source frame or repeated readback during the pause.
+            use std::sync::mpsc::RecvTimeoutError;
+            let mut last: Option<Vec<u8>> = None;
+            loop {
+                let (captured_ms, buf, held) = match frame_rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok((time, buf)) => (time, buf, false),
+                    Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => {
+                        if !ring_for_writer.paused.load(Ordering::Acquire) { continue; }
+                        let Some(buf) = last.take() else { continue };
+                        let now = SystemTime::now().duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs_f64() * 1000.).unwrap_or_default();
+                        (now, buf, true)
                     }
-                    Err(_) => {
-                        let _ = free_tx.try_send(buf);
-                        break;
-                    }
+                };
+                if let Some(prev) = last.take() {
+                    let _ = free_tx.try_send(prev);
+                }
+                let Ok(pts_ms) = mkv.write_frame(captured_ms, &buf) else { break };
+                let sig = compute_bgra_signature_32x32(&buf, even_w, even_h);
+                ring_for_writer.record_drawn_frame(pts_ms, captured_ms, sig);
+                if held {
+                    let _ = free_tx.try_send(buf);
+                    if mkv.flush().is_err() { break; }
+                } else {
+                    last = Some(buf);
                 }
             }
             let _ = mkv.flush();

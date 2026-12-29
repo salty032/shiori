@@ -462,7 +462,7 @@ export const ja = {
   'clip.hotkeyTroubleshoot': '効かないときは、ほかのアプリ（NVIDIA App などの録画ソフト）が同じキーを使っているかもしれません。別のキーにしてください。',
   'replay.section': 'リプレイバッファ',
   'replay.enable': '直前の映像を遡って保存できるようにする',
-  'replay.enableHint': '対応サイトで動画を再生している間だけ裏で記録します。一時停止後も同じ動画なら最長30秒間、直前の映像を保存できます。別タブでは自動停止します。プレイヤーのUIが出ている間はその状態も写ります。',
+  'replay.enableHint': '対応サイトで動画を再生すると裏で記録を始めます。一時停止中も時間は進み、最後の絵が無音で残ります。別タブに切り替えると記録が止まります。再生中に出たプレイヤーの操作ボタンも写ります。',
   'replay.secondsLabel': '遡る秒数',
   'replay.secondsOption': '{sec}秒',
   'replay.hotkeyLabel': 'リプレイ保存ホットキー',

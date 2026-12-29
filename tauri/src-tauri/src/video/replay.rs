@@ -23,6 +23,7 @@ use crate::video::ffmpeg::{
 use crate::video::frames::{
     count_frame_table, fit_source_period_ms, match_frames, video_bitrate_for, SourceFrame,
 };
+use super::pause::PauseEdges;
 use crate::video::recorder::{finalize_outcome, resolve_video_output_size, verify_clip_frames};
 use crate::win32::display::{
     display_at_point, enumerate_displays, find_browser_window_at_video, is_window_usable, DipRect,
@@ -36,8 +37,6 @@ use crate::win32::wgc::{
 
 const WATCHER_POLL_MS: u64 = 600;
 const TARGET_STALE_SECS: u64 = 12;
-const PAUSE_GRACE_SECS: u64 = 4;
-const PAUSE_RETAIN_SECS: u64 = 30;
 const FRAME_FEED_REARM_MS: u64 = 2500;
 const GEOMETRY_SETTLE_MS: u64 = 1200;
 const MIN_REPLAY_WIDTH: u32 = 240;
@@ -46,8 +45,6 @@ const MAX_VIDEO_RING_BYTES: usize = 128 * 1024 * 1024;
 const MAX_SOURCE_RING_FRAMES: usize = 4000;
 const MIN_REPLAY_FRAMES: usize = 12;
 const MIN_REPLAY_DURATION_MS: f64 = 400.0;
-const RESUME_HEAD_SLACK_MS: f64 = 150.0;
-const PAUSE_TAIL_SLACK_MS: f64 = 120.0;
 const FROZEN_TIMECODE_PAUSE_MS: f64 = 1100.0;
 
 #[derive(Debug, Clone)]
@@ -78,10 +75,12 @@ struct VideoRingInner {
 #[derive(Clone)]
 pub struct VideoRingBuffer {
     inner: Arc<Mutex<VideoRingInner>>,
+    pub(crate) paused: Arc<AtomicBool>,
 }
 
 pub struct ReplayVideoSnapshot {
     pub header: Vec<u8>,
+    edge: Option<PauseEdges>,
     pub clusters: Vec<ReplayCluster>,
     pub drawn_at: Vec<f64>,
     pub signatures: Vec<Vec<u8>>,
@@ -91,10 +90,21 @@ pub struct ReplayVideoSnapshot {
     pub height: u32,
 }
 
+fn epoch_ms() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
+}
+
+#[derive(Clone, Copy)]
+struct PauseWindow {
+    end_ms: f64,
+}
+
 impl VideoRingBuffer {
     pub fn new(replay_seconds: u64, width: u32, height: u32) -> Self {
         let keep_secs = replay_seconds.clamp(5, 30) + 4;
         Self {
+            paused: Arc::new(AtomicBool::new(false)),
             inner: Arc::new(Mutex::new(VideoRingInner {
                 header: Vec::new(),
                 clusters: VecDeque::with_capacity(1024),
@@ -174,11 +184,10 @@ impl VideoRingBuffer {
         }
     }
 
-    pub fn snapshot_last(
+    fn snapshot_last(
         &self,
         replay_seconds: u64,
-        play_start_epoch_ms: Option<f64>,
-        play_end_epoch_ms: Option<f64>,
+        pause: Option<PauseWindow>,
     ) -> Option<ReplayVideoSnapshot> {
         let g = self.inner.lock().ok()?;
         let buffered_frames: usize = g.clusters.iter().map(|c| c.frame_pts_ms.len()).sum();
@@ -216,39 +225,18 @@ impl VideoRingBuffer {
             .map(|c| epoch_for_pts(c.pts_ms))
             .collect();
 
-        // Trim any paused tail captured after the video was paused.
-        let end_exclusive = if let Some(end_ep) = play_end_epoch_ms {
-            let cutoff = end_ep + PAUSE_TAIL_SLACK_MS;
-            match cluster_epochs.iter().rposition(|&ep| ep <= cutoff) {
-                Some(last_idx) => last_idx + 1,
-                None => return None,
-            }
-        } else {
-            g.clusters.len()
-        };
-        if end_exclusive == 0 {
-            return None;
-        }
-
-        let last_cluster = &g.clusters[end_exclusive - 1];
+        let last_cluster = g.clusters.back()?;
         let latest_pts = last_cluster
             .frame_pts_ms
             .last()
             .copied()
             .unwrap_or(last_cluster.pts_ms);
         let latest_ep = epoch_for_pts(latest_pts);
-        let window_start_ep = latest_ep - (replay_seconds.clamp(5, 30) as f64) * 1000.0;
-
-        // If continuous playback began more recently than `replay_seconds`, cut out the paused
-        // prefix by anchoring on the first keyframe at or after playback resumed.
-        // Never cuts held/still frames during playback because `play_start_epoch_ms` tracks
-        // only actual browser play/pause state.
-        let start = if let Some(play_start) = play_start_epoch_ms.filter(|&ps| ps > window_start_ep)
-        {
-            let head_floor = play_start - RESUME_HEAD_SLACK_MS;
-            (0..end_exclusive)
-                .find(|&idx| g.clusters[idx].is_keyframe && cluster_epochs[idx] >= head_floor)?
-        } else {
+        // While paused the encoder has no new frames. The shortcut still advances.
+        let end = pause.map_or(latest_ep, |p| p.end_ms.max(latest_ep));
+        let window_start_ep = end - (replay_seconds.clamp(5, 30) as f64) * 1000.0;
+        let end_exclusive = g.clusters.len();
+        let start = {
             // Normal window: pick the latest keyframe at or before `window_start_ep`,
             // falling back to the earliest keyframe.
             let mut start_idx = None;
@@ -266,7 +254,7 @@ impl VideoRingBuffer {
             let anchor = start_idx.or(first_kf)?;
             // Leave room for the final frame and audio padding under the
             // import limit (30.5 seconds), including low frame rate capture.
-            if latest_ep - cluster_epochs[anchor] > 30_250.0 {
+            if pause.is_none() && latest_ep - cluster_epochs[anchor] > 30_250.0 {
                 (anchor..end_exclusive).find(|&i| g.clusters[i].is_keyframe
                     && latest_ep - cluster_epochs[i] <= 30_000.0)?
             } else {
@@ -282,7 +270,9 @@ impl VideoRingBuffer {
             .cloned()
             .collect();
         let total_frames: usize = clusters.iter().map(|c| c.frame_pts_ms.len()).sum();
-        if total_frames < MIN_REPLAY_FRAMES {
+        // The complete buffer passed the startup check above. A paused
+        // window may need just the final GOP to decode its held picture.
+        if total_frames == 0 || (pause.is_none() && total_frames < MIN_REPLAY_FRAMES) {
             return None;
         }
 
@@ -307,6 +297,7 @@ impl VideoRingBuffer {
         if !all_sigs_present {
             signatures.clear();
         }
+        let edge = pause.and_then(|_| PauseEdges::plan(&mut drawn_at, &mut signatures, window_start_ep, end));
         let win_start = *drawn_at.first()?;
         let win_end = *drawn_at.last()?;
         if win_end - win_start < MIN_REPLAY_DURATION_MS {
@@ -314,6 +305,7 @@ impl VideoRingBuffer {
         }
 
         Some(ReplayVideoSnapshot {
+            edge,
             header: g.header.clone(),
             clusters,
             drawn_at,
@@ -648,14 +640,10 @@ impl GeometryStabilityGate {
     }
 }
 
-fn retain_paused_replay(elapsed: Duration, original: Option<&str>, current: Option<&str>) -> bool {
-    elapsed < Duration::from_secs(PAUSE_RETAIN_SECS) && original == current
-}
-
 struct ActiveReplaySession {
     source: TabSource,
     url: Option<String>,
-    frozen_since: Option<Instant>,
+    last_pause: Option<f64>,
     key: SessionKey,
     video_ring: VideoRingBuffer,
     audio_ring: AudioRingBuffer,
@@ -665,11 +653,24 @@ struct ActiveReplaySession {
 }
 
 impl ActiveReplaySession {
+    fn set_paused(&mut self, paused: bool, now_ms: f64) {
+        if self.video_ring.paused.swap(paused, Ordering::AcqRel) != paused {
+            self.last_pause = Some(now_ms);
+        }
+    }
+
+    fn pause_window(&self, now_ms: f64, seconds: u64) -> Option<PauseWindow> {
+        let changed = self.last_pause?;
+        let paused = self.video_ring.paused.load(Ordering::Acquire);
+        (paused || now_ms - changed <= seconds as f64 * 1000.0 + 1000.0)
+            .then_some(PauseWindow { end_ms: if paused { now_ms } else { changed } })
+    }
+
     fn is_alive(&self) -> bool {
         self.wgc_handle.as_ref().is_some_and(|h| h.is_alive())
     }
 
-    // Stop capture without dropping the rings needed by a save during pause.
+    // Tear down the whole session only on stop or target change.
     fn freeze(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         let video = self.wgc_handle.take();
@@ -708,14 +709,12 @@ impl Drop for ActiveReplaySession {
     }
 }
 
-/// Tracks browser playback vs. pause transitions in wall-clock epoch ms so Replay Buffer
-/// trims paused prefixes/tails without ever touching held/still frames during playback.
+/// Follow the selected player, never pixel similarity, to distinguish a pause from a held drawing.
 #[derive(Debug, Default)]
 struct PlaybackTimeline {
     source: Option<TabSource>,
-    is_playing: bool,
-    continuous_play_start_ms: Option<f64>,
-    paused_since_ms: Option<f64>,
+    paused: bool,
+    explicit_state: bool,
     last_media_time: Option<f64>,
     same_media_time_since_ms: Option<f64>,
     last_url: Option<String>,
@@ -748,46 +747,21 @@ impl PlaybackTimeline {
             }
         }
 
-        match playing {
-            Some(true) => {
+        self.explicit_state = playing.is_some();
+        if let Some(playing) = playing {
+            self.same_media_time_since_ms = None;
+            self.paused = !playing;
+        } else if let Some(ct) = current_time {
+            // Older extensions lack a play flag. Only a stationary media
+            // clock is evidence of pause; repeated animation drawings aren't.
+            if !url_changed && self.last_media_time.is_some_and(|prev| (ct - prev).abs() <= 0.01) {
+                let since = *self.same_media_time_since_ms.get_or_insert(now_ms);
+                if now_ms - since >= FROZEN_TIMECODE_PAUSE_MS {
+                    self.paused = true;
+                }
+            } else {
                 self.same_media_time_since_ms = None;
-                if !self.is_playing || url_changed {
-                    self.is_playing = true;
-                    self.continuous_play_start_ms = Some(now_ms);
-                    self.paused_since_ms = None;
-                }
-            }
-            Some(false) => {
-                self.same_media_time_since_ms = None;
-                if self.is_playing {
-                    self.is_playing = false;
-                    self.paused_since_ms = Some(now_ms);
-                } else if self.paused_since_ms.is_none() {
-                    self.paused_since_ms = Some(now_ms);
-                }
-            }
-            None => {
-                // Fallback for older/unreloaded extension: detect pause from frozen currentTime.
-                // During playback, currentTime advances even on completely static held anime shots.
-                if let Some(ct) = current_time {
-                    match self.last_media_time {
-                        Some(prev) if (ct - prev).abs() <= 0.01 && !url_changed => {
-                            let since = *self.same_media_time_since_ms.get_or_insert(now_ms);
-                            if now_ms - since >= FROZEN_TIMECODE_PAUSE_MS && self.is_playing {
-                                self.is_playing = false;
-                                self.paused_since_ms = Some(since);
-                            }
-                        }
-                        _ => {
-                            self.same_media_time_since_ms = None;
-                            if !self.is_playing || url_changed {
-                                self.is_playing = true;
-                                self.continuous_play_start_ms = Some(now_ms);
-                                self.paused_since_ms = None;
-                            }
-                        }
-                    }
-                }
+                self.paused = false;
             }
         }
         if let Some(ct) = current_time {
@@ -795,28 +769,17 @@ impl PlaybackTimeline {
         }
     }
 
-    fn on_video_frame(&mut self, display_at_ms: f64, media_time: f64) {
-        let advanced = self
-            .last_media_time
-            .map(|prev| (media_time - prev).abs() > 0.001)
-            .unwrap_or(true);
-        if advanced {
+    fn on_video_frame(&mut self, media_time: f64) {
+        // A delayed frame notification cannot override an explicit pause.
+        if !self.explicit_state && self.last_media_time.is_none_or(|t| (media_time - t).abs() > 0.001) {
             self.same_media_time_since_ms = None;
-            if !self.is_playing {
-                self.is_playing = true;
-                self.continuous_play_start_ms = Some(display_at_ms);
-                self.paused_since_ms = None;
-            }
+            self.paused = false;
             self.last_media_time = Some(media_time);
         }
     }
 
     fn is_paused(&self) -> bool {
-        !self.is_playing && self.paused_since_ms.is_some()
-    }
-
-    fn trim_bounds(&self) -> (Option<f64>, Option<f64>) {
-        (self.continuous_play_start_ms, self.paused_since_ms)
+        self.paused
     }
 }
 
@@ -852,7 +815,7 @@ impl ReplayManager {
     pub(crate) fn recording_or_saving(&self) -> bool {
         self.saving.load(Ordering::SeqCst)
             || self.active.try_lock().map_or(true, |active| {
-                active.as_ref().is_some_and(|session| session.frozen_since.is_none())
+                active.as_ref().is_some_and(|session| !session.video_ring.paused.load(Ordering::Acquire))
             })
     }
 
@@ -913,10 +876,16 @@ impl ReplayManager {
 
     // Only the bridge's selected tab may advance the replay clock.
     pub(crate) fn on_target_timecode(&self, tc: &TimecodeMessage) {
-        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0);
+        let now_ms = epoch_ms();
         if let Ok(mut pb) = self.playback.lock() {
             pb.on_target(tc, now_ms);
+            let paused = pb.is_paused();
+            drop(pb);
+            if let Ok(mut active) = self.active.lock() {
+                if let Some(sess) = active.as_mut().filter(|s| s.source == tc.source && s.url == tc.url) {
+                    sess.set_paused(paused, now_ms);
+                }
+            }
         }
     }
 
@@ -958,7 +927,7 @@ impl ReplayManager {
                             if pb.source != Some(source) {
                                 continue;
                             }
-                            pb.on_video_frame(display_at, media_time);
+                            pb.on_video_frame(media_time);
                         }
                         if let Ok(mut t) = last_sf_at_ref.lock() {
                             *t = Some(Instant::now());
@@ -993,7 +962,6 @@ impl ReplayManager {
         // 2. Lifecycle watcher
         let mgr = self.clone();
         tauri::async_runtime::spawn(async move {
-            let mut paused_since: Option<Instant> = None;
             let mut last_rearm_sent = Instant::now() - Duration::from_secs(10);
             let mut stability_gate = GeometryStabilityGate::default();
             loop {
@@ -1012,7 +980,6 @@ impl ReplayManager {
                 if !mgr.can_run(settings.replay_enabled, bridge.hub().has_clients(), manual_busy)
                     || !ffmpeg_path.is_file()
                 {
-                    paused_since = None;
                     stability_gate.reset();
                     mgr.stop_active(&bridge);
                     continue;
@@ -1033,46 +1000,21 @@ impl ReplayManager {
                     .map(|a| a > Duration::from_secs(TARGET_STALE_SECS))
                     .unwrap_or(true);
                 if is_paused {
-                    let since = *paused_since.get_or_insert_with(Instant::now);
-                    let Ok(mut active) = mgr.active.lock() else {
-                        continue;
-                    };
-                    let Some(sess) = active.as_mut() else {
-                        paused_since = None;
-                        stability_gate.reset();
-                        continue;
-                    };
-                    let window_ok = sess.key.hwnd.is_none_or(is_window_usable);
-                    let retain = window_ok
-                        && tc_opt.as_ref().is_some_and(|tc| {
-                            sess.source == tc.source
-                                && retain_paused_replay(
-                                    since.elapsed(),
-                                    sess.url.as_deref(),
-                                    tc.url.as_deref(),
-                                )
-                        });
-                    if !retain || browser_win_opt.is_none() || video_rect_opt.is_none() {
+                    stability_gate.reset();
+                    let Ok(mut active) = mgr.active.lock() else { continue };
+                    let Some(sess) = active.as_mut() else { continue };
+                    if sess.key.hwnd.is_some_and(is_window_usable)
+                        && tc_opt.as_ref().is_some_and(|tc| sess.source == tc.source && sess.url == tc.url)
+                        && browser_win_opt.is_some() && video_rect_opt.is_some()
+                    {
+                        // The selected player can remain paused even when timecodes stop.
+                        // No new pixels or sound may enter the ring while waiting.
+                        sess.set_paused(true, epoch_ms());
+                    } else {
                         drop(active);
-                        paused_since = None;
-                        stability_gate.reset();
                         mgr.stop_active(&bridge);
-                        continue;
                     }
-                    if since.elapsed() >= Duration::from_secs(PAUSE_GRACE_SECS) {
-                        stability_gate.reset();
-                        if sess.wgc_handle.is_some() {
-                            sess.frozen_since = Some(since);
-                            sess.freeze();
-                            drop(active);
-                            bridge.hub().broadcast(&AppToExtensionMessage::ReplayFrames {
-                                active: false,
-                            });
-                        }
-                        continue;
-                    }
-                } else {
-                    paused_since = None;
+                    continue;
                 }
 
                 let (Some(tc), Some(browser_win), Some(video_rect)) =
@@ -1207,7 +1149,8 @@ impl ReplayManager {
                     .unwrap_or((even_w, even_h));
 
                 let video_ring = VideoRingBuffer::new(replay_seconds, out_w, out_h);
-                let audio_ring = AudioRingBuffer::new(replay_seconds + 5);
+                let audio_ring = AudioRingBuffer::new(replay_seconds + 5)
+                    .with_pause(video_ring.paused.clone());
                 let stop_flag = Arc::new(AtomicBool::new(false));
 
                 let hint_fps = frame_dur_ms.filter(|&d| d > 0.0).map(|d| 1000.0 / d);
@@ -1268,7 +1211,7 @@ impl ReplayManager {
                         let mut session = ActiveReplaySession {
                             source: tc.source,
                             url: tc.url.clone(),
-                            frozen_since: None,
+                            last_pause: None,
                             key: desired_key,
                             video_ring,
                             audio_ring,
@@ -1398,11 +1341,7 @@ impl ReplayManager {
             }
         }
 
-        let (play_start_ms, play_end_ms) = self
-            .playback
-            .lock()
-            .map(|pb| pb.trim_bounds())
-            .unwrap_or((None, None));
+        let save_ms = epoch_ms();
         let (tc_opt, _, _, _, _) = bridge.snapshot_target();
         let (snap_opt, audio_ring_opt, encoder) = {
             let Ok(g) = self.active.lock() else {
@@ -1412,14 +1351,12 @@ impl ReplayManager {
             match g.as_ref().filter(|sess| {
                 sess.key.hwnd.is_none_or(is_window_usable)
                     && tc_opt.as_ref().is_some_and(|tc| {
-                        let elapsed = sess.frozen_since.map(|t| t.elapsed()).unwrap_or_default();
-                        sess.source == tc.source
-                            && retain_paused_replay(elapsed, sess.url.as_deref(), tc.url.as_deref())
+                        sess.source == tc.source && sess.url == tc.url
                     })
             }) {
                 Some(sess) => (
                     sess.video_ring
-                        .snapshot_last(replay_seconds, play_start_ms, play_end_ms),
+                        .snapshot_last(replay_seconds, sess.pause_window(save_ms, replay_seconds)),
                     Some(sess.audio_ring.clone()),
                     sess.key.encoder,
                 ),
@@ -1442,6 +1379,7 @@ impl ReplayManager {
             return;
         };
 
+        let still_only = snap.edge.as_ref().is_some_and(PauseEdges::still_only);
         let (_, frame_dur_ms) = bridge.snapshot_replay_state();
         let source_frames: Vec<SourceFrame> = self
             .source_frames
@@ -1449,7 +1387,7 @@ impl ReplayManager {
             .map(|q| {
                 q.iter()
                     .filter(|f| {
-                        f.display_at >= snap.win_start_epoch_ms - 500.0
+                        !still_only && f.display_at >= snap.win_start_epoch_ms - 500.0
                             && f.display_at <= snap.win_end_epoch_ms + 500.0
                     })
                     .cloned()
@@ -1481,12 +1419,20 @@ impl ReplayManager {
             let temp_dir = std::env::temp_dir();
             let temp_mkv = temp_dir.join(format!("shiori-replay-{run_id}.mkv"));
             let temp_pcm = temp_dir.join(format!("shiori-replay-{run_id}.pcm"));
-            let _temp_guard = super::TempFileGuard::new([temp_mkv.clone(), temp_pcm.clone()]);
+            let adjusted = temp_dir.join(format!("shiori-replay-{run_id}-window.mkv"));
+            let _temp_guard = super::TempFileGuard::new([temp_mkv.clone(), temp_pcm.clone(), adjusted.clone()]);
 
             write_rebased_mkv(&temp_mkv, &snap.header, &snap.clusters)
                 .map_err(|e| format!("Failed writing replay MKV: {e}"))?;
 
-            let audio_res = audio_ring_opt.and_then(|ring| {
+            let temp_mkv = if let Some(edge) = &snap.edge {
+                edge.render(&ff, &temp_mkv, &adjusted, encoder)?;
+                adjusted
+            } else {
+                temp_mkv
+            };
+
+            let audio_res = audio_ring_opt.filter(|_| !still_only).and_then(|ring| {
                 ring.write_window_to_file(
                     snap.win_start_epoch_ms,
                     snap.win_end_epoch_ms,
@@ -1515,10 +1461,12 @@ impl ReplayManager {
                 }
             } else {
                 remux_video_only(&ff, &temp_mkv, &final_path)?;
-                crate::system::window::emit_or_queue_notice(&registration_app, "warning", match lang {
+                if !still_only {
+                    crate::system::window::emit_or_queue_notice(&registration_app, "warning", match lang {
                     Lang::Ja => "ブラウザ音声を取得できなかったため、リプレイは映像のみ保存しました。",
-                    Lang::En => "Browser audio was unavailable. The replay was saved without sound.",
-                }, true);
+                        Lang::En => "Browser audio was unavailable. The replay was saved without sound.",
+                    }, true);
+                }
             }
             drop(_temp_guard);
 
@@ -1531,9 +1479,10 @@ impl ReplayManager {
             };
 
             let duration_sec = ((snap.win_end_epoch_ms - snap.win_start_epoch_ms) / 1000.0).max(0.1);
-            let source_fps = fit_source_period_ms(&source_frames)
-                .map(|p| 1000.0 / p)
-                .or_else(|| frame_dur_ms.filter(|&d| d > 0.0).map(|d| 1000.0 / d));
+            let source_fps = if still_only { None } else {
+                fit_source_period_ms(&source_frames).or(frame_dur_ms)
+                    .filter(|&d| d > 0.0).map(|d| 1000.0 / d)
+            };
 
             let matched = match_frames(&source_frames, &snap.drawn_at, None);
             let recorded_start_time = matched
@@ -1545,7 +1494,7 @@ impl ReplayManager {
                     tc_opt
                         .as_ref()
                         .and_then(|tc| tc.current_time)
-                        .map(|t| (t - duration_sec).max(0.0))
+                        .map(|t| if still_only { t } else { (t - duration_sec).max(0.0) })
                 });
             let title_opt = tc_opt
                 .as_ref()
@@ -1726,7 +1675,7 @@ mod tests {
                 ring.record_drawn_frame(ms, 1700000000000. + ms as f64, vec![]);
             }
             ingest_matroska_stream(&encoded.stdout[..], &ring);
-            let snap = ring.snapshot_last(30,None,None).unwrap();
+            let snap = ring.snapshot_last(30,None).unwrap();
             let raw = tmp.path().join("stream.webm");
             write_rebased_mkv(&raw, &snap.header, &snap.clusters).unwrap();
             let out = tmp.path().join("video.webm");
@@ -1735,6 +1684,24 @@ mod tests {
             std::fs::write(&pcm, vec![0u8;48000*8]).unwrap();
             let mux = tmp.path().join("audio.webm");
             mux_video_and_pcm_audio(&ff,&raw,&pcm,48000,2,&mux).unwrap();
+            if fps == 24 {
+                for end in [13_000., 25_000.] {
+                    let paused = ring.snapshot_last(10, Some(PauseWindow { end_ms: 1700000000000. + end })).unwrap();
+                    let src = tmp.path().join("paused-in.mkv");
+                    let padded = tmp.path().join("padded.mkv");
+                    let saved = tmp.path().join("paused.webm");
+                    write_rebased_mkv(&src, &paused.header, &paused.clusters).unwrap();
+                    paused.edge.as_ref().unwrap().render(&ff, &src, &padded, RecordingEncoder::Libvpx).unwrap();
+                    remux_video_only(&ff, &padded, &saved).unwrap();
+                    let dur = get_video_meta(&ff, &saved).unwrap().duration.unwrap();
+                    assert!((dur - 10.).abs() < 0.1, "{dur}");
+                    let pts = crate::video::ffmpeg::get_video_frame_pts(&ff, &saved);
+                    assert_eq!(pts.len(), paused.drawn_at.len());
+                    for (pt, time) in pts.iter().zip(&paused.drawn_at) {
+                        assert!((pt * 1000. - (time - paused.win_start_epoch_ms)).abs() <= 1.);
+                    }
+                }
+            }
             for path in [&raw,&out,&mux] {
                 let duration = get_video_meta(&ff,path).unwrap().duration;
                 assert!(import_duration_error(duration,"test").is_none(), "{path:?} {duration:?}");
@@ -1767,16 +1734,6 @@ mod tests {
         assert!(!manager.can_run(true, true, false));
         manager.resume_after_recording();
         assert!(manager.can_run(true, true, false));
-    }
-
-    #[test]
-    fn paused_replay_expires_and_never_crosses_urls() {
-        let url = Some("https://example.org/video/1");
-        let after_pause = Duration::from_secs(5);
-        assert!(retain_paused_replay(after_pause, url, url));
-        assert!(!retain_paused_replay(Duration::from_secs(30), url, url));
-        assert!(!retain_paused_replay(after_pause, url, Some("https://example.org/video/2")));
-        assert!(!retain_paused_replay(after_pause, url, None));
     }
 
     fn make_cluster_bytes(ts_ms: u64, keyframe: bool, payload_byte: u8) -> Vec<u8> {
@@ -1820,7 +1777,7 @@ mod tests {
         ingest_matroska_stream(std::io::Cursor::new(&stream), &ring);
 
         // Request last 5 seconds (latest=14500ms -> want_start=9500ms -> should anchor on keyframe at 5000ms!)
-        let snap = ring.snapshot_last(5, None, None).expect("snapshot");
+        let snap = ring.snapshot_last(5, None).expect("snapshot");
         assert!(snap.clusters[0].is_keyframe);
         assert_eq!(snap.clusters[0].pts_ms, 5000);
         assert_eq!(snap.clusters.last().unwrap().pts_ms, 14500);
@@ -1876,7 +1833,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_trims_paused_prefix_and_tail_but_keeps_held_frames_during_playback() {
+    fn snapshot_keeps_elapsed_pause_and_expires_old_content() {
         let mut stream = Vec::new();
         stream.extend_from_slice(&[0x1a, 0x45, 0xdf, 0xa3, 0x84, 0x42, 0x86, 0x81, 0x01]);
         stream.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
@@ -1893,39 +1850,52 @@ mod tests {
         }
         ingest_matroska_stream(std::io::Cursor::new(&stream), &ring);
 
-        // 1. Paused 0..10s, resumed at 10s, saved at 14.9s -> trims the 10s paused prefix!
-        let snap_head = ring
-            .snapshot_last(15, Some(base_ep + 10_000.0), None)
-            .expect("head-trimmed snapshot");
-        assert_eq!(snap_head.clusters[0].pts_ms, 10_000);
-        assert_eq!(snap_head.clusters.last().unwrap().pts_ms, 14_900);
-        assert_eq!(snap_head.clusters.len(), 50);
+        let normal = ring.snapshot_last(15, None).unwrap();
+        assert_eq!(normal.clusters.len(), 150);
+        assert!(normal.edge.is_none());
+        let partial = ring.snapshot_last(10, Some(PauseWindow { end_ms: base_ep + 18_000.0 })).unwrap();
+        assert_eq!(partial.win_start_epoch_ms, base_ep + 8_000.0);
+        assert_eq!(partial.win_end_epoch_ms, base_ep + 18_000.0);
+        assert_eq!(partial.drawn_at.len(), 71);
+        let still = ring.snapshot_last(10, Some(PauseWindow { end_ms: base_ep + 60_000.0 })).unwrap();
+        assert_eq!(still.drawn_at, [base_ep + 50_000.0, base_ep + 60_000.0]);
+        assert_eq!(still.signatures.len(), 2);
+    }
 
-        // 2. Played 0..12s, paused at 12s, saved at 14.9s -> trims the ~2.9s paused tail!
-        let snap_tail = ring
-            .snapshot_last(15, Some(base_ep), Some(base_ep + 12_000.0))
-            .expect("tail-trimmed snapshot");
-        assert_eq!(snap_tail.clusters[0].pts_ms, 0);
-        assert!(snap_tail.clusters.last().unwrap().pts_ms <= 12_100);
-        assert!(snap_tail.clusters.last().unwrap().pts_ms >= 12_000);
-
-        // 3. Continuous playback with identical pixel signatures (anime still/held shot):
-        // play_start is before the window, play_end is None -> preserves 100% of frames!
-        let snap_still = ring
-            .snapshot_last(15, Some(base_ep - 5_000.0), None)
-            .expect("continuous playback snapshot");
-        assert_eq!(snap_still.clusters.len(), 150);
-
-        // A second playing tab reports just before save. Its timeline must
-        // not reset the selected video's 15-second replay.
-        let mut pb = PlaybackTimeline::default();
-        let accepted = crate::browser::bridge::tests::alternating_tabs();
-        assert_eq!(accepted.len(), 3);
-        for (t, msg) in accepted {
-            pb.on_target(&msg, base_ep + t as f64 * 1000.0);
+    #[test]
+    fn resume_preserves_a_three_second_pause_without_inventing_source_rows() {
+        let ring = VideoRingBuffer::new(10, 320, 180);
+        ring.set_header(vec![1]);
+        let base = 1_700_000_000_000.;
+        for i in (0..40).chain(70..=100) {
+            let pts = i * 100;
+            ring.record_drawn_frame(pts, base + pts as f64, vec![i as u8]);
+            ring.push_cluster(ReplayCluster {
+                pts_ms: pts, frame_pts_ms: vec![pts], is_keyframe: i % 10 == 0,
+                blocks_after_ts: vec![0],
+            });
         }
-        let (start, end) = pb.trim_bounds();
-        assert_eq!(ring.snapshot_last(15, start, end).unwrap().clusters.len(), 150);
+        let snap = ring.snapshot_last(10, Some(PauseWindow { end_ms: base + 7000. })).unwrap();
+        assert_eq!(snap.drawn_at.len(), 71);
+        assert_eq!(snap.drawn_at[40] - snap.drawn_at[39], 3100.);
+        assert_eq!(snap.win_end_epoch_ms - snap.win_start_epoch_ms, 10_000.);
+        assert!(snap.edge.is_none());
+        // With a shorter window, the first picture must be held for two seconds.
+        let short = ring.snapshot_last(5, Some(PauseWindow { end_ms: base + 7000. })).unwrap();
+        assert_eq!(&short.drawn_at[..2], &[base + 5000., base + 7000.]);
+        assert_eq!(&short.signatures[..2], &[vec![39], vec![70]]);
+    }
+
+    #[test]
+    fn other_tabs_cannot_change_the_selected_players_pause() {
+        let selected = crate::browser::bridge::tests::alternating_tabs();
+        assert_eq!(selected.len(), 3);
+        let mut pb = PlaybackTimeline::default();
+        for (t, msg) in selected {
+            pb.on_target(&msg, t as f64 * 1000.);
+            assert!(!pb.is_paused());
+            assert_eq!(pb.source, Some(msg.source));
+        }
     }
 
     #[test]
@@ -1936,14 +1906,14 @@ mod tests {
         assert!(pb.is_paused());
         pb.on_timecode(11_000.0, Some(true), Some(10.0), Some("https://a"));
         assert!(!pb.is_paused());
-        assert_eq!(pb.trim_bounds(), (Some(11_000.0), None));
-        // Held shot during playback keeps playing=true -> start timestamp does NOT move
+        // A held drawing during playback is still playing.
         pb.on_timecode(14_000.0, Some(true), Some(13.0), Some("https://a"));
-        assert_eq!(pb.trim_bounds(), (Some(11_000.0), None));
-        // Pause sets end timestamp without losing continuous_play_start_ms
+        assert!(!pb.is_paused());
+        // A trailing frame report must not undo a pause.
         pb.on_timecode(16_000.0, Some(false), Some(15.0), Some("https://a"));
         assert!(pb.is_paused());
-        assert_eq!(pb.trim_bounds(), (Some(11_000.0), Some(16_000.0)));
+        pb.on_video_frame(15.05);
+        assert!(pb.is_paused());
 
         // Fallback mode (playing=None): frozen currentTime > 1.1s detects pause
         let mut fb = PlaybackTimeline::default();
@@ -1953,11 +1923,11 @@ mod tests {
         fb.on_timecode(3000.0, None, Some(6.0), Some("https://b"));
         fb.on_timecode(4200.0, None, Some(6.0), Some("https://b"));
         assert!(fb.is_paused());
-        assert_eq!(fb.trim_bounds(), (Some(1000.0), Some(3000.0)));
-        // Resuming advances currentTime -> new play_start
+        fb.on_video_frame(11.);
+        assert!(!fb.is_paused());
+        // Resuming advances currentTime.
         fb.on_timecode(12_000.0, None, Some(6.5), Some("https://b"));
         assert!(!fb.is_paused());
-        assert_eq!(fb.trim_bounds(), (Some(12_000.0), None));
     }
 
     #[test]
@@ -1999,7 +1969,7 @@ mod tests {
         }
 
         ingest_matroska_stream(std::io::Cursor::new(&stream), &ring);
-        let snap = ring.snapshot_last(15, None, None).expect("snapshot");
+        let snap = ring.snapshot_last(15, None).expect("snapshot");
         assert_eq!(snap.clusters.len(), 5);
         assert_eq!(snap.drawn_at.len(), 50);
         assert_eq!(snap.signatures.len(), 50);
@@ -2015,7 +1985,7 @@ mod tests {
         let mut sess = ActiveReplaySession {
             source: TabSource { client: 1, tab: Some(1) },
             url: Some("https://example.com/v".into()),
-            frozen_since: None,
+            last_pause: None,
             key: SessionKey {
                 hwnd: None,
                 dev_name: "DISPLAY1".into(),
@@ -2035,6 +2005,11 @@ mod tests {
             )),
             wasapi_handle: None,
         };
+        sess.set_paused(true, 1000.);
+        assert_eq!(sess.pause_window(50_000., 10).unwrap().end_ms, 50_000.);
+        sess.set_paused(false, 51_000.);
+        assert_eq!(sess.pause_window(52_000., 10).unwrap().end_ms, 51_000.);
+        assert!(sess.pause_window(63_000., 10).is_none());
         sess.stop_sync();
         assert!(stop_flag.load(Ordering::SeqCst));
         assert!(stopped.load(Ordering::SeqCst));
@@ -2047,7 +2022,7 @@ mod tests {
             let _sess = ActiveReplaySession {
                 source: TabSource { client: 1, tab: Some(2) },
                 url: None,
-                frozen_since: None,
+                last_pause: None,
                 key: SessionKey {
                     hwnd: None,
                     dev_name: "DISPLAY1".into(),

@@ -7,6 +7,7 @@ pub mod held_frames;
 mod frame_diag;
 #[cfg(debug_assertions)]
 mod position_test;
+mod pause;
 pub mod recorder;
 pub mod rematch;
 pub mod replay;

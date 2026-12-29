@@ -403,7 +403,7 @@ export const en: Record<keyof typeof ja, string> = {
   'clip.hotkeyTroubleshoot': 'If it does not work, another app (a recording tool such as the NVIDIA App) may be using the same key. Pick a different key.',
   'replay.section': 'Replay buffer',
   'replay.enable': 'Keep a rolling buffer to save past seconds',
-  'replay.enableHint': 'Records in memory only while a supported video is playing. You can save the last replay for up to 30 seconds after pausing on the same video. Switching tabs stops capture. Visible player UI is captured as shown.',
+  'replay.enableHint': 'Recording starts when you play a supported video. Pauses count toward the replay length and hold the last picture without sound. Switching tabs stops recording. Player controls visible during playback are also captured.',
   'replay.secondsLabel': 'Buffer length',
   'replay.secondsOption': '{sec}s',
   'replay.hotkeyLabel': 'Save replay hotkey',

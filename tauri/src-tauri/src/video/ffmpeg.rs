@@ -271,6 +271,14 @@ pub fn build_replay_ffmpeg_args(
     let tail = args.pop().unwrap_or_else(|| "pipe:1".to_string());
     args.push("-f".to_string());
     args.push("matroska".to_string());
+    // A paused input cannot fill the next GOP. Publish each complete packet
+    // promptly instead of retaining several pictures until playback resumes.
+    args.extend(["-cluster_time_limit", "1", "-flush_packets", "1"].map(String::from));
+    match encoder {
+        RecordingEncoder::H264Nvenc => args.extend(["-delay", "0"].map(String::from)),
+        RecordingEncoder::Libvpx => args.extend(["-lag-in-frames", "0"].map(String::from)),
+        _ => {}
+    }
     args.push(tail);
     args
 }
@@ -439,7 +447,7 @@ pub struct DecodedSignatures {
     pub signatures: Vec<Vec<u8>>,
 }
 
-fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> Result<std::process::ExitStatus, String> {
+pub(super) fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> Result<std::process::ExitStatus, String> {
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {

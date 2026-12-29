@@ -469,6 +469,11 @@ impl VideoRecorder {
 
         let mut frame_rx = bridge.hub().subscribe();
         let target_source = tc.source;
+        // Target selection is locked during recording. Follow pause/resume
+        // on this subscription without allowing another tab to take over.
+        let target_url = tc.url.clone();
+        let paused = Arc::new(AtomicBool::new(false));
+        let paused_for_feed = paused.clone();
         let collected_frames = Arc::new(Mutex::new(Vec::<SourceFrame>::new()));
         let report_gaps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let frames_collector_stop = Arc::new(AtomicBool::new(false));
@@ -482,6 +487,12 @@ impl VideoRecorder {
                     break;
                 }
                 match tokio::time::timeout(Duration::from_millis(50), frame_rx.recv()).await {
+                    Ok(Ok(ExtensionMessage::Timecode(msg))) if msg.source == target_source => {
+                        paused_for_feed.store(
+                            msg.url == target_url && msg.playing == Some(false),
+                            Ordering::Release,
+                        );
+                    }
                     Ok(Ok(ExtensionMessage::FrameGap)) => {
                         gaps_counter.fetch_add(1, Ordering::Relaxed);
                     }
@@ -842,7 +853,7 @@ impl VideoRecorder {
             arming_unconfirmed: arming_unconfirmed_flag.load(Ordering::Relaxed),
         };
 
-        let wgc = match wgc_res {
+        let mut wgc = match wgc_res {
             Ok(Ok(r)) if !r.drawn_at.is_empty() && r.video_path.is_file() => r,
             Ok(Err(err)) => {
                 log_error(&format!("[clip] WGC recording error: {err}"));
@@ -886,6 +897,7 @@ impl VideoRecorder {
         let ff_save = ffmpeg_path.clone();
         let temp_pcm_cleanup = temp_pcm.clone();
         let temp_video_cleanup = temp_video.clone();
+        let paused_at_stop = paused.load(Ordering::Acquire);
         let notify_clip = settings.clip_notify;
         let last_supply_slot = self.last_supply_fps.clone();
 
@@ -906,7 +918,31 @@ impl VideoRecorder {
         let audio_failed_for_finalize = audio_init_failed.clone();
         let audio_warned_for_finalize = audio_warned.clone();
         let finalize_res = tauri::async_runtime::spawn_blocking(move || -> Result<FinalizedClip, String> {
-            let _temp_guard = super::TempFileGuard::new([temp_video_cleanup, temp_pcm_cleanup]);
+            let held = temp_video_cleanup.with_extension("hold.mkv");
+            let _temp_guard = super::TempFileGuard::new([temp_video_cleanup, temp_pcm_cleanup, held.clone()]);
+            // A stationary window can stop delivering WGC frames. Only extend a
+            // confirmed pause; an interrupted capture must not look complete.
+            let end = wgc.stopped_ms.min(wgc.drawn_at[0] + max_seconds as f64 * 1000.);
+            if paused_at_stop && end - wgc.drawn_at.last().unwrap() > 100. {
+                let start = wgc.drawn_at[0];
+                let count = wgc.drawn_at.len();
+                if let Some(edge) = super::pause::PauseEdges::plan(
+                    &mut wgc.drawn_at, &mut wgc.signatures, start, end,
+                ) {
+                    match edge.render(&ff_save, &wgc.video_path, &held, encoder) {
+                        Ok(()) => wgc.video_path = held,
+                        Err(err) => {
+                            wgc.drawn_at.truncate(count);
+                            wgc.signatures.truncate(count);
+                            log_warn(&format!("[clip] keeping original recording: {err}"));
+                            crate::system::window::emit_or_queue_notice(&registration_app, "warning", match lang {
+                                Lang::Ja => "末尾の一時停止時間を含められなかったため、録画できたところまで保存します。",
+                                Lang::En => "The final pause could not be included. Saving the recorded portion.",
+                            }, true);
+                        }
+                    }
+                }
+            }
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis() as i64)

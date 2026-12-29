@@ -37,12 +37,14 @@ struct AudioRingInner {
 /// enabling zero-disk-write audio retention for the Replay Buffer.
 #[derive(Clone)]
 pub struct AudioRingBuffer {
+    paused: Arc<AtomicBool>,
     inner: Arc<Mutex<AudioRingInner>>,
 }
 
 impl AudioRingBuffer {
     pub fn new(max_seconds: u64) -> Self {
         Self {
+            paused: Arc::default(),
             inner: Arc::new(Mutex::new(AudioRingInner {
                 sample_rate: 0,
                 channels: 0,
@@ -50,6 +52,11 @@ impl AudioRingBuffer {
                 chunks: VecDeque::with_capacity(2048),
             })),
         }
+    }
+
+    pub(crate) fn with_pause(mut self, paused: Arc<AtomicBool>) -> Self {
+        self.paused = paused;
+        self
     }
 
     pub fn set_format(&self, sample_rate: u32, channels: u16) {
@@ -60,7 +67,7 @@ impl AudioRingBuffer {
     }
 
     pub fn push_chunk(&self, end_ms: f64, frames_read: u32, pcm_f32: Vec<u8>) {
-        if frames_read == 0 || pcm_f32.is_empty() {
+        if self.paused.load(Ordering::Acquire) || frames_read == 0 || pcm_f32.is_empty() {
             return;
         }
         if let Ok(mut g) = self.inner.lock() {
@@ -636,7 +643,7 @@ fn capture_loopback_ring_thread(
                         stream_lost = true;
                         break;
                     }
-                    if frames_read > 0 {
+                    if frames_read > 0 && !ring.paused.load(Ordering::Acquire) {
                         reopen_failures = 0;
                         let now_ms = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
@@ -718,6 +725,25 @@ mod tests {
             thread::sleep(Duration::from_millis(30));
             let _ = client.Stop();
         }
+    }
+
+    #[test]
+    fn replay_pause_discards_browser_sound_without_shifting_resumed_audio() {
+        let paused = Arc::new(AtomicBool::new(false));
+        let ring = AudioRingBuffer::new(10).with_pause(paused.clone());
+        ring.set_format(1000, 1);
+        for i in 0..10 {
+            paused.store((4..7).contains(&i), Ordering::Release);
+            ring.push_chunk((i + 1) as f64 * 1000., 1000, vec![i + 1; 4000]);
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("pause.pcm");
+        ring.write_window_to_file(0., 10_000., &path).unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(bytes.len(), 40000);
+        assert_eq!(bytes[15999], 4);
+        assert!(bytes[16000..28000].iter().all(|b| *b == 0));
+        assert_eq!(bytes[28000], 8);
     }
 
     #[test]
