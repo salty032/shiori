@@ -1780,6 +1780,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restoring_controls_does_not_complete_a_pending_recording() {
+        let (tx, stopped) = tokio::sync::oneshot::channel();
+        let ui_restored = Arc::new(AtomicBool::new(false));
+        let ui_flag = ui_restored.clone();
+        let worker = async {
+            tx.send(std::time::Instant::now()).unwrap();
+            // Only exercise the wait helper, not the production watchdog or FFmpeg.
+            std::future::pending::<()>().await;
+        };
+        let finish = wait_for_recording(stopped, worker, |_| {
+            ui_flag.store(true, Ordering::SeqCst);
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), finish)
+                .await
+                .is_err(),
+            "restoring the controls must not report the recording as finished"
+        );
+        assert!(
+            ui_restored.load(Ordering::SeqCst),
+            "UI controls should still restore promptly once capture stops"
+        );
+    }
+
+    #[tokio::test]
     async fn worker_error_without_stop_signal_still_restores_controls() {
         let (_tx, stopped) = tokio::sync::oneshot::channel();
         let mut restored = false;

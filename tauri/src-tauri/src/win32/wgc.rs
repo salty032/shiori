@@ -790,6 +790,74 @@ pub struct WgcRecordingConfig {
     pub output_size: Option<(u32, u32)>,
 }
 
+#[cfg(any(windows, test))]
+struct StopTimings {
+    capture_ms: u128,
+    writer_wait_ms: u128,
+    encoder_wait_ms: u128,
+    stderr_wait_ms: u128,
+}
+
+#[cfg(any(windows, test))]
+fn run_recording_writer<W: Write>(
+    sink: W,
+    even_w: u32,
+    even_h: u32,
+    frame_rx: FrameReceiver,
+    free_tx: SyncSender<Vec<u8>>,
+) -> (Vec<f64>, Vec<Vec<u8>>) {
+    let buffered = BufWriter::with_capacity(256 * 1024, sink);
+    let Ok(mut mkv) = MatroskaRawBgraWriter::new(buffered, even_w, even_h) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut drawn_at = Vec::with_capacity(512);
+    let mut signatures = Vec::with_capacity(512);
+    while let Ok((captured_ms, buf)) = frame_rx.recv() {
+        if mkv.write_frame(captured_ms, &buf).is_err() {
+            let _ = free_tx.try_send(buf);
+            break;
+        }
+        let sig = compute_bgra_signature_32x32(&buf, even_w, even_h);
+        drawn_at.push(captured_ms);
+        signatures.push(sig);
+        let _ = free_tx.try_send(buf);
+    }
+    let _ = mkv.flush();
+    // `mkv` (and FFmpeg's stdin) drops here, signaling clean EOF to FFmpeg.
+    (drawn_at, signatures)
+}
+
+#[cfg(any(windows, test))]
+fn finish_recording_workers<TStop, TEnc>(
+    gate: &Mutex<WgcGateState>,
+    drain_start: Instant,
+    stop_capture: impl FnOnce() -> TStop,
+    writer_handle: std::thread::JoinHandle<(Vec<f64>, Vec<Vec<u8>>)>,
+    wait_encoder: impl FnOnce() -> TEnc,
+    wait_stderr: impl FnOnce() -> String,
+) -> (TStop, (Vec<f64>, Vec<Vec<u8>>), TEnc, String, StopTimings) {
+    let stop_res = stop_capture();
+    let capture_done = Instant::now();
+    // No more screen reads. The player may restore its controls while queued frames drain.
+    if let Ok(mut state) = gate.lock() {
+        if let Some(tx) = state.capture_stopped.take() {
+            let _ = tx.send(drain_start);
+        }
+    }
+    let writer_out = writer_handle.join().unwrap_or_default();
+    let writer_done = Instant::now();
+    let wait_res = wait_encoder();
+    let encoder_done = Instant::now();
+    let stderr_text = wait_stderr();
+    let timings = StopTimings {
+        capture_ms: (capture_done - drain_start).as_millis(),
+        writer_wait_ms: (writer_done - capture_done).as_millis(),
+        encoder_wait_ms: (encoder_done - writer_done).as_millis(),
+        stderr_wait_ms: encoder_done.elapsed().as_millis(),
+    };
+    (stop_res, writer_out, wait_res, stderr_text, timings)
+}
+
 /// Runs a Windows Graphics Capture session on `device_name`:
 /// 1. Starts WGC immediately (signaling `capture_ready` on startup) so `wait_for_steady_frames`
 ///    observes real capture CPU/GPU load (matching `recording.ts:384-434`).
@@ -1133,27 +1201,8 @@ pub fn run_wgc_recording(
 
     let writer_handle = match std::thread::Builder::new()
         .name("shiori-wgc-writer".to_string())
-        .spawn(move || -> (Vec<f64>, Vec<Vec<u8>>) {
-            let buffered = BufWriter::with_capacity(256 * 1024, stdin);
-            let Ok(mut mkv) = MatroskaRawBgraWriter::new(buffered, even_w, even_h) else {
-                return (Vec::new(), Vec::new());
-            };
-            let mut drawn_at = Vec::with_capacity(512);
-            let mut signatures = Vec::with_capacity(512);
-            while let Ok((captured_ms, buf)) = frame_rx.recv() {
-                if mkv.write_frame(captured_ms, &buf).is_err() {
-                    let _ = free_tx.try_send(buf);
-                    break;
-                }
-                let sig = compute_bgra_signature_32x32(&buf, even_w, even_h);
-                drawn_at.push(captured_ms);
-                signatures.push(sig);
-                let _ = free_tx.try_send(buf);
-            }
-            let _ = mkv.flush();
-            // `mkv` (and FFmpeg's stdin) drops here, signaling clean EOF to FFmpeg.
-            (drawn_at, signatures)
-        }) {
+        .spawn(move || run_recording_writer(stdin, even_w, even_h, frame_rx, free_tx))
+    {
         Ok(h) => h,
         Err(e) => {
             stop_flag.store(true, Ordering::SeqCst);
@@ -1202,25 +1251,18 @@ pub fn run_wgc_recording(
         .map(|d| d.as_secs_f64() * 1000.).unwrap_or_default();
     // Drop any unclaimed sender so the writer thread sees EOF even if zero frames arrived.
     let _ = frame_tx_slot.lock().map(|mut g| g.take());
-    let stop_res = control.stop();
-    let capture_done = Instant::now();
-    // No more screen reads. The player may restore its controls while queued frames drain.
-    if let Ok(mut state) = gate.lock() {
-        if let Some(tx) = state.capture_stopped.take() {
-            let _ = tx.send(drain_start);
-        }
-    }
-    let (drawn_at, signatures) = writer_handle.join().unwrap_or_default();
-    let writer_done = Instant::now();
-    let wait_res = wait_ffmpeg_child(child);
-    let encoder_done = Instant::now();
-    let stderr_text = stderr_tail
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let (stop_res, (drawn_at, signatures), wait_res, stderr_text, timings) =
+        finish_recording_workers(
+            &gate,
+            drain_start,
+            || control.stop(),
+            writer_handle,
+            || wait_ffmpeg_child(child),
+            || stderr_tail.and_then(|h| h.join().ok()).unwrap_or_default(),
+        );
     log_info(&format!(
         "[wgc] stop: capture_ms={} writer_wait_ms={} encoder_wait_ms={} stderr_wait_ms={}",
-        (capture_done - drain_start).as_millis(), (writer_done - capture_done).as_millis(),
-        (encoder_done - writer_done).as_millis(), encoder_done.elapsed().as_millis(),
+        timings.capture_ms, timings.writer_wait_ms, timings.encoder_wait_ms, timings.stderr_wait_ms,
     ));
     if drawn_at.is_empty() {
         // Short/empty recordings emit zero frames; return empty `drawn_at` so caller shows the
@@ -1748,6 +1790,268 @@ mod tests {
         }
         assert_eq!(tx.allocated, INITIAL_POOL_BUFFERS);
         assert_eq!(drops.load(Ordering::Relaxed), 0);
+    }
+
+    struct StallControl {
+        state: Mutex<StallState>,
+        cv: std::sync::Condvar,
+    }
+
+    struct StallState {
+        bytes_written: usize,
+        block_after_bytes: usize,
+        blocked: bool,
+        released: bool,
+        eof_reached: bool,
+    }
+
+    impl StallControl {
+        fn new(block_after_bytes: usize) -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new(StallState {
+                    bytes_written: 0,
+                    block_after_bytes,
+                    blocked: false,
+                    released: false,
+                    eof_reached: false,
+                }),
+                cv: std::sync::Condvar::new(),
+            })
+        }
+
+        fn wait_until_blocked(&self, timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            let mut g = self.state.lock().unwrap();
+            while !g.blocked {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                let (next, res) = self.cv.wait_timeout(g, deadline - now).unwrap();
+                g = next;
+                if res.timed_out() {
+                    return g.blocked;
+                }
+            }
+            true
+        }
+
+        fn release(&self) {
+            let mut g = self.state.lock().unwrap();
+            g.released = true;
+            self.cv.notify_all();
+        }
+
+        fn is_eof(&self) -> bool {
+            self.state.lock().unwrap().eof_reached
+        }
+    }
+
+    struct BlockingPipeSink {
+        ctrl: Arc<StallControl>,
+    }
+
+    impl Write for BlockingPipeSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut g = self.ctrl.state.lock().unwrap();
+            if !g.released && g.bytes_written >= g.block_after_bytes {
+                g.blocked = true;
+                self.ctrl.cv.notify_all();
+                while !g.released {
+                    g = self.ctrl.cv.wait(g).unwrap();
+                }
+            }
+            g.bytes_written += buf.len();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Drop for BlockingPipeSink {
+        fn drop(&mut self) {
+            let mut g = self.ctrl.state.lock().unwrap();
+            g.eof_reached = true;
+            self.ctrl.cv.notify_all();
+        }
+    }
+
+    #[test]
+    fn stalled_writer_drops_tail_frames_after_queue_fills() {
+        // 320x256 BGRA = 327,680 bytes (> 256 KiB BufWriter), so every frame hits the pipe sink.
+        const W: u32 = 320;
+        const H: u32 = 256;
+        const FRAME_BYTES: usize = (W as usize) * (H as usize) * 4;
+        const PASSED_BEFORE_STALL: usize = 6;
+        const TAIL_AFTER_FULL: usize = 30;
+        const STEP_MS: f64 = 40.0;
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (mut tx, rx, free_tx) = frame_channel(FRAME_BYTES, drops.clone());
+        let ctrl = StallControl::new(PASSED_BEFORE_STALL * FRAME_BYTES);
+        let sink = BlockingPipeSink { ctrl: ctrl.clone() };
+
+        let writer_handle =
+            std::thread::spawn(move || run_recording_writer(sink, W, H, rx, free_tx));
+
+        let mut next_idx = 0usize;
+        let fill_frame = |dst: &mut Vec<u8>, idx: usize| {
+            dst.resize(FRAME_BYTES, (idx & 0xff) as u8);
+            true
+        };
+        for _ in 0..=PASSED_BEFORE_STALL {
+            assert_eq!(
+                tx.capture((next_idx as f64) * STEP_MS, |dst| fill_frame(dst, next_idx)),
+                Ok(true)
+            );
+            next_idx += 1;
+        }
+        assert!(
+            ctrl.wait_until_blocked(Duration::from_secs(2)),
+            "writer did not block on simulated full pipe"
+        );
+        // Fill remaining FIFO slots until the first tail frame is rejected on full queue.
+        let mut queued_while_stalled = 0usize;
+        while tx
+            .capture((next_idx as f64) * STEP_MS, |dst| fill_frame(dst, next_idx))
+            .unwrap()
+        {
+            queued_while_stalled += 1;
+            next_idx += 1;
+            assert!(queued_while_stalled <= FRAME_QUEUE_CAPACITY + 2);
+        }
+        let first_dropped_idx = next_idx;
+        next_idx += 1;
+        for _ in 1..TAIL_AFTER_FULL {
+            assert_eq!(
+                tx.capture((next_idx as f64) * STEP_MS, |_| {
+                    panic!("readback must be skipped while queue is full")
+                }),
+                Ok(false)
+            );
+            next_idx += 1;
+        }
+
+        // Stop capture, then release the stalled pipe so queued frames drain.
+        drop(tx);
+        ctrl.release();
+        let (drawn_at, signatures) = writer_handle.join().unwrap();
+
+        assert!(ctrl.is_eof());
+        assert_eq!(drops.load(Ordering::Relaxed), TAIL_AFTER_FULL);
+        assert_eq!(drawn_at.len(), first_dropped_idx);
+        assert_eq!(signatures.len(), first_dropped_idx);
+        assert!(first_dropped_idx >= PASSED_BEFORE_STALL + FRAME_QUEUE_CAPACITY);
+        // Only frames captured BEFORE the queue filled remain; the entire tail was discarded.
+        assert_eq!(drawn_at.first().copied(), Some(0.0));
+        assert_eq!(
+            drawn_at.last().copied(),
+            Some(((first_dropped_idx - 1) as f64) * STEP_MS)
+        );
+        assert!(
+            *drawn_at.last().unwrap() < (first_dropped_idx as f64) * STEP_MS,
+            "tail frames after queue saturation must be absent"
+        );
+    }
+
+    #[test]
+    fn stop_blocks_in_writer_before_encoder_wait_while_capture_stop_fires_early() {
+        const W: u32 = 320;
+        const H: u32 = 256;
+        const FRAME_BYTES: usize = (W as usize) * (H as usize) * 4;
+        const STALL_MS: u64 = 160;
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (mut tx, rx, free_tx) = frame_channel(FRAME_BYTES, drops);
+        // Block on the very first pipe write (after header + first frame fill BufWriter).
+        let ctrl = StallControl::new(0);
+        let sink = BlockingPipeSink { ctrl: ctrl.clone() };
+        let writer_handle =
+            std::thread::spawn(move || run_recording_writer(sink, W, H, rx, free_tx));
+
+        for i in 0..4usize {
+            assert_eq!(
+                tx.capture((i as f64) * 40.0, |dst| {
+                    dst.resize(FRAME_BYTES, i as u8);
+                    true
+                }),
+                Ok(true)
+            );
+        }
+        assert!(
+            ctrl.wait_until_blocked(Duration::from_secs(2)),
+            "writer did not block on first pipe write"
+        );
+
+        let (cap_tx, mut cap_rx) = tokio::sync::oneshot::channel::<Instant>();
+        let gate = Arc::new(Mutex::new(WgcGateState {
+            armed: true,
+            clean_after_ms: None,
+            clean_deadline_ms: None,
+            capture_stopped: Some(cap_tx),
+        }));
+        let encoder_wait_started = Arc::new(AtomicBool::new(false));
+        let enc_flag = encoder_wait_started.clone();
+        let ctrl_for_enc = ctrl.clone();
+        let gate_c = gate.clone();
+
+        // Simulate `run_wgc_recording` stop sequence: drop sender inside `stop_capture`,
+        // emit `capture_stopped`, join writer, and only then wait for the encoder.
+        let finish_handle = std::thread::spawn(move || {
+            let drain_start = Instant::now();
+            finish_recording_workers(
+                &gate_c,
+                drain_start,
+                move || {
+                    drop(tx);
+                    Ok::<(), String>(())
+                },
+                writer_handle,
+                move || {
+                    // Encoder wait must only begin after `writer` finished and closed stdin (EOF).
+                    assert!(ctrl_for_enc.is_eof());
+                    enc_flag.store(true, Ordering::SeqCst);
+                    Ok::<(), String>(())
+                },
+                || String::new(),
+            )
+        });
+
+        // 1. Capture stop signal (UI control restore) arrives promptly despite the stalled writer.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut restored = false;
+        while Instant::now() < deadline {
+            if cap_rx.try_recv().is_ok() {
+                restored = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(restored, "capture_stopped should fire before writer drains");
+
+        // 2. While the pipe remains stalled, stop stays inside `writer_handle.join()`:
+        //    EOF is never sent and `wait_encoder` (30s timeout) does not even start.
+        std::thread::sleep(Duration::from_millis(STALL_MS));
+        assert!(!finish_handle.is_finished());
+        assert!(!ctrl.is_eof());
+        assert!(!encoder_wait_started.load(Ordering::SeqCst));
+
+        // 3. Releasing the pipe unblocks writer drain, sends EOF, and completes encoder wait.
+        ctrl.release();
+        let (stop_res, (drawn_at, _), wait_res, _, timings) = finish_handle.join().unwrap();
+        assert!(stop_res.is_ok());
+        assert!(wait_res.is_ok());
+        assert!(encoder_wait_started.load(Ordering::SeqCst));
+        assert_eq!(drawn_at.len(), 4);
+        assert!(
+            timings.writer_wait_ms >= (STALL_MS as u128).saturating_sub(25),
+            "expected stall time in writer_wait_ms, got capture={} writer={} encoder={}",
+            timings.capture_ms,
+            timings.writer_wait_ms,
+            timings.encoder_wait_ms
+        );
     }
 
     #[test]
