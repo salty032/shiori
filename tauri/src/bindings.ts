@@ -170,6 +170,7 @@ export type ChooseCaptureRootResult_Serialize = {
 export type ClipFrames = ClipFrames_Serialize | ClipFrames_Deserialize;
 
 export type ClipFrames_Deserialize = {
+	filePtsRange?: [number, number] | null,
 	rowKey?: string | null,
 	pts: number[],
 	dur: number[],
@@ -181,6 +182,7 @@ export type ClipFrames_Deserialize = {
 };
 
 export type ClipFrames_Serialize = {
+	filePtsRange?: [number, number],
 	rowKey?: string,
 	pts: number[],
 	dur: number[],

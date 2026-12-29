@@ -1498,6 +1498,7 @@ impl ShioriDb {
         }
 
         let empty = ClipFrames {
+            file_pts_range: None,
             row_key: None,
             pts: Vec::new(),
             dur: Vec::new(),

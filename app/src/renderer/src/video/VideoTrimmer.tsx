@@ -148,26 +148,26 @@ export default function VideoTrimmer({ image, onClose, onTrimmed }: Props) {
         if (pts.length === 0) {
           setPtsError(true)
         } else {
-          // タイムラインの全長を「最後のフレーム + 1 コマ」に詰める。
-          // コンテナの尺（video.duration）は録画停止までのラグを含んでおり、最後のフレーム
-          // より後ろに映像の無い区間が残る。それをタイムラインに含めると、OUT を末尾まで
-          // 動かしても right 端に届かず、掴めない余白がぶら下がって見える。
-          const nextDur = pts[pts.length - 1] + 1 / fps
+          // 一時停止中は素材のコマが増えない。録画ファイルに残っている両端を
+          // 表の範囲へ切り詰めない。FFmpeg の終了は排他的なので末尾の実測 PTS も含める。
+          const first = frames.filePtsRange?.[0] ?? pts[0]
+          const last = frames.filePtsRange?.[1] ?? pts[pts.length - 1]
+          const nextDur = Math.max(pts[pts.length - 1] + 1 / fps, last + 0.001)
           hasTableRef.current = true
-          setInSec(pts[0])
+          setInSec(first)
           setOutSec(pts[pts.length - 1])
           setInRow(0)
           setOutRow(pts.length - 1)
           setDur(nextDur)
-          // 開いた直後の絵と先頭コマ（IN 初期値）を揃える。保留中のコマ送りがあるときは
+          // 開いた直後は録画の先頭を表示する。保留中のコマ送りがあるときは
           // 直後の effect で 0 行目を起点に動かすため、ここでは位置だけ 0 行目に合わせる。
           const v = videoRef.current
           if (pendingStepsRef.current === 0 && playRowRef.current < 0) {
             playRowRef.current = 0
-            displayedSecRef.current = pts[0]
-            updatePosRef.current(pts[0], nextDur)
+            displayedSecRef.current = first
+            updatePosRef.current(first, nextDur)
             if (v && v.paused && !draggingRef.current) {
-              const target = frameSeekSec({ pts, dur: frameDur }, 0, 1 / fps, nextDur)
+              const target = first < pts[0] ? first : frameSeekSec({ pts, dur: frameDur }, 0, 1 / fps, nextDur)
               if (Math.abs(v.currentTime - target) > FRAME_EPS) {
                 selfSeekRef.current = true
                 seekSeqRef.current += 1
@@ -315,7 +315,7 @@ export default function VideoTrimmer({ image, onClose, onTrimmed }: Props) {
     }
   }
 
-  // 表が無いフォールバック時に、指定時刻へ絵と再生ヘッドを揃える。
+  // 素材の行がない位置では、録画時刻へ絵と再生ヘッドを揃える。
   function restOnSec(v: HTMLVideoElement | null, sec: number): void {
     const clamped = Math.max(0, Math.min(dur > 0 ? dur : sec, sec))
     displayedSecRef.current = clamped
@@ -389,6 +389,13 @@ export default function VideoTrimmer({ image, onClose, onTrimmed }: Props) {
     updatePos(framePts[idx])
   }
 
+  function outsideSourceRows(sec: number): boolean {
+    if (!clipFrames?.filePtsRange || !hasTable) return false
+    return sec < framePts[0] - FRAME_EPS ||
+      (clipFrames.filePtsRange[1] > framePts[framePts.length - 1] + step &&
+        sec >= framePts[framePts.length - 1] + step)
+  }
+
   // 再生中はコマ表に使わない絵も流れる。止めたときは IN/OUT の選択と同じ行を映す。
   // コマ送りやマーカー移動が先にシークを始めた場合は、その行を優先する。
   function handlePause(): void {
@@ -399,14 +406,26 @@ export default function VideoTrimmer({ image, onClose, onTrimmed }: Props) {
     }
     const v = videoRef.current
     if (!v || !v.paused || v.seeking || v.ended || !hasTable || draggingRef.current) return
-    restOnRow(v, stoppedRow(v))
+    if (outsideSourceRows(v.currentTime)) restOnSec(v, v.currentTime)
+    else restOnRow(v, stoppedRow(v))
   }
 
   // 開始・終了を 1 コマずつ動かす。**抜けでは止まらない**（切れる場所は絵のある行だけ。frameStep.ts）。
   // 開始は終了より 1 行前まで、終了は開始より 1 行後ろまで。
   function stepIn(dir: number): void {
     if (hasTable) {
-      const targetIdx = stepFramePos({ idx: inIdx, gap: 0 }, dir, framePts.length, { hi: outIdx - 1 }).idx
+      // 先頭の停止区間を外した後も、逆の操作で録画の先頭まで戻せるようにする。
+      if (dir < 0 && inIdx === 0 && defaultInSec < framePts[0]) {
+        if (videoRef.current) pauseWithoutSnap(videoRef.current)
+        setPlaying(false)
+        playRowRef.current = 0
+        restOnSec(videoRef.current, defaultInSec)
+        setInSec(defaultInSec)
+        setInRow(0)
+        return
+      }
+      const idx = inSec < framePts[0] ? -1 : inIdx
+      const targetIdx = stepFramePos({ idx, gap: 0 }, dir, framePts.length, { hi: outIdx - 1 }).idx
       showRow(targetIdx)
       setInSec(framePts[targetIdx])
       setInRow(targetIdx)
@@ -495,9 +514,9 @@ export default function VideoTrimmer({ image, onClose, onTrimmed }: Props) {
     }
   }
 
-  // IN/OUT がデフォルト（フレームテーブル先頭/末尾、テーブルなしなら 0/dur）から変わっているか。
+  // IN/OUT が録画全体の初期範囲から変わっているか。
   // 変わっている状態で Esc/✕ を押すと確認ダイアログを挟む（下の requestClose 参照）。
-  const defaultInSec = hasTable ? framePts[0] : 0
+  const defaultInSec = clipFrames?.filePtsRange?.[0] ?? framePts[0] ?? 0
   const defaultOutSec = hasTable ? framePts[framePts.length - 1] : dur
   // 行も見る。撮り逃しの並びの中で動かしただけだと時刻は変わらない。
   const boundaryChanged = Math.abs(inSec - defaultInSec) > FRAME_EPS || Math.abs(outSec - defaultOutSec) > FRAME_EPS
@@ -523,7 +542,9 @@ export default function VideoTrimmer({ image, onClose, onTrimmed }: Props) {
       return
     }
     if (hasTable) {
-      const curIdx = v.paused ? rowAt(playRowRef.current, displayedSecRef.current) : stoppedRow(v)
+      const sec = v.paused ? displayedSecRef.current : v.currentTime
+      const curIdx = outsideSourceRows(sec) ? (sec < framePts[0] ? -1 : framePts.length)
+        : v.paused ? rowAt(playRowRef.current, displayedSecRef.current) : stoppedRow(v)
       showRow(stepFramePos({ idx: curIdx, gap: 0 }, dir, framePts.length, {}).idx)
     } else {
       pauseWithoutSnap(v)
@@ -638,8 +659,9 @@ export default function VideoTrimmer({ image, onClose, onTrimmed }: Props) {
     if (!timelineRef.current || dur === 0) return
     const rect = timelineRef.current.getBoundingClientRect()
     const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
-    const sec = snapToPts(ratio * dur)
-    if (hasTable) {
+    const raw = ratio * dur
+    const sec = outsideSourceRows(raw) ? raw : snapToPts(raw)
+    if (hasTable && !outsideSourceRows(raw)) {
       showRow(findFrameIdx(framePts, sec))
     } else {
       if (videoRef.current) {
@@ -695,12 +717,13 @@ export default function VideoTrimmer({ image, onClose, onTrimmed }: Props) {
         : -1
       if (hasTable) { dragRow = idx; playRowRef.current = idx }
       if (kind === 'in') {
-        const sec = hasTable ? framePts[idx] : Math.max(0, Math.min(raw, curOutSec - step))
+        const beforeTable = hasTable && raw < framePts[0]
+        const sec = beforeTable ? defaultInSec : hasTable ? framePts[idx] : Math.max(0, Math.min(raw, curOutSec - step))
         dragInSecRef.current = sec
         updateInUI(sec)
         moveTo(sec)
         if (videoRef.current) {
-          videoRef.current.currentTime = hasTable ? seekSecOf(idx) : Math.max(0, Math.min(dur, sec))
+          videoRef.current.currentTime = hasTable && !beforeTable ? seekSecOf(idx) : Math.max(0, Math.min(dur, sec))
         }
       } else {
         const sec = hasTable ? framePts[idx] : Math.max(curInSec + step, Math.min(raw, dur))
@@ -790,6 +813,7 @@ export default function VideoTrimmer({ image, onClose, onTrimmed }: Props) {
               const v = e.currentTarget
               if (!hasTable || initialSnappedRef.current || !v.paused || draggingRef.current) return
               initialSnappedRef.current = true
+              if (displayedSecRef.current < framePts[0]) return
               restOnRow(v, playRowRef.current >= 0 ? playRowRef.current : 0)
             }}
             onTimeUpdate={(e) => {
@@ -799,7 +823,9 @@ export default function VideoTrimmer({ image, onClose, onTrimmed }: Props) {
               // 置いた白い線がすぐ真ん中へ動き、IN/OUT の線と半コマずれて見えていた。
               const v = e.currentTarget
               if (v.seeking || draggingRef.current) return
-              if (hasTable) {
+              if (outsideSourceRows(v.currentTime)) {
+                updatePos(v.currentTime)
+              } else if (hasTable) {
                 const idx = v.paused && playRowRef.current >= 0 ? playRowRef.current : findFrameIdx(framePts, v.currentTime)
                 updatePos(framePts[idx])
               } else {

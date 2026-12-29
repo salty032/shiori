@@ -341,6 +341,40 @@ describe('VideoTrimmer コマ精度と停止時の絵・IN/OUT 一致', () => {
     expect(playheadTimeText(ui.container)).toBe(`${fmt(expectedIn)} / ${fmt(1.0)}`)
   })
 
+  it('冒頭が停止中なら先頭から開き、OUT だけ動かしても冒頭の停止時間を残す', async () => {
+    const pts = [6.415, 6.457, 6.499, 6.541]
+    const { ui, harness, trimVideo } = await mountTrimmer({
+      filePtsRange: [0, 6.541], pts, dur: pts.map(() => f(1)), sourceBased: true, quality: pts.map(() => 0)
+    }, { duration: 6.58 })
+    fireEvent.loadedData(harness.video)
+    expect(harness.video.currentTime).toBe(0)
+    fireEvent.timeUpdate(harness.video)
+    expect(playheadTimeText(ui.container)).toMatch(/^0:00\.00/)
+    fireEvent.click(ui.getAllByText('+1f')[0])
+    expect(boundaryTimeText(ui.container, 'IN')).toBe(fmt(pts[0]))
+    fireEvent.click(ui.getAllByText('−1f')[0])
+    expect(boundaryTimeText(ui.container, 'IN')).toBe(fmt(0))
+    expect(harness.video.currentTime).toBe(0)
+    // 停止区間から一歩進むと最初の実測行に着く。
+    fireEvent.keyDown(document, { key: '.', code: 'Period' })
+    expect(harness.video.currentTime).toBeCloseTo(pts[0] + f(1) / 2, 5)
+    fireEvent.keyDown(document, { key: '.', code: 'Period' })
+    fireEvent.keyDown(document, { key: 'o' })
+    await act(async () => { fireEvent.click(ui.getByText('trim.save')) })
+    expect(trimVideo).toHaveBeenCalledWith(1, 0, pts[2], false, false)
+  })
+
+  it('IN だけ動かしても末尾の停止を保持する録画フレームを含めて保存する', async () => {
+    const pts = [0, 0.042, 6.983]
+    const { ui, trimVideo } = await mountTrimmer({
+      filePtsRange: [0, 10], pts, dur: [0.042, 0.042, 3.017], sourceBased: true, quality: [0, 0, 0]
+    }, { duration: 10 })
+    fireEvent.keyDown(document, { key: '.', code: 'Period' })
+    fireEvent.keyDown(document, { key: 'i' })
+    await act(async () => { fireEvent.click(ui.getByText('trim.save')) })
+    expect(trimVideo).toHaveBeenCalledWith(1, pts[1], 10.001, false, false)
+  })
+
   it('保存は IN の頭から OUT を含む範囲。音声を外してもプレビューは消音しない', async () => {
     const pts = Array.from({ length: 10 }, (_, i) => f(i))
     const { ui, harness, trimVideo } = await mountTrimmer({

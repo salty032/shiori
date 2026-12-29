@@ -94,6 +94,8 @@ export interface TrimProgress {
 }
 
 export interface ClipFrames {
+  /** 録画ファイルの先頭・末尾フレームの開始秒。停止区間は素材のコマ表からはみ出すことがある。 */
+  filePtsRange?: [number, number]
   /** Tauri で、入力時と保存時の素材コマの並びが同じか確かめる。 */
   rowKey?: string
   /** 1 コマずつの時刻（秒・非減少）。撮り逃したコマは直前と同じ値になる */

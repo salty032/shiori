@@ -39,6 +39,8 @@ You can cut out just the part of a clip you need and save it as a new clip. **Th
 2. Step through with `,` / `.`, press `I` (**Set start**) where you want it to begin and `O` (**Set end**) where you want it to end.
 3. Press **Save as new clip**. The clip includes the frame you selected as the end.
 
+The initial selection includes any pauses at the start or end of the recording. If you change only the start, the saved clip keeps the pause at the end.
+
 The editor and viewer share volume and mute settings. Use the speaker at the left of the timeline to remove audio from the saved clip only.
 
 When paused, click a warning on the video for details. Check the viewer for individual missed frames and gaps.

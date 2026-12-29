@@ -1005,6 +1005,7 @@ pub fn build_clip_frames(pts: &[f64], table: Option<&[StoredFrame]>) -> ClipFram
 
     if usable.is_empty() {
         return ClipFrames {
+            file_pts_range: None,
             row_key: None,
             pts: pts.iter().copied().map(FiniteF64::from).collect(),
             dur: (0..pts.len())
@@ -1040,6 +1041,9 @@ pub fn build_clip_frames(pts: &[f64], table: Option<&[StoredFrame]>) -> ClipFram
     let gaps = find_clip_gaps(&usable);
 
     ClipFrames {
+        // The first and last recorded pictures can lie outside the source
+        // table (a pause at either end). Never add synthetic source rows.
+        file_pts_range: Some([FiniteF64::from(pts[0]), FiniteF64::from(pts[pts.len() - 1])]),
         row_key: None,
         pts: out_pts,
         dur: out_dur,
@@ -1053,6 +1057,15 @@ pub fn build_clip_frames(pts: &[f64], table: Option<&[StoredFrame]>) -> ClipFram
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorded_edges_survive_when_the_source_table_only_covers_playback() {
+        let pts = [0., 6.415, 6.457, 10.];
+        let table = decode_frames("[[1,1,1,0,0,1,-1],[1.042,2,1,0,0,2,-1]]").unwrap();
+        let clip = build_clip_frames(&pts, Some(&table));
+        assert_eq!(clip.pts.len(), 2);
+        assert_eq!(clip.file_pts_range.unwrap().map(|v| v.0), [0., 10.]);
+    }
 
     #[test]
     fn rewind_does_not_change_source_period() {
