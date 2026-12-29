@@ -4,7 +4,22 @@ import os from 'node:os'
 import path from 'node:path'
 import { createRequire } from 'node:module'
 
-const { generate } = createRequire(import.meta.url)('./frame-test.cjs')
+const { generate, savedPositions } = createRequire(import.meta.url)('./frame-test.cjs')
+
+it('保存済みの表で同じ絵の中の1コマ違いと、未取得・範囲外を分ける', () => {
+  const bands = [1, 2, 3].map(number => ({ number, hold: 0, fpsCode: 1 }))
+  const table = [0, 0, 2, 3].map((frameIndex, i) =>
+    ({ mediaTime: i * 1001 / 24000, frameIndex, captured: i !== 2 }))
+  const result = savedPositions(table, bands)
+  expect(result).toMatchObject({ correct: 1, wrong: 1, missing: 1, outside: 1 })
+  expect(result.rows[1]).toMatchObject({ expected: 2, actual: 1, status: 'wrong' })
+  expect(result.unselected.map(b => b.number)).toEqual([2, 3])
+  const repeated = savedPositions([table[0]], [bands[0], ...bands, bands[0]])
+  expect(repeated.unselected.map(b => b.number)).toEqual([2, 3, 1])
+  for (const bad of [[], [null], [...bands, null], [...bands, { ...bands[0], fpsCode: 2 }]]) {
+    expect(() => savedPositions(table, bad)).toThrow('採点不能')
+  }
+})
 
 it('試験動画を再生成しても実測データを残し、検証に失敗した動画を配らない', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shiori-frame-test-'))

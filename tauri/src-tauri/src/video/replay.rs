@@ -1346,6 +1346,8 @@ impl ReplayManager {
 
         let save_ms = epoch_ms();
         let (tc_opt, _, _, _, _) = bridge.snapshot_target();
+        #[cfg(debug_assertions)]
+        let mut test_display = String::new();
         let (snap_opt, audio_ring_opt, encoder, pauses) = {
             let Ok(g) = self.active.lock() else {
                 return;
@@ -1358,8 +1360,12 @@ impl ReplayManager {
                     })
             }) {
                 Some(sess) => (
-                    sess.video_ring
-                        .snapshot_last(replay_seconds, sess.pause_window(save_ms, replay_seconds)),
+                    {
+                        #[cfg(debug_assertions)]
+                        { test_display.clone_from(&sess.key.dev_name); }
+                        sess.video_ring
+                            .snapshot_last(replay_seconds, sess.pause_window(save_ms, replay_seconds))
+                    },
                     Some(sess.audio_ring.clone()),
                     sess.key.encoder,
                     sess.pauses.clone(),
@@ -1514,6 +1520,13 @@ impl ReplayManager {
                 snap.width as i32, snap.height as i32, Some(duration_sec), source_fps,
                 thumb_str.as_deref(), matched.as_deref()))?;
 
+            #[cfg(debug_assertions)]
+            if std::env::var("SHIORI_POSITION_TEST").as_deref() == Ok("1") {
+                let env = crate::win32::recording_env::snapshot(
+                    &test_display, snap.width, snap.height, encoder.name(),
+                );
+                log_info(&format!("[frame-env] image {id} replay {env}"));
+            }
             let (table, initial_missed) = if let Some(table) = matched {
                 let counts = count_frame_table(&table);
                 (table, counts.uncaptured)

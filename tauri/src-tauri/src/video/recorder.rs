@@ -1120,6 +1120,13 @@ impl VideoRecorder {
                 pending.commit(&registration_app, lang, &db_save, thumb_str.as_deref(), journal)
             })?;
 
+            #[cfg(debug_assertions)]
+            if std::env::var("SHIORI_POSITION_TEST").as_deref() == Ok("1") {
+                let env = crate::win32::recording_env::snapshot(
+                    &display.device_name, wgc.width, wgc.height, encoder.name(),
+                );
+                log_info(&format!("[frame-env] image {id} manual {env}"));
+            }
             log_info(&format!(
                 "[clip] save {id}: feed_audio_ms={} prepare_ms={} mux_ms={} thumb_ms={} db_ms={}",
                 (audio_done - save_start).as_millis(), (mux_start - audio_done).as_millis(),

@@ -3,6 +3,7 @@
 //   make [秒数=30]    各コマに答えを焼き込んだテスト動画を frame-test/ に作る
 //   serve [port=8790] frame-test/ を http://localhost で配る（dev.bat が起動時に立ち上げる）
 //   positions [port=8791] 同じ絵が続く区間にも採点用のコマ番号を追加し、専用ページを配る
+//   saved <id> --db <path>  positions 素材の保存済みコマ表と録画下端の番号を比較する
 //   score [クリップ id ...] [--prod | --db パス] [--hours N] [--rematch] [--no-thumbs]
 //                     録画したテスト動画を、焼き込んだ答えで採点する
 //   diag <dir|file.json> [...]
@@ -822,12 +823,65 @@ function diag(argv) {
   }
 }
 
-module.exports = { generate }
+// Unlike score, compare individual positions even inside a held drawing.
+// A row reusing another picture is not evidence that the position was captured.
+function savedPositions(table, bands) {
+  const code = bands[0]?.fpsCode
+  if (![1, 2].includes(code) || bands.some(b =>
+    !b || b.fpsCode !== code || b.hold !== 0 || b.number < 1)) {
+    throw new Error('採点不能：録画全体で positions の下の帯を読み取れません')
+  }
+  const { num, den, label } = FPS_CODES[code]
+  const counts = { correct: 0, wrong: 0, missing: 0, outside: 0 }
+  const rows = table.map(({ mediaTime, frameIndex, captured, afterSeek }, i) => {
+    const expected = Math.round(mediaTime * num / den) + 1
+    const actual = bands[frameIndex]?.number ?? null
+    const status = actual === null ? 'outside' : !captured ? 'missing' : actual === expected ? 'correct' : 'wrong'
+    counts[status]++
+    return { row: i + 1, mediaTime, frameIndex, afterSeek: !!afterSeek, expected, actual, status }
+  })
+  // Count each consecutive run once, including a repeated visit after a seek.
+  const used = new Set(table.filter(f => f.captured).map(f => f.frameIndex))
+  const unselected = []
+  for (let i = 0; i < bands.length;) {
+    const first = i
+    let selected = false
+    while (i < bands.length && bands[i].number === bands[first].number) {
+      if (used.has(i)) selected = true
+      i++
+    }
+    if (!selected) unselected.push({ frameIndex: first, number: bands[first].number })
+  }
+  return { fps: label, pictures: bands.length, ...counts, unselected, rows }
+}
+
+async function saved([id, flag, dbPath, ...extra]) {
+  if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id)) || flag !== '--db' || !dbPath || extra.length) {
+    throw new Error('saved <id> --db <path>')
+  }
+  loadAppModules()
+  const Database = require('better-sqlite3')
+  const { decodeFrames } = require('../src/main/db/db-video-frames.ts')
+  const db = new Database(dbPath, { readonly: true, fileMustExist: true })
+  let clip
+  try {
+    clip = db.prepare(`SELECT i.filepath, v.data FROM images i JOIN video_frames v ON v.image_id = i.id
+      WHERE i.media_type = 'video' AND i.id = ?`).get(Number(id))
+  } finally {
+    db.close()
+  }
+  const table = clip && decodeFrames(clip.data)
+  if (!table?.length) throw new Error('採点不能：保存済みのコマ表がありません')
+  const result = savedPositions(table, await readBands(ffmpeg, clip.filepath, true))
+  console.log(JSON.stringify({ id: Number(id), ...result }))
+}
+
+module.exports = { generate, savedPositions }
 if (require.main !== module) return
-const COMMANDS = { make, serve, positions, score, diag }
+const COMMANDS = { make, serve, positions, saved, score, diag }
 const [command, ...rest] = process.argv.slice(2)
 if (!COMMANDS[command]) {
-  console.error('Usage: node scripts/frame-test.cjs <make|serve|positions|score|diag> [...]')
+  console.error('Usage: node scripts/frame-test.cjs <make|serve|positions|saved|score|diag> [...]')
   process.exit(1)
 }
 Promise.resolve(COMMANDS[command](rest)).catch((err) => { console.error(err); process.exit(1) })
