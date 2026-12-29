@@ -76,6 +76,9 @@ pub fn run_shutdown_teardown(app: &AppHandle) {
 }
 
 fn finalize_quit_and_exit(app: &AppHandle, wait_for_tasks: bool) {
+    if let Some(st) = app.try_state::<AppState>() {
+        st.recorder.finish_for_exit();
+    }
     mark_quitting();
     run_shutdown_teardown(app);
     if let Some(st) = app.try_state::<AppState>() {
@@ -101,8 +104,7 @@ fn finalize_quit_and_exit(app: &AppHandle, wait_for_tasks: bool) {
 /// Centralized quit flow matching `app/src/main/system/shutdown.ts`:
 /// - If any task or recording is active, asks for confirmation (default: Cancel).
 /// - Prevents concurrent confirmation dialogs.
-/// - On confirmation (or when idle), runs idempotent teardown, gives active tasks up to 3s to
-///   roll back cleanly, and exits.
+/// - Finish manual recording before teardown. Give other tasks up to 3s to roll back.
 pub fn request_quit(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else {
         mark_quitting();
@@ -114,14 +116,17 @@ pub fn request_quit(app: &AppHandle) {
     let recording = state.recorder.is_in_progress();
     let labels = state.busy.active_labels(lang, recording);
 
-    if labels.is_empty() {
-        finalize_quit_and_exit(app, false);
-        return;
-    }
-
     let Some(guard) = try_acquire_quit_confirm() else {
         return;
     };
+    if labels.is_empty() {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let _guard = guard;
+            finalize_quit_and_exit(&app, false);
+        });
+        return;
+    }
 
     let sep = match lang {
         Lang::Ja => "・",
@@ -129,8 +134,16 @@ pub fn request_quit(app: &AppHandle) {
     };
     let joined = labels.join(sep);
     let (title, body) = match lang {
-        Lang::Ja => (
-            "終了の確認",
+        Lang::Ja if recording => (
+                "終了の確認",
+                format!("{joined}が進行中です。\n\n手動録画を停止して保存処理が終わるまで待ちます。ほかの処理は中断されます。\n終了しますか？"),
+            ),
+            Lang::En if recording => (
+                "Confirm quit",
+                format!("Still running: {joined}\n\nShiori will stop manual recording and wait for it to save. Other tasks will be canceled.\nContinue?"),
+            ),
+            Lang::Ja => (
+                "終了の確認",
             format!(
                 "{joined}が進行中です。\n\n終了すると、進行中の処理は中断されます。\n処理を中止して終了しますか？"
             ),
@@ -147,7 +160,6 @@ pub fn request_quit(app: &AppHandle) {
     std::thread::spawn(move || {
         let _guard = guard;
         let proceed = show_confirm_dialog_default_no(title, &body);
-        drop(_guard);
         if proceed {
             finalize_quit_and_exit(&app_clone, true);
         }
@@ -187,6 +199,14 @@ pub fn request_update_install(app: &AppHandle) -> Result<(), String> {
         };
         let joined = labels.join(sep);
         let (title, body) = match lang {
+            Lang::Ja if recording => (
+                "更新の確認",
+                format!("{joined}が進行中です。\n\n手動録画を停止して保存処理が終わるまで待ちます。ほかの処理は中断されます。\n更新しますか？"),
+            ),
+            Lang::En if recording => (
+                "Confirm update",
+                format!("Still running: {joined}\n\nShiori will stop manual recording and wait for it to save. Other tasks will be canceled.\nContinue?"),
+            ),
             Lang::Ja => (
                 "更新の確認",
                 format!(
@@ -209,7 +229,13 @@ pub fn request_update_install(app: &AppHandle) -> Result<(), String> {
 
     // Launch installer BEFORE marking quitting / tearing down hotkeys & WS so any launch error
     // leaves Shiori fully functional instead of a zombie process.
-    crate::system::updater::spawn_silent_installer(&downloaded.installer_path, true)?;
+    state.recorder.finish_for_exit();
+    if let Err(err) =
+        crate::system::updater::spawn_silent_installer(&downloaded.installer_path, true)
+    {
+        state.recorder.cancel_exit();
+        return Err(err);
+    }
     let _ = state.updater.take_downloaded_update();
 
     mark_quitting();

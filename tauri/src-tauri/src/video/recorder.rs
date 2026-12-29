@@ -22,7 +22,7 @@ use crate::system::tray::set_tray_recording;
 use crate::types::{CaptureResize, Lang};
 use crate::video::ffmpeg::{
     detect_recording_encoder, get_frame_signatures, get_video_frame_pts, get_video_packet_pts,
-    mux_video_and_pcm_audio, remux_video_to_mp4, DecodedSignatures,
+    DecodedSignatures,
 };
 use crate::video::frames::{
     apply_anime_gap_estimates, check_table_against_file, count_frame_table,
@@ -133,6 +133,7 @@ enum RecordingState {
 pub struct VideoRecorder {
     state: Arc<Mutex<RecordingState>>,
     last_supply_fps: Arc<Mutex<Option<f64>>>,
+    exiting: Arc<AtomicBool>,
 }
 
 impl Default for VideoRecorder {
@@ -140,6 +141,7 @@ impl Default for VideoRecorder {
         Self {
             state: Arc::new(Mutex::new(RecordingState::Idle)),
             last_supply_fps: Arc::new(Mutex::new(None)),
+            exiting: Arc::default(),
         }
     }
 }
@@ -173,6 +175,19 @@ impl VideoRecorder {
             .unwrap_or(false)
     }
 
+    // Call on a worker thread, before tearing down the bridge or launching an installer.
+    pub(crate) fn finish_for_exit(&self) {
+        self.exiting.store(true, Ordering::SeqCst);
+        self.stop_if_active();
+        while self.is_in_progress() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    pub(crate) fn cancel_exit(&self) {
+        self.exiting.store(false, Ordering::SeqCst);
+    }
+
     pub fn stop_if_active(&self) {
         if let Ok(mut guard) = self.state.lock() {
             match &mut *guard {
@@ -197,6 +212,9 @@ impl VideoRecorder {
             };
             match &mut *guard {
                 RecordingState::Idle => {
+                    if self.exiting.load(Ordering::SeqCst) {
+                        return;
+                    }
                     // Do not start recording when Shiori itself is focused
                     if let Some(win) = app.get_webview_window("main") {
                         if win.is_focused().unwrap_or(false) {
@@ -595,9 +613,18 @@ impl VideoRecorder {
 
         let encoder = detect_recording_encoder(&ffmpeg_path);
         let run_id = uuid::Uuid::new_v4();
-        let temp_dir = std::env::temp_dir();
-        let temp_video = temp_dir.join(format!("shiori-rec-{run_id}.{}", encoder.temp_ext()));
-        let temp_pcm = temp_dir.join(format!("shiori-rec-{run_id}.pcm"));
+        let temp_dir = db.paths.data_dir.join("pending-recordings");
+        if std::fs::create_dir_all(&temp_dir).is_err() || !db.paths.is_owned_path(&temp_dir) {
+            frames_collector_stop.store(true, Ordering::Relaxed);
+            collector_task.abort();
+            bridge.send_watching_notice(&app, "error", match lang {
+                Lang::Ja => "録画用の作業フォルダーを作成できませんでした。",
+                Lang::En => "Could not create the recording folder.",
+            }, false);
+            return;
+        }
+        let temp_video = temp_dir.join(format!("{run_id}.{}", encoder.temp_ext()));
+        let temp_pcm = temp_dir.join(format!("{run_id}.pcm"));
 
         let wasapi_handle = start_wasapi_loopback(
             temp_pcm.clone(),
@@ -936,8 +963,6 @@ impl VideoRecorder {
         let active_capture_dir = db.paths.active_capture_dir(&settings);
         let db_save = db.clone();
         let ff_save = ffmpeg_path.clone();
-        let temp_pcm_cleanup = temp_pcm.clone();
-        let temp_video_cleanup = temp_video.clone();
         let audio_done = std::time::Instant::now();
         let notify_clip = settings.clip_notify;
         let last_supply_slot = self.last_supply_fps.clone();
@@ -959,8 +984,7 @@ impl VideoRecorder {
         let audio_failed_for_finalize = audio_init_failed.clone();
         let audio_warned_for_finalize = audio_warned.clone();
         let finalize_res = tauri::async_runtime::spawn_blocking(move || -> Result<FinalizedClip, String> {
-            let held = temp_video_cleanup.with_extension("hold.mkv");
-            let _temp_guard = super::TempFileGuard::new([temp_video_cleanup, temp_pcm_cleanup, held.clone()]);
+            let held = temp_video.with_extension("hold.mkv");
             // A stationary window can stop delivering WGC frames. Only extend a
             // confirmed pause; an interrupted capture must not look complete.
             let end = wgc.stopped_ms.min(wgc.drawn_at[0] + max_seconds as f64 * 1000.);
@@ -990,69 +1014,7 @@ impl VideoRecorder {
                 .unwrap_or(0);
             let ym = Local::now().format("%Y-%m").to_string();
             let sub_dir = active_capture_dir.join(ym);
-            std::fs::create_dir_all(&sub_dir).map_err(|e| e.to_string())?;
-            let final_path = sub_dir.join(format!(
-                "cap_{now_ms}_{}.{}",
-                uuid::Uuid::new_v4(),
-                encoder.final_ext()
-            ));
-
-            let mux_start = std::time::Instant::now();
-            let muxed = match audio_res {
-                Some(ref a) if a.total_bytes > 0 && a.pcm_path.is_file() => {
-                    match mux_video_and_pcm_audio(
-                        &ff_save,
-                        &wgc.video_path,
-                        &a.pcm_path,
-                        a.sample_rate,
-                        a.channels,
-                        &final_path,
-                    ) {
-                        Ok(()) => true,
-                        Err(err) => {
-                            log_warn(&format!("[clip] audio mux failed (falling back to video-only): {err}"));
-                            false
-                        }
-                    }
-                }
-                _ => false,
-            };
-
-            if !muxed {
-                if encoder.is_mp4() {
-                    remux_video_to_mp4(&ff_save, &wgc.video_path, &final_path)
-                        .map_err(|e| format!("Failed to finalize MP4 clip: {e}"))?;
-                } else if std::fs::rename(&wgc.video_path, &final_path).is_err() {
-                    std::fs::copy(&wgc.video_path, &final_path)
-                        .map_err(|e| format!("Failed to save clip file: {e}"))?;
-                }
-            }
-            let mux_done = std::time::Instant::now();
-            match audio_warning(
-                muxed,
-                audio_res.as_ref(),
-                audio_failed_for_finalize.load(Ordering::Relaxed),
-                audio_warned_for_finalize.swap(true, Ordering::SeqCst),
-            ) {
-                Some(AudioWarning::VideoOnly) => super::notify_audio_fallback(&registration_app, lang),
-                Some(AudioWarning::Interrupted) => {
-                    let message = match lang {
-                        Lang::Ja => "録画中に音声の記録が途切れました。映像と、録れたところまでの音声を保存しました。",
-                        Lang::En => "Audio recording was interrupted. The video was saved with the audio captured up to that point.",
-                    };
-                    crate::system::window::emit_or_queue_notice(&registration_app, "warning", message, true);
-                }
-                None => {}
-            }
-            drop(_temp_guard);
-
-            let thumb_path = thumb_path_for(&db_save.paths, &final_path, ".png");
-            let thumb_ok = extract_video_thumb(&ff_save, &final_path, &thumb_path).is_ok();
-            let thumb_str = if thumb_ok {
-                Some(thumb_path.to_string_lossy().to_string())
-            } else {
-                None
-            };
+            let final_path = sub_dir.join(format!("cap_{now_ms}_{run_id}.{}", encoder.final_ext()));
 
             let duration_sec = if wgc.drawn_at.len() >= 2 {
                 ((wgc.drawn_at.last().unwrap() - wgc.drawn_at[0]) / 1000.0).max(0.1)
@@ -1096,14 +1058,70 @@ impl VideoRecorder {
                 Some(tc.title.as_str())
             };
 
+            let pending = crate::capture::recovery::Pending {
+                file: final_path.clone(),
+                captured_at: now_ms,
+                title: title_opt.map(str::to_owned),
+                current_time: recorded_start_time.or(tc.current_time),
+                url: tc.url.clone(),
+                width: wgc.width as i32,
+                height: wgc.height as i32,
+                duration: Some(duration_sec),
+                fps: source_fps,
+                frames: matched.as_deref().filter(|rows| !rows.is_empty()).map(super::frames::encode_frames),
+                recording: Some(crate::capture::recovery::RecordingParts {
+                    id: run_id.to_string(),
+                    held: wgc.video_path != temp_video,
+                    audio: audio_res.as_ref().filter(|a| a.total_bytes > 0 && a.pcm_path.is_file())
+                        .map(|a| (a.sample_rate, a.channels)),
+                }),
+            };
+            let journal = pending.journal(&db_save);
+            let mux_start = std::time::Instant::now();
+            let muxed = pending.publish(&db_save, &ff_save, false).map_err(|err| {
+                let msg = match (lang, journal.is_ok()) {
+                    (Lang::Ja, true) => "録画素材を保管しました。次回起動時に保存を再試行します。",
+                    (Lang::En, true) => "Recording files retained. Shiori will retry saving at next startup.",
+                    (Lang::Ja, false) => "自動復旧の記録を作れませんでした。次の録画素材を保管してください。",
+                    (Lang::En, false) => "Could not schedule recovery. Keep these recording files.",
+                };
+                crate::system::window::emit_or_queue_notice(&registration_app, "error",
+                    &format!("{msg}\n{}", temp_dir.display()), true);
+                err
+            })?;
+            let mux_done = std::time::Instant::now();
+            match audio_warning(
+                muxed,
+                audio_res.as_ref(),
+                audio_failed_for_finalize.load(Ordering::Relaxed),
+                audio_warned_for_finalize.swap(true, Ordering::SeqCst),
+            ) {
+                Some(AudioWarning::VideoOnly) => super::notify_audio_fallback(&registration_app, lang),
+                Some(AudioWarning::Interrupted) => {
+                    let message = match lang {
+                        Lang::Ja => "録画中に音声の記録が途切れました。映像と、録れたところまでの音声を保存しました。",
+                        Lang::En => "Audio recording was interrupted. The video was saved with the audio captured up to that point.",
+                    };
+                    crate::system::window::emit_or_queue_notice(&registration_app, "warning", message, true);
+                }
+                None => {}
+            }
+
+            let thumb_path = thumb_path_for(&db_save.paths, &final_path, ".png");
+            let thumb_ok = extract_video_thumb(&ff_save, &final_path, &thumb_path).is_ok();
+            let thumb_str = if thumb_ok {
+                Some(thumb_path.to_string_lossy().to_string())
+            } else {
+                None
+            };
+
             let db_start = std::time::Instant::now();
-            let (id, verification) = db_save.register_verifying_clip(|| crate::capture::recovery::register(&registration_app, lang, &db_save,
-                &final_path, now_ms, title_opt, recorded_start_time.or(tc.current_time), tc.url.as_deref(),
-                wgc.width as i32, wgc.height as i32, Some(duration_sec), source_fps,
-                thumb_str.as_deref(), matched.as_deref()))?;
+            let (id, verification) = db_save.register_verifying_clip(|| {
+                pending.commit(&registration_app, lang, &db_save, thumb_str.as_deref(), journal)
+            })?;
 
             log_info(&format!(
-                "[clip] save {id}: feed_audio_ms={} prepare_ms={} mux_ms={} thumb_match_ms={} db_ms={}",
+                "[clip] save {id}: feed_audio_ms={} prepare_ms={} mux_ms={} thumb_ms={} db_ms={}",
                 (audio_done - save_start).as_millis(), (mux_start - audio_done).as_millis(),
                 (mux_done - mux_start).as_millis(), (db_start - mux_done).as_millis(),
                 db_start.elapsed().as_millis(),
@@ -1761,6 +1779,27 @@ mod tests {
         let result = wait_for_recording(stopped, async { Err::<(), _>("failed") }, |_| restored = true).await;
         assert!(restored);
         assert_eq!(result, Err("failed"));
+    }
+
+    #[test]
+    fn exit_stops_capture_and_waits_for_save_before_returning() {
+        let rec = VideoRecorder::default();
+        let flag = Arc::new(AtomicBool::new(false));
+        rec.set_state(RecordingState::Recording { stop_flag: flag.clone() });
+        let other = rec.clone();
+        let worker = std::thread::spawn(move || other.finish_for_exit());
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !flag.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        rec.set_state(RecordingState::Finalizing);
+        assert!(!worker.is_finished());
+        rec.set_state(RecordingState::Idle);
+        worker.join().unwrap();
+        assert!(rec.exiting.load(Ordering::SeqCst));
+        rec.cancel_exit();
+        assert!(!rec.exiting.load(Ordering::SeqCst));
     }
 
     #[test]

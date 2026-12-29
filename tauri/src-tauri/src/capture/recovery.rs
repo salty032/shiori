@@ -1,5 +1,5 @@
-//! A completed capture is irreplaceable. Journal only files produced by this
-//! instance and retry their DB transactions before the first library query.
+//! Journal only files produced by this profile. For manual recordings the
+//! journal covers both finalization and DB insertion. Retry before library queries.
 use crate::db::{MediaEdits, ShioriDb};
 use crate::system::diag_log::log_warn;
 use crate::system::window::emit_or_queue_notice;
@@ -11,17 +11,19 @@ use std::{
 };
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct Pending {
-    file: PathBuf,
-    captured_at: i64,
-    title: Option<String>,
-    current_time: Option<f64>,
-    url: Option<String>,
-    width: i32,
-    height: i32,
-    duration: Option<f64>,
-    fps: Option<f64>,
-    frames: Option<String>,
+pub(crate) struct Pending {
+    pub(crate) file: PathBuf,
+    pub(crate) captured_at: i64,
+    pub(crate) title: Option<String>,
+    pub(crate) current_time: Option<f64>,
+    pub(crate) url: Option<String>,
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    pub(crate) duration: Option<f64>,
+    pub(crate) fps: Option<f64>,
+    pub(crate) frames: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) recording: Option<RecordingParts>,
 }
 
 impl Pending {
@@ -52,7 +54,7 @@ impl Pending {
         )
     }
 
-    fn journal(&self, db: &ShioriDb) -> std::io::Result<PathBuf> {
+    pub(crate) fn journal(&self, db: &ShioriDb) -> std::io::Result<PathBuf> {
         let dir = db.paths.data_dir.join("pending-captures");
         fs::create_dir_all(&dir)?;
         let path = dir.join(format!("{}.json", uuid::Uuid::new_v4()));
@@ -82,6 +84,7 @@ pub(crate) fn register(
     frames: Option<&[StoredFrame]>,
 ) -> Result<i64, String> {
     let pending = Pending {
+        recording: None,
         file: file.into(),
         captured_at,
         title: title.map(String::from),
@@ -94,29 +97,151 @@ pub(crate) fn register(
         frames: frames.filter(|f| !f.is_empty()).map(encode_frames),
     };
     let journal = pending.journal(db);
-    match pending.insert(db, thumb) {
-        Ok(id) => {
-            if let Ok(path) = journal {
-                let _ = fs::remove_file(path);
+    pending.commit(app, lang, db, thumb, journal)
+}
+
+impl Pending {
+    pub(crate) fn commit(
+        &self,
+        app: &tauri::AppHandle,
+        lang: Lang,
+        db: &ShioriDb,
+        thumb: Option<&str>,
+        journal: std::io::Result<PathBuf>,
+    ) -> Result<i64, String> {
+        let file = &self.file;
+        match self.insert(db, thumb) {
+            Ok(id) => {
+                if let Ok(path) = journal {
+                    let _ = fs::remove_file(path);
+                }
+                Ok(id)
             }
-            Ok(id)
-        }
-        Err(err) => {
-            let msg = match (lang, journal.is_ok()) {
+            Err(err) => {
+                let msg = match (lang, journal.is_ok()) {
                 (Lang::Ja,true) => "原本は保存済みです。次回起動時にライブラリへの登録を再試行します。",
                 (Lang::Ja,false) => "原本は保存済みですが、登録と再試行の記録に失敗しました。次のファイルを保管してください。",
                 (Lang::En,true) => "Original saved. Shiori will retry adding it to the library on next launch.",
                 (Lang::En,false) => "Could not register the capture or schedule a retry. Keep the original file below.",
             };
-            emit_or_queue_notice(app, "error", &format!("{msg}\n{}", file.display()), true);
-            Err(format!("{err} (original retained at {})", file.display()))
+                emit_or_queue_notice(app, "error", &format!("{msg}\n{}", file.display()), true);
+                Err(format!("{err} (original retained at {})", file.display()))
+            }
         }
     }
 }
 
-fn retry(db: &ShioriDb, settings: &Settings, path: &Path) -> Result<bool, String> {
+// Only UUID-derived inputs inside this profile can be used for a retry.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct RecordingParts {
+    pub id: String,
+    pub held: bool,
+    pub audio: Option<(u32, u16)>,
+}
+
+impl Pending {
+    pub(crate) fn publish(
+        &self,
+        db: &ShioriDb,
+        ffmpeg: &Path,
+        retry: bool,
+    ) -> Result<bool, String> {
+        use crate::video::ffmpeg::{mux_video_and_pcm_audio, remux_video_to_mp4};
+        let parts = self.recording.as_ref().ok_or("no recording")?;
+        let id = uuid::Uuid::parse_str(&parts.id).map_err(|e| e.to_string())?;
+        let dir = db.paths.data_dir.join("pending-recordings");
+        if !db.paths.is_owned_path(&dir) {
+            return Err("recording folder unavailable".into());
+        }
+        let ext = match self.file.extension().and_then(|s| s.to_str()) {
+            Some("mp4") => "mp4",
+            Some("webm") => "webm",
+            _ => return Err("invalid recording format".into()),
+        };
+        let raw = dir.join(format!(
+            "{id}.{}",
+            if ext == "mp4" { "mkv" } else { "webm" }
+        ));
+        let pcm = raw.with_extension("pcm");
+        let held = raw.with_extension("hold.mkv");
+        let video = if parts.held { &held } else { &raw };
+        let regular = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0);
+        if !regular(video) || (parts.audio.is_some() && !regular(&pcm)) {
+            return Err("recording inputs unavailable".into());
+        }
+        if (parts.audio.is_some() || ext == "mp4") && !ffmpeg.is_file() {
+            return Err("FFmpeg unavailable".into());
+        }
+        let parent = self.file.parent().ok_or("missing destination")?;
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        // Never publish a partial copy as a completed recording, including on process exit.
+        let tmp = tempfile::Builder::new()
+            .suffix(&format!(".{ext}"))
+            .tempfile_in(parent)
+            .map_err(|e| e.to_string())?
+            .into_temp_path();
+        let muxed = if let Some((rate, channels)) = parts.audio {
+            match mux_video_and_pcm_audio(ffmpeg, video, &pcm, rate, channels, &tmp) {
+                Ok(()) => true,
+                Err(e) if retry => return Err(e),
+                Err(e) => {
+                    log_warn(&format!(
+                        "[clip] audio mux failed (falling back to video-only): {e}"
+                    ));
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        if !muxed {
+            if ext == "mp4" {
+                remux_video_to_mp4(ffmpeg, video, &tmp)?;
+            } else {
+                fs::copy(video, &tmp).map_err(|e| e.to_string())?;
+            }
+        }
+        if !regular(&tmp) {
+            return Err("empty recording output".into());
+        }
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| e.to_string())?;
+        tmp.persist_noclobber(&self.file)
+            .map_err(|e| e.error.to_string())?;
+        for path in [raw, pcm, held] {
+            let _ = fs::remove_file(path);
+        }
+        Ok(muxed)
+    }
+}
+
+fn retry(db: &ShioriDb, settings: &Settings, path: &Path, ffmpeg: &Path) -> Result<bool, String> {
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
     let pending: Pending = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if let Some(parts) = &pending.recording {
+        if !pending.file.try_exists().map_err(|e| e.to_string())? {
+            let parent = pending.file.parent().ok_or("missing parent")?;
+            let root = db.paths.active_capture_dir(settings);
+            let month = parent.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let name = format!("cap_{}_{}", pending.captured_at, parts.id);
+            if parent.parent() != Some(root.as_path())
+                || !root.is_dir()
+                || chrono::NaiveDate::parse_from_str(&format!("{month}-01"), "%Y-%m-%d").is_err()
+                || pending.file.file_stem().and_then(|s| s.to_str()) != Some(name.as_str())
+                || (parent.exists()
+                    && !fs::canonicalize(parent)
+                        .ok()
+                        .zip(fs::canonicalize(&root).ok())
+                        .is_some_and(|(p, r)| p.starts_with(r)))
+            {
+                return Err("recording destination unavailable".into());
+            }
+            pending.publish(db, ffmpeg, true)?;
+        }
+    }
     let bases = db.paths.allowed_media_bases(settings);
     let resolved = db
         .paths
@@ -135,6 +260,10 @@ fn retry(db: &ShioriDb, settings: &Settings, path: &Path) -> Result<bool, String
 }
 
 pub(crate) fn recover(db: &ShioriDb, settings: &Settings) -> (usize, usize) {
+    recover_with(db, settings, &crate::system::paths::resolve_ffmpeg_path())
+}
+
+fn recover_with(db: &ShioriDb, settings: &Settings, ffmpeg: &Path) -> (usize, usize) {
     let entries = match fs::read_dir(db.paths.data_dir.join("pending-captures")) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (0, 0),
@@ -157,7 +286,7 @@ pub(crate) fn recover(db: &ShioriDb, settings: &Settings) -> (usize, usize) {
         {
             continue;
         }
-        match retry(db, settings, &path) {
+        match retry(db, settings, &path, ffmpeg) {
             Ok(true) => restored += 1,
             Ok(false) => (),
             Err(e) => {
@@ -172,6 +301,173 @@ pub(crate) fn recover(db: &ShioriDb, settings: &Settings) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn fixture() -> (tempfile::TempDir, ShioriDb, Pending, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let mut paths =
+            crate::system::paths::AppPaths::resolve_from(root.path(), false, None, false).unwrap();
+        paths.ensure_initialized().unwrap();
+        let db = ShioriDb::open(paths.clone()).unwrap();
+        let parts = paths.data_dir.join("pending-recordings");
+        fs::create_dir_all(&parts).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let raw = parts.join(format!("{id}.webm"));
+        let p = Pending {
+            file: paths
+                .captures_dir
+                .join("2026-12")
+                .join(format!("cap_42_{id}.webm")),
+            captured_at: 42,
+            title: Some("retained".into()),
+            current_time: Some(1.),
+            url: None,
+            width: 128,
+            height: 72,
+            duration: Some(1.),
+            fps: Some(24.),
+            frames: Some("[[0,0,1]]".into()),
+            recording: Some(RecordingParts {
+                id,
+                held: false,
+                audio: None,
+            }),
+        };
+        (root, db, p, raw)
+    }
+
+    #[test]
+    fn failed_destination_retries_once_and_preserves_frame_data() {
+        let (_root, db, p, raw) = fixture();
+        fs::write(&raw, b"original").unwrap();
+        let parent = p.file.parent().unwrap();
+        fs::write(parent, b"block directory creation").unwrap();
+        let journal = p.journal(&db).unwrap();
+        assert!(p.publish(&db, Path::new("unused"), false).is_err());
+        assert_eq!(recover(&db, &Settings::default()), (0, 1));
+        assert_eq!(fs::read(&raw).unwrap(), b"original");
+        assert!(journal.exists());
+        fs::remove_file(parent).unwrap();
+        assert_eq!(recover(&db, &Settings::default()), (1, 0));
+        assert_eq!(recover(&db, &Settings::default()), (0, 0));
+        assert_eq!(fs::read(&p.file).unwrap(), b"original");
+        assert!(!raw.exists() && !journal.exists());
+        let rows = db.list_image_paths().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(db.get_video_frames(rows[0].0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn interrupted_after_publish_does_not_need_raw_inputs_or_overwrite_output() {
+        let (_root, db, p, raw) = fixture();
+        fs::write(&raw, b"original").unwrap();
+        p.journal(&db).unwrap();
+        p.publish(&db, Path::new("unused"), false).unwrap();
+        assert!(!raw.exists());
+        assert_eq!(recover(&db, &Settings::default()), (1, 0));
+        assert_eq!(fs::read(&p.file).unwrap(), b"original");
+    }
+
+    #[test]
+    fn missing_drive_is_not_recreated_or_redirected() {
+        let (root, db, mut p, raw) = fixture();
+        let drive = root.path().join("missing");
+        let mut settings = Settings::default();
+        settings.capture_root = Some(drive.to_string_lossy().into());
+        p.file = drive.join("2026-12").join(p.file.file_name().unwrap());
+        fs::write(&raw, b"original").unwrap();
+        p.journal(&db).unwrap();
+        assert_eq!(recover(&db, &settings), (0, 1));
+        assert!(!drive.exists());
+        fs::create_dir(&drive).unwrap();
+        assert_eq!(recover(&db, &Settings::default()), (0, 1));
+        assert!(!p.file.exists() && raw.exists());
+        assert_eq!(recover(&db, &settings), (1, 0));
+    }
+
+    #[test]
+    fn real_mp4_retry_uses_the_held_tail_and_never_registers_a_failed_remux() {
+        use crate::video::ffmpeg::{ffmpeg_command, get_video_packet_pts};
+        let ff = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/resources/ffmpeg.exe");
+        if !ff.is_file() {
+            return;
+        }
+        let (_root, db, mut p, raw) = fixture();
+        p.file.set_extension("mp4");
+        p.recording.as_mut().unwrap().held = true;
+        let raw = raw.with_extension("mkv");
+        let held = raw.with_extension("hold.mkv");
+        fs::write(&raw, b"unextended").unwrap();
+        fs::write(&held, b"invalid").unwrap();
+        p.journal(&db).unwrap();
+        let settings = Settings::default();
+        assert_eq!(recover_with(&db, &settings, &ff), (0, 1));
+        assert!(!p.file.exists() && raw.exists() && held.exists());
+        assert!(db.list_image_paths().unwrap().is_empty());
+        assert!(ffmpeg_command(&ff)
+            .args([
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=128x72:rate=24:duration=1",
+                "-c:v",
+                "libopenh264"
+            ])
+            .arg(&held)
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(recover_with(&db, &settings, &ff), (1, 0));
+        assert_eq!(get_video_packet_pts(&ff, &p.file).unwrap().len(), 24);
+        assert!(!raw.exists() && !held.exists());
+    }
+
+    #[test]
+    fn real_mux_retry_keeps_audio_and_video_until_success() {
+        use crate::video::ffmpeg::{ffmpeg_command, get_video_packet_pts};
+        let ff = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/resources/ffmpeg.exe");
+        if !ff.is_file() {
+            return;
+        }
+        let (_root, db, mut p, raw) = fixture();
+        let pcm = raw.with_extension("pcm");
+        fs::write(&pcm, vec![0u8; 48000 * 4]).unwrap();
+        assert!(ffmpeg_command(&ff)
+            .args([
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=128x72:rate=24:duration=1",
+                "-c:v",
+                "libvpx"
+            ])
+            .arg(&raw)
+            .status()
+            .unwrap()
+            .success());
+        p.recording.as_mut().unwrap().audio = Some((48000, 2));
+        p.journal(&db).unwrap();
+        let settings = Settings::default();
+        assert_eq!(
+            recover_with(&db, &settings, Path::new("missing-ffmpeg.exe")),
+            (0, 1)
+        );
+        assert!(pcm.exists() && raw.exists() && !p.file.exists());
+        assert_eq!(recover_with(&db, &settings, &ff), (1, 0));
+        assert!(!pcm.exists() && !raw.exists());
+        assert_eq!(get_video_packet_pts(&ff, &p.file).unwrap().len(), 24);
+        assert!(ffmpeg_command(&ff)
+            .args(["-loglevel", "error", "-i"])
+            .arg(&p.file)
+            .args(["-map", "0:a:0", "-f", "null", "-"])
+            .status()
+            .unwrap()
+            .success());
+    }
+
     #[test]
     fn failed_frame_insert_rolls_back_and_retries_once() {
         let root = tempfile::tempdir().unwrap();
@@ -184,6 +480,7 @@ mod tests {
         fs::create_dir_all(&paths.captures_dir).unwrap();
         fs::write(&file, b"original").unwrap();
         let p = Pending {
+            recording: None,
             file: file.clone(),
             captured_at: 42,
             title: Some("test".into()),
