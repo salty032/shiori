@@ -633,14 +633,30 @@ pub fn check_table_against_file(frames: &[StoredFrame], pts: &[f64]) -> Vec<Stor
         .collect()
 }
 
-/// Fit one slope with a separate time origin per playback segment. A seek must
-/// never contribute a time interval, even if the first frame report was lost.
-pub fn fit_source_period_ms(frames: &[SourceFrame]) -> Option<f64> {
-    let times: Vec<_> = frames.iter().map(|f| f.media_time).collect();
-    fit_grid_period_ms(&times, |i| starts_segment(&frames[i - 1], &frames[i]))
+// The source rate describes the media timeline. The search window for captured
+// pictures was calibrated on the cadence of reports, which can be much slower.
+#[derive(Clone, Copy, PartialEq)]
+enum PeriodUse {
+    Metadata,
+    Matching,
 }
 
-fn fit_grid_period_ms(media_times: &[f64], boundary: impl Fn(usize) -> bool) -> Option<f64> {
+pub fn fit_source_period_ms(frames: &[SourceFrame]) -> Option<f64> {
+    report_period_ms(frames, PeriodUse::Metadata)
+}
+
+fn report_period_ms(frames: &[SourceFrame], usage: PeriodUse) -> Option<f64> {
+    let times: Vec<_> = frames.iter().map(|f| f.media_time).collect();
+    fit_grid_period_ms(&times, |i| starts_segment(&frames[i - 1], &frames[i]), usage)
+}
+
+/// Fit one slope with a separate time origin per playback segment. A seek must
+/// never contribute a time interval, even if the first frame report was lost.
+fn fit_grid_period_ms(
+    media_times: &[f64],
+    boundary: impl Fn(usize) -> bool,
+    usage: PeriodUse,
+) -> Option<f64> {
     if media_times.len() < 20 {
         return None;
     }
@@ -661,17 +677,61 @@ fn fit_grid_period_ms(media_times: &[f64], boundary: impl Fn(usize) -> bool) -> 
     if steps.len() < 19 {
         return None;
     }
+    let ordered = (usage == PeriodUse::Metadata).then(|| steps.clone());
     let mid = steps.len() / 2;
     let median = *steps.select_nth_unstable_by(mid, f64::total_cmp).1;
+    let current = fit_segments(&segments, median)?;
+    if let Some(ordered) = ordered {
+        let shortest = ordered.iter().copied().fold(f64::INFINITY, f64::min);
+        // A missing report can make two or more ticks the median. Only try a
+        // finer grid when it actually changes the inferred number of ticks.
+        if shortest >= 1.0 / 240.0 && median >= 1.5 * shortest
+            && !fits_timestamps(&segments, median, current)
+        {
+            if let Some(candidate) = fit_segments(&segments, shortest) {
+                // Isolated half-tick anomalies or a short burst at one end
+                // must not double the saved fps. Require recurring single
+                // ticks in both halves, allowing for millisecond rounding.
+                let supported = |part: &[f64]| {
+                    let singles = part.iter().filter(|&&d| (d - candidate).abs() <= 0.001 + 1e-9).count();
+                    singles >= 3 && singles * 5 >= part.len()
+                };
+                if supported(&ordered[..mid]) && supported(&ordered[mid..])
+                    && fits_timestamps(&segments, shortest, candidate)
+                {
+                    return Some(candidate * 1000.0);
+                }
+            }
+        }
+    }
+    Some(current * 1000.0)
+}
+
+// Each segment may have its own origin. Bound the full range of timing errors,
+// allowing 1 ms of timestamp quantization and 0.5 ms for the fitted slope.
+fn fits_timestamps(segments: &[&[f64]], seed: f64, period: f64) -> bool {
+    segments.iter().all(|segment| {
+        let (mut ticks, mut low, mut high) = (0.0, 0.0_f64, 0.0_f64);
+        for pair in segment.windows(2) {
+            ticks += ((pair[1] - pair[0]) / seed).round().max(1.0);
+            let error = pair[1] - segment[0] - ticks * period;
+            low = low.min(error);
+            high = high.max(error);
+        }
+        high - low <= 0.0015
+    })
+}
+
+fn fit_segments(segments: &[&[f64]], seed: f64) -> Option<f64> {
     let mut numerator = 0.0;
     let mut denominator = 0.0;
     for segment in segments {
-        let (xy, xx) = grid_sums(segment, median);
+        let (xy, xx) = grid_sums(segment, seed);
         numerator += xy;
         denominator += xx;
     }
     let period = numerator / denominator;
-    (period.is_finite() && period > 0.0).then_some(period * 1000.0)
+    (period.is_finite() && period > 0.0).then_some(period)
 }
 
 // Within-segment covariance and variance sums, weighted by the spread of frame indices.
@@ -717,7 +777,7 @@ pub fn match_frames_detailed(
         return None;
     }
     let frames = collapse_duplicate_reports(source);
-    let period_ms = fit_source_period_ms(&frames).unwrap_or(1000.0 / 24.0);
+    let period_ms = report_period_ms(&frames, PeriodUse::Matching).unwrap_or(1000.0 / 24.0);
 
     let usable_pic = picture_changed.filter(|pc| pc.len() == drawn_at.len());
     let appeared = usable_pic.and_then(|pc| appearance_latency(&frames, drawn_at, pc, period_ms));
@@ -1079,6 +1139,51 @@ mod tests {
     }
 
     #[test]
+    fn sparse_reports_keep_the_source_rate_separate_from_the_matching_window() {
+        for rate in [24000.0 / 1001.0, 24.0, 25.0, 30000.0 / 1001.0, 30.0, 50.0, 60000.0 / 1001.0, 60.0] {
+            let mut frame = 0;
+            let src: Vec<_> = (0..300).map(|i| {
+                frame += [2, 1, 2, 3, 1, 2][i % 6];
+                let seek = i >= 150;
+                let t = frame as f64 / rate + if seek { 11.234 } else { 0.0 };
+                SourceFrame {
+                    media_time: (t * 1000.0).round() / 1000.0,
+                    display_at: frame as f64 * 1000.0 / rate,
+                    presented_at: None, called_at: None,
+                    seek_id: Some(seek as u64),
+                    presented_frames: Some(i as i64 + 1), thumb: None,
+                }
+            }).collect();
+            let fps = 1000.0 / fit_source_period_ms(&src).unwrap();
+            assert!((fps / rate - 1.0).abs() < 0.001, "{rate} estimated as {fps}");
+            let times: Vec<_> = src.iter().map(|f| f.media_time).collect();
+            let legacy = fit_grid_period_ms(&times, |i| i == 150, PeriodUse::Matching).unwrap();
+            let drawn: Vec<_> = src.iter().map(|f| f.display_at + 20.0).collect();
+            let result = match_frames_detailed(&src, &drawn, None).unwrap();
+            assert_eq!(result.source_period_ms, legacy);
+        }
+    }
+
+    #[test]
+    fn isolated_half_steps_or_a_short_burst_do_not_double_the_rate() {
+        for burst in [false, true] {
+            let src: Vec<_> = (0..600).map(|i| {
+                let tick = if burst { 2 * i - i.min(50) } else {
+                    2 * i + i32::from(i == 45 || i == 360)
+                };
+                SourceFrame {
+                    media_time: (tick as f64 * 1000.0 / 60.0).round() / 1000.0,
+                    display_at: i as f64 * 1000.0 / 30.0,
+                    presented_at: None, called_at: None, seek_id: None,
+                    presented_frames: Some(i as i64), thumb: None,
+                }
+            }).collect();
+            let times: Vec<_> = src.iter().map(|f| f.media_time).collect();
+            assert_eq!(fit_source_period_ms(&src), fit_grid_period_ms(&times, |_| false, PeriodUse::Matching));
+        }
+    }
+
+    #[test]
     fn rewind_does_not_change_source_period() {
         for rate in [24.0, 30.0, 60.0] {
             // Replay 746 crossed the end of a 240-frame test video at report 29.
@@ -1087,7 +1192,7 @@ mod tests {
                     let pos = 211.0 + i as f64 - if i >= 29 { rewind } else { 0.0 };
                     (pos * 1001.0 / rate * 1000.0).round() / 1e6
                 }).collect();
-                let period = fit_grid_period_ms(&times, |_| false).unwrap();
+                let period = fit_grid_period_ms(&times, |_| false, PeriodUse::Metadata).unwrap();
                 assert!((period - 1001.0 / rate).abs() < 0.0001, "{rate}: {period}");
             }
         }
