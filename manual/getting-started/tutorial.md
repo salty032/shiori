@@ -29,6 +29,8 @@ Double-click it to open it large in the viewer. Press `Esc` to close.
    **Getting ready to record** appears in the middle of the video. **Recording starts when that message disappears** (up to about 2 seconds).
 3. Press `Alt+D` again where you want to stop. If you do not, it stops at 30 seconds.
 
+Once recording stops, you can press `Alt+S` to take a screenshot while the clip is saving. Wait for the save to finish before starting another recording or saving a replay.
+
 A new clip appears in the library, with a notice such as "Recording saved (…, missed frames: none)".
 Missed frames are explained shortly.
 

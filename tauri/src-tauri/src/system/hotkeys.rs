@@ -193,10 +193,12 @@ impl HotkeyRegistry {
         if let Err(err) = gs.on_shortcut(tauri_str.as_str(), move |_app, _shortcut, event| {
             if event.state == ShortcutState::Pressed {
                 if let Some(state) = app_clone.try_state::<AppState>() {
-                    if state.recorder.is_in_progress() {
+                    let mode = state.recorder.still_capture();
+                    if mode == crate::video::recorder::StillCapture::Blocked {
                         return;
                     }
                     state.capture.trigger_still_capture(
+                        mode,
                         app_clone.clone(),
                         state.db.clone(),
                         state.settings.clone(),

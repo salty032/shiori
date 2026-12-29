@@ -126,6 +126,13 @@ enum RecordingState {
     Finalizing,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StillCapture {
+    Blocked,
+    Normal,
+    FreshReplyOnly,
+}
+
 /// Single state machine owning the entire `Alt+D` recording lifecycle.
 #[derive(Clone)]
 pub struct VideoRecorder {
@@ -166,6 +173,18 @@ async fn wait_for_recording<T>(
 }
 
 impl VideoRecorder {
+    pub(crate) fn still_capture(&self) -> StillCapture {
+        let Ok(state) = self.state.lock() else { return StillCapture::Blocked };
+        if self.exiting.load(Ordering::SeqCst) {
+            return StillCapture::Blocked;
+        }
+        match *state {
+            RecordingState::Idle => StillCapture::Normal,
+            RecordingState::Finalizing => StillCapture::FreshReplyOnly,
+            RecordingState::Starting { .. } | RecordingState::Recording { .. } => StillCapture::Blocked,
+        }
+    }
+
     pub fn is_in_progress(&self) -> bool {
         self.state
             .lock()
@@ -861,11 +880,12 @@ impl VideoRecorder {
             stop_flag.store(true, Ordering::SeqCst);
             frames_collector_stop.store(true, Ordering::Relaxed);
             paused_at_stop = paused.load(Ordering::Acquire);
-            self.set_state(RecordingState::Finalizing);
             busy_guard = app
                 .try_state::<AppState>()
                 .map(|s| s.busy.begin(BusyTaskKind::ClipSave));
             cleanup.release_ui_and_tray();
+            // Restore the player and release the locked recording target before Alt+S.
+            self.set_state(RecordingState::Finalizing);
             log_info(&format!("[clip] stop to UI release_ms={}", started.elapsed().as_millis()));
         });
         let wgc_res = match tokio::time::timeout(watchdog_timeout, finish).await {
@@ -1792,6 +1812,24 @@ mod tests {
         let result = wait_for_recording(stopped, async { Err::<(), _>("failed") }, |_| restored = true).await;
         assert!(restored);
         assert_eq!(result, Err("failed"));
+    }
+
+    #[test]
+    fn still_capture_reopens_only_after_recording_releases_the_player() {
+        let rec = VideoRecorder::default();
+        assert_eq!(rec.still_capture(), StillCapture::Normal);
+        rec.set_state(RecordingState::Starting { cancel_requested: false });
+        assert_eq!(rec.still_capture(), StillCapture::Blocked);
+        let flag = Arc::new(AtomicBool::new(false));
+        assert!(rec.try_arm(&flag));
+        assert_eq!(rec.still_capture(), StillCapture::Blocked);
+        rec.stop_if_active();
+        assert_eq!(rec.still_capture(), StillCapture::Blocked);
+        rec.set_state(RecordingState::Finalizing);
+        assert_eq!(rec.still_capture(), StillCapture::FreshReplyOnly);
+        assert!(rec.is_in_progress());
+        rec.exiting.store(true, Ordering::SeqCst);
+        assert_eq!(rec.still_capture(), StillCapture::Blocked);
     }
 
     #[test]

@@ -17,6 +17,7 @@ use crate::capture::unscale::{unscale_bilinear, UNSCALE_MAX_RESIDUAL};
 use crate::db::ShioriDb;
 use crate::system::settings::SettingsStore;
 use crate::types::{CaptureResize, Lang};
+use crate::video::recorder::StillCapture;
 use crate::win32::display::{
     capture_display_gdi, display_at_point, enumerate_displays, find_browser_window_at_video,
     video_coverage, DipRect, DisplayInfo, PhysicalRect, VideoCoverage,
@@ -25,6 +26,13 @@ use crate::win32::wgc::{capture_display_wgc, capture_window_wgc_cropped, WgcWind
 
 const CAPTURE_TIMECODE_TIMEOUT_MS: u64 = 900;
 const CAPTURE_FALLBACK_MAX_AGE_MS: u64 = 1500;
+
+fn can_use_cached_target(pressed: StillCapture, current: StillCapture, age: Option<Duration>) -> bool {
+    // A short recording can leave a pre-recording timecode within the normal age limit.
+    pressed == StillCapture::Normal && current == StillCapture::Normal
+        && age.is_some_and(|a| a <= Duration::from_millis(CAPTURE_FALLBACK_MAX_AGE_MS))
+}
+
 const FULLSCREEN_TOLERANCE_CSS_PX: f64 = 3.0;
 const UNSCALE_ASPECT_TOLERANCE: f64 = 0.01;
 const BLACK_FRAME_SAMPLE_W: u32 = 32;
@@ -68,8 +76,9 @@ impl CaptureCoordinator {
         self.is_capturing.load(Ordering::SeqCst)
     }
 
-    pub fn trigger_still_capture(
+    pub(crate) fn trigger_still_capture(
         &self,
+        pressed: StillCapture,
         app: AppHandle,
         db: ShioriDb,
         settings: SettingsStore,
@@ -77,12 +86,13 @@ impl CaptureCoordinator {
     ) {
         let coord = self.clone();
         tauri::async_runtime::spawn(async move {
-            coord.run_still_capture(app, db, settings, bridge).await;
+            coord.run_still_capture(pressed, app, db, settings, bridge).await;
         });
     }
 
     async fn run_still_capture(
         &self,
+        pressed: StillCapture,
         app: AppHandle,
         db: ShioriDb,
         settings_store: SettingsStore,
@@ -94,12 +104,6 @@ impl CaptureCoordinator {
                 return;
             }
         }
-        if let Some(state) = app.try_state::<crate::commands::AppState>() {
-            if state.recorder.is_in_progress() {
-                return;
-            }
-        }
-
         if self
             .is_capturing
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -150,6 +154,12 @@ impl CaptureCoordinator {
             flag: self.is_capturing.clone(),
             released: false,
         };
+        // The recording state may have changed since the shortcut was pressed.
+        let Some(state) = app.try_state::<crate::commands::AppState>() else { return };
+        let current = state.recorder.still_capture();
+        if current == StillCapture::Blocked || pressed == StillCapture::Blocked {
+            return;
+        }
         let settings = settings_store.get();
         let lang = settings.language;
 
@@ -171,10 +181,7 @@ impl CaptureCoordinator {
 
         let (tc_opt, tc_age, browser_win_opt, video_rect_opt, browser_fs) =
             bridge.snapshot_target();
-        let has_fresh_tc = latest.is_some()
-            || tc_age
-                .map(|a| a <= Duration::from_millis(CAPTURE_FALLBACK_MAX_AGE_MS))
-                .unwrap_or(false);
+        let has_fresh_tc = latest.is_some() || can_use_cached_target(pressed, current, tc_age);
         let can_capture = browser_win_opt.is_some()
             && video_rect_opt
                 .map(|r| r.width > 10.0 && r.height > 10.0)
@@ -849,6 +856,17 @@ fn save_rgb_as_png(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_recording_cannot_lend_its_cached_title_to_a_new_still() {
+        use StillCapture::{FreshReplyOnly, Normal};
+        let recent = Some(Duration::from_millis(100));
+        assert!(can_use_cached_target(Normal, Normal, recent));
+        assert!(!can_use_cached_target(Normal, Normal, Some(Duration::from_secs(2))));
+        assert!(!can_use_cached_target(FreshReplyOnly, Normal, recent));
+        assert!(!can_use_cached_target(Normal, FreshReplyOnly, recent));
+        assert!(!can_use_cached_target(FreshReplyOnly, FreshReplyOnly, recent));
+    }
     use crate::win32::display::PhysicalRect;
 
     #[test]
