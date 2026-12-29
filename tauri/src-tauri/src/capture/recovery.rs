@@ -356,6 +356,29 @@ mod tests {
     }
 
     #[test]
+    fn raw_files_of_a_failed_save_are_neither_registered_nor_removed() {
+        let (_root, db, p, raw) = fixture();
+        let files = [raw.clone(), raw.with_extension("pcm")];
+        for file in &files {
+            fs::write(file, b"cut off").unwrap();
+        }
+        assert_eq!(recover(&db, &Settings::default()), (0, 0));
+        // Another take being recovered must not sweep them away either.
+        let (id, mut next) = (uuid::Uuid::new_v4().to_string(), p);
+        let next_raw = raw.with_file_name(format!("{id}.webm"));
+        fs::write(&next_raw, b"finished").unwrap();
+        next.file.set_file_name(format!("cap_42_{id}.webm"));
+        next.recording.as_mut().unwrap().id = id;
+        next.journal(&db).unwrap();
+        assert_eq!(recover(&db, &Settings::default()), (1, 0));
+        assert_eq!(db.list_image_paths().unwrap().len(), 1);
+        assert!(!next_raw.exists());
+        for file in &files {
+            assert_eq!(fs::read(file).unwrap(), b"cut off");
+        }
+    }
+
+    #[test]
     fn interrupted_after_publish_does_not_need_raw_inputs_or_overwrite_output() {
         let (_root, db, p, raw) = fixture();
         fs::write(&raw, b"original").unwrap();

@@ -799,32 +799,30 @@ struct StopTimings {
 }
 
 #[cfg(any(windows, test))]
+type WriterResult = io::Result<(Vec<f64>, Vec<Vec<u8>>)>;
+
+#[cfg(any(windows, test))]
 fn run_recording_writer<W: Write>(
     sink: W,
     even_w: u32,
     even_h: u32,
     frame_rx: FrameReceiver,
     free_tx: SyncSender<Vec<u8>>,
-) -> (Vec<f64>, Vec<Vec<u8>>) {
+) -> WriterResult {
     let buffered = BufWriter::with_capacity(256 * 1024, sink);
-    let Ok(mut mkv) = MatroskaRawBgraWriter::new(buffered, even_w, even_h) else {
-        return (Vec::new(), Vec::new());
-    };
+    let mut mkv = MatroskaRawBgraWriter::new(buffered, even_w, even_h)?;
     let mut drawn_at = Vec::with_capacity(512);
     let mut signatures = Vec::with_capacity(512);
     while let Ok((captured_ms, buf)) = frame_rx.recv() {
-        if mkv.write_frame(captured_ms, &buf).is_err() {
-            let _ = free_tx.try_send(buf);
-            break;
-        }
+        mkv.write_frame(captured_ms, &buf)?;
         let sig = compute_bgra_signature_32x32(&buf, even_w, even_h);
         drawn_at.push(captured_ms);
         signatures.push(sig);
         let _ = free_tx.try_send(buf);
     }
-    let _ = mkv.flush();
+    mkv.flush()?;
     // `mkv` (and FFmpeg's stdin) drops here, signaling clean EOF to FFmpeg.
-    (drawn_at, signatures)
+    Ok((drawn_at, signatures))
 }
 
 #[cfg(any(windows, test))]
@@ -832,10 +830,10 @@ fn finish_recording_workers<TStop, TEnc>(
     gate: &Mutex<WgcGateState>,
     drain_start: Instant,
     stop_capture: impl FnOnce() -> TStop,
-    writer_handle: std::thread::JoinHandle<(Vec<f64>, Vec<Vec<u8>>)>,
+    writer_handle: std::thread::JoinHandle<WriterResult>,
     wait_encoder: impl FnOnce() -> TEnc,
     wait_stderr: impl FnOnce() -> String,
-) -> (TStop, (Vec<f64>, Vec<Vec<u8>>), TEnc, String, StopTimings) {
+) -> (TStop, WriterResult, TEnc, String, StopTimings) {
     let stop_res = stop_capture();
     let capture_done = Instant::now();
     // No more screen reads. The player may restore its controls while queued frames drain.
@@ -844,7 +842,8 @@ fn finish_recording_workers<TStop, TEnc>(
             let _ = tx.send(drain_start);
         }
     }
-    let writer_out = writer_handle.join().unwrap_or_default();
+    let writer_out = writer_handle.join()
+        .unwrap_or_else(|_| Err(io::Error::other("recording writer panicked")));
     let writer_done = Instant::now();
     let wait_res = wait_encoder();
     let encoder_done = Instant::now();
@@ -1251,7 +1250,7 @@ pub fn run_wgc_recording(
         .map(|d| d.as_secs_f64() * 1000.).unwrap_or_default();
     // Drop any unclaimed sender so the writer thread sees EOF even if zero frames arrived.
     let _ = frame_tx_slot.lock().map(|mut g| g.take());
-    let (stop_res, (drawn_at, signatures), wait_res, stderr_text, timings) =
+    let (stop_res, writer_out, wait_res, stderr_text, timings) =
         finish_recording_workers(
             &gate,
             drain_start,
@@ -1264,7 +1263,12 @@ pub fn run_wgc_recording(
         "[wgc] stop: capture_ms={} writer_wait_ms={} encoder_wait_ms={} stderr_wait_ms={}",
         timings.capture_ms, timings.writer_wait_ms, timings.encoder_wait_ms, timings.stderr_wait_ms,
     ));
+    // Reap the child and drain stderr even when the first pipe write failed.
+    let (drawn_at, signatures) = writer_out.map_err(|err| {
+        format!("recording writer failed: {err}; {}", stderr_text.trim())
+    })?;
     if drawn_at.is_empty() {
+        stop_res.map_err(|err| format!("capture stopped without frames: {err}"))?;
         // Short/empty recordings emit zero frames; return empty `drawn_at` so caller shows the
         // empty-recording warning rather than an encoder failure error.
         return Ok(WgcRecordingResult {
@@ -1879,6 +1883,26 @@ mod tests {
     }
 
     #[test]
+    fn broken_pipe_on_first_frame_is_not_an_empty_recording() {
+        const BYTES: usize = 320 * 256 * 4;
+        let (mut tx, rx, free) = frame_channel(BYTES, Arc::default());
+        tx.capture(0., |buf| { buf.resize(BYTES, 0); true }).unwrap();
+        drop(tx);
+        // A fixed-size sink runs out of space before the first frame is complete.
+        let mut short = [0u8; 512];
+        assert!(run_recording_writer(&mut short[..], 320, 256, rx, free).is_err());
+    }
+
+    #[test]
+    fn final_flush_failure_is_not_a_successful_recording() {
+        let (mut tx, rx, free) = frame_channel(4096, Arc::default());
+        tx.capture(0., |buf| { buf.resize(4096, 0); true }).unwrap();
+        drop(tx);
+        let mut short = [0u8; 512];
+        assert!(run_recording_writer(&mut short[..], 32, 32, rx, free).is_err());
+    }
+
+    #[test]
     fn stalled_writer_drops_tail_frames_after_queue_fills() {
         // 320x256 BGRA = 327,680 bytes (> 256 KiB BufWriter), so every frame hits the pipe sink.
         const W: u32 = 320;
@@ -1937,7 +1961,7 @@ mod tests {
         // Stop capture, then release the stalled pipe so queued frames drain.
         drop(tx);
         ctrl.release();
-        let (drawn_at, signatures) = writer_handle.join().unwrap();
+        let (drawn_at, signatures) = writer_handle.join().unwrap().unwrap();
 
         assert!(ctrl.is_eof());
         assert_eq!(drops.load(Ordering::Relaxed), TAIL_AFTER_FULL);
@@ -2040,7 +2064,8 @@ mod tests {
 
         // 3. Releasing the pipe unblocks writer drain, sends EOF, and completes encoder wait.
         ctrl.release();
-        let (stop_res, (drawn_at, _), wait_res, _, timings) = finish_handle.join().unwrap();
+        let (stop_res, writer_out, wait_res, _, timings) = finish_handle.join().unwrap();
+        let (drawn_at, _) = writer_out.unwrap();
         assert!(stop_res.is_ok());
         assert!(wait_res.is_ok());
         assert!(encoder_wait_started.load(Ordering::SeqCst));
