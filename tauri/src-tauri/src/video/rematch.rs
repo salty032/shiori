@@ -407,22 +407,29 @@ impl CaptureTiming<'_> {
         // Only add an adjacent notification backed by the unused file edge.
         let begin = self.indices[first];
         let end = self.indices[first + rows.len() - 1];
-        let edge = |j: usize, i: usize, edge_delay: f64| -> Option<StoredFrame> {
+        let edge = |j: usize, endpoint: usize, used: usize, edge_delay: f64| -> Option<StoredFrame> {
             let frame = self.source.get(j)?;
-            let (candidate, distance) = picks[j]?;
-            // Veto an extension if the three closest transitions disagree
-            // with the recording-wide clock. Do not retime the existing rows.
-            let edge_distance = (self.drawn[i] - (frame.display_at + edge_delay)).abs();
-            if candidate != i || edge_distance >= half || self.source.iter().enumerate().any(|(k, other)| {
-                k != j && ((self.drawn[i] - (other.display_at + delay)).abs() <= distance
-                    || (self.drawn[i] - (other.display_at + edge_delay)).abs() <= edge_distance)
-            }) {
+            let (candidate, _) = picks[j]?;
+            let run = endpoint.min(candidate)..=endpoint.max(candidate);
+            if run.contains(&used) {
                 return None;
             }
             let thumb = normalize_pixels(&decode_thumb(frame.thumb.as_deref())?)?;
-            let image = recorded[i].as_deref()?;
-            if thumb.len() != image.len() || cosine_sim(&thumb, image) < CLOCK_SIMILARITY {
-                return None;
+            // A single notification may cover multiple captures. Require the
+            // same unique match under both clocks all the way to the file edge.
+            for i in run {
+                let (owner, distance) = owners[i]?;
+                let edge_distance = (self.drawn[i] - (frame.display_at + edge_delay)).abs();
+                if owner != j || edge_distance >= half || self.source.iter().enumerate().any(|(k, other)| {
+                    k != j && ((self.drawn[i] - (other.display_at + delay)).abs() <= distance
+                        || (self.drawn[i] - (other.display_at + edge_delay)).abs() <= edge_distance)
+                }) {
+                    return None;
+                }
+                let image = recorded[i].as_deref()?;
+                if thumb.len() != image.len() || cosine_sim(&thumb, image) < CLOCK_SIMILARITY {
+                    return None;
+                }
             }
             let after_seek = j > 0 && super::frames::starts_segment(&self.source[j - 1], frame);
             if after_seek {
@@ -437,7 +444,7 @@ impl CaptureTiming<'_> {
             }
             Some(StoredFrame {
                 media_time: frame.media_time,
-                frame_index: i,
+                frame_index: candidate,
                 captured: true,
                 verified: super::frames::FrameVerify::Unknown,
                 misaligned: false,
@@ -449,14 +456,14 @@ impl CaptureTiming<'_> {
             })
         };
         if begin > 0 && rows[0].frame_index > 0 {
-            if let Some(head) = edge(begin - 1, 0, report.edge_delays[0]) {
+            if let Some(head) = edge(begin - 1, 0, rows[0].frame_index, report.edge_delays[0]) {
                 rows.insert(0, head);
                 report.recovered += 1;
             }
         }
         let last = recorded.len() - 1;
         if rows[rows.len() - 1].frame_index < last {
-            if let Some(tail) = edge(end + 1, last, report.edge_delays[1]) {
+            if let Some(tail) = edge(end + 1, last, rows.last()?.frame_index, report.edge_delays[1]) {
                 rows.push(tail);
                 report.recovered += 1;
             }
@@ -1413,7 +1420,7 @@ mod tests {
         let own: Vec<_> = pictures[1..31].iter().map(|p| normalize_pixels(p)).collect();
         let indices: Vec<_> = (1..31).collect();
         let original = match_frames_detailed(&source, &drawn, None).unwrap();
-        for case in 0..5 {
+        for case in 0..8 {
             let mut src = source.clone();
             let mut times = drawn.clone();
             let mut captured = pictures.clone();
@@ -1441,6 +1448,17 @@ mod tests {
                         *t += 40.0;
                     }
                 }
+                5 | 6 => {
+                    // Two captures for the last notification. A conflicting
+                    // picture between the best capture and the end must veto it.
+                    times.extend([drawn[31] + 5.0, drawn[31] + 10.0]);
+                    captured.push(pictures[if case == 5 { 31 } else { 25 }].clone());
+                    captured.push(pictures[31].clone());
+                }
+                7 => {
+                    times.insert(0, drawn[0] - 5.0);
+                    captured.insert(0, pictures[0].clone());
+                }
                 _ => {}
             }
             let clock = CaptureTiming {
@@ -1449,16 +1467,21 @@ mod tests {
             let mut rows: Vec<_> = indices.iter().map(|&k| {
                 let mut row = original.matches[0].clone();
                 row.media_time = src[k].media_time;
-                row.frame_index = k;
+                row.frame_index = k + usize::from(case == 7);
                 row.presented_frames = src[k].presented_frames;
                 row
             }).collect();
             let (_, report) = clock.select_by_clock(
                 &mut rows, &own, &captured, &mut HashMap::new(), 0,
             ).unwrap();
-            assert_eq!(report.recovered, if case == 0 { 2 } else { 1 });
+            let both = matches!(case, 0 | 5 | 7);
+            assert_eq!(report.recovered, if both { 2 } else { 1 }, "case {case}");
             assert_eq!(rows[0].presented_frames, Some(1));
-            assert_eq!(rows.last().unwrap().presented_frames, Some(if case == 0 { 32 } else { 31 }));
+            assert_eq!(rows.last().unwrap().presented_frames, Some(if both { 32 } else { 31 }));
+            if both {
+                assert_eq!(rows[0].frame_index, usize::from(case == 7));
+                assert_eq!(rows.last().unwrap().frame_index, 31 + usize::from(case == 7));
+            }
         }
     }
 
