@@ -5,9 +5,9 @@
 //
 // 決まりは .claude/rules/frames.md「ビューアのコマ送り」。**位置は時刻ではなく表の行で持つ。**
 import { useEffect, useRef, useState } from 'react'
-import { FRAME_EPS, addPendingStep, estimatedStepTarget, findFrameIdx, isClipUnreliable } from './frameTable'
+import { FRAME_EPS, addPendingStep, estimatedStepTarget, isClipUnreliable } from './frameTable'
 import { buildGapIndex, frameReadout, type GapIndex, type ReadoutKind } from './frameReadout'
-import { frameSeekSec, stepFramePos, type FramePos } from './frameStep'
+import { frameSeekSec, shownFramePos, stepFramePos, stoppedAtSec, type FramePos } from './frameStep'
 import { useT, type Translate } from '../i18n'
 import { useLatestRef } from '../hooks/useLatestRef'
 import type { ClipFrames } from '../../../shared/api.video'
@@ -67,8 +67,11 @@ export function useFramePosition({
   // 自分のコマ送りによるシークかどうか。自分で動かした直後に外部同期（onSeeked）が
   // 添字を引き直すと、上と同じ書き戻しが起きるため 1 回だけ読み飛ばす。
   const selfSeekRef = useRef(false)
-  // タイムシートへ打つために止めた位置を、次に流すまで動かさない（stopHere）。
+  // 次に流すまで動かさない位置か。タイムシートへ打つために止めた位置（stopHere）と、コマ送りや行のクリックで
+  // 選んだ位置。再生中に押すと、止めた知らせ（pause）や絵が映った知らせが後から届くので、それで動かさない。
   const heldRef = useRef(false)
+  // 再生中、最後に「映った」と知らされた絵の時刻。
+  const shownSecRef = useRef<number | null>(null)
   // 最後にタイムシートへ知らせた位置（同じ位置を二度知らせないため）。
   const lastNotifiedFrameRef = useRef<string | null>(null)
   // コマ表の取得が終わるまでに押されたコマ送りの正味の量（MAX_PENDING_STEPS で頭打ち）。
@@ -111,6 +114,7 @@ export function useFramePosition({
     lastNotifiedFrameRef.current = null
     selfSeekRef.current = false
     heldRef.current = false
+    shownSecRef.current = null
     pendingStepsRef.current = 0
     setFrameEnd(null)
     if (!preloadFrameTable) { setReadoutKind('off'); return }
@@ -151,11 +155,20 @@ export function useFramePosition({
   // 「分からなければ 0 コマ目」になっていた——再生し終えた位置から押しても先頭に居ることに
   // されるので、端の判定が 1 周ぶん遅れていた）。
   function currentFrameIdx(): number {
-    if (frameIdxRef.current !== null) return frameIdxRef.current
+    return currentPos().idx
+  }
+
+  function currentPos(): FramePos {
+    if (frameIdxRef.current !== null) return { idx: frameIdxRef.current, gap: gapOffsetRef.current }
     const v = videoRef.current
-    const pts = framesRef.current?.pts
-    if (!v || !pts || pts.length === 0) return 0
-    return findFrameIdx(pts, v.currentTime)
+    const frames = framesRef.current
+    if (!v || !frames || frames.pts.length === 0) return { idx: 0, gap: 0 }
+    return shownFramePos(frames, v.currentTime, missingAfter, stepSec)
+  }
+
+  function setPos(pos: FramePos): void {
+    frameIdxRef.current = pos.idx
+    gapOffsetRef.current = pos.gap
   }
 
   function markSelfSeek(): void {
@@ -170,20 +183,21 @@ export function useFramePosition({
       if (!v || !v.seeking) selfSeekRef.current = false
       return
     }
-    const pts = framesRef.current?.pts
-    if (!v || !pts || pts.length === 0) return
-    const idx = findFrameIdx(pts, v.currentTime)
+    const frames = framesRef.current
+    if (!v || !frames || frames.pts.length === 0) return
+    const pos = shownFramePos(frames, v.currentTime, missingAfter, stepSec)
     // **流れている間の添字は残さない。** 着いた先からすぐ動き出すので、残せばその瞬間に
     // 古くなる。null にしておけば、次に押したときの位置から引き直される（onPlay と同じ理由）。
-    frameIdxRef.current = v.paused ? idx : null
-    // シークバーや再生で動いた位置からは、録画に無い仮想位置を復元できない。
-    gapOffsetRef.current = 0
-    updateFrameReadout(idx, 0)
+    if (v.paused) setPos(pos)
+    else { frameIdxRef.current = null; gapOffsetRef.current = 0 }
+    shownSecRef.current = null
+    updateFrameReadout(pos.idx, pos.gap)
   }
 
   // 現在の再生位置からコマ表示を引き直す（添字がまだ確定していない場合も含む）。
   function refreshFrameReadout(): void {
-    updateFrameReadout(currentFrameIdx(), gapOffsetRef.current)
+    const { idx, gap } = currentPos()
+    updateFrameReadout(idx, gap)
   }
 
   // コマ表示を書き換える。**何を出すかは frameReadout.ts が決める**（そちらでテストする）。
@@ -220,7 +234,7 @@ export function useFramePosition({
 
   // 今の位置から delta コマ先。ビューアは抜けでも止まる（frameStep.ts の stepFramePos）。
   function stepFromHere(delta: number, total: number): FramePos {
-    return stepFramePos({ idx: currentFrameIdx(), gap: gapOffsetRef.current }, delta, total, { missingAfter })
+    return stepFramePos(currentPos(), delta, total, { missingAfter })
   }
 
   // 動画の長さ（シーク先を収める上限）。読み込み前は十分大きい数。
@@ -239,8 +253,8 @@ export function useFramePosition({
     if (frames && frames.pts.length > 0) {
       const cur = currentFrameIdx()
       const { idx: next, gap: nextGap } = stepFromHere(delta, frames.pts.length)
-      frameIdxRef.current = next
-      gapOffsetRef.current = nextGap
+      setPos({ idx: next, gap: nextGap })
+      heldRef.current = true
       // 端でも表示だけは更新する。「719 / 719」で止まっていれば、壊れているのではなく
       // 端まで来たのだと分かる（以前は無反応で、どちらか区別できなかった）。
       updateFrameReadout(next, nextGap)
@@ -289,12 +303,13 @@ export function useFramePosition({
     const frames = framesRef.current
     if (!v || !frames || frames.pts.length === 0) return
     const next = Math.max(0, Math.min(idx, frames.pts.length - 1))
-    const moved = next !== currentFrameIdx() || gapOffsetRef.current !== 0
-    frameIdxRef.current = next
-    gapOffsetRef.current = 0
+    const cur = currentPos()
+    const moved = next !== cur.idx || cur.gap !== 0
+    setPos({ idx: next, gap: 0 })
     updateFrameReadout(next, 0)
     if (!moved) return
     v.pause()
+    heldRef.current = true
     const target = frameSeekSec(frames, next, stepSec, seekLimit(v))
     if (onSeekFrameRef.current?.(next, target, 0)) return
     selfSeekRef.current = true
@@ -317,16 +332,21 @@ export function useFramePosition({
     v.currentTime = target
   }
 
-  // 再生が止まった。追っていた添字が再生位置と 2 行以上離れていれば、再生位置から引き直す。
-  // 絵が映った知らせが途切れると添字だけ古いまま残り、寄せる絵が何コマも前へ戻る。1 行の差は
-  // 絵が再生位置より先に映っただけなので、映った方（追っていた添字）を使う。
+  // 再生が止まった。居るコマを、最後に映った絵から決める。絵が映った知らせが途切れると古いまま残り、
+  // 寄せる絵が何コマも前へ戻るので、離れていれば再生位置から引き直す（stoppedAtSec）。
   function playbackStopped(): void {
     if (heldRef.current) return
     const v = videoRef.current
-    const pts = framesRef.current?.pts
-    if (!v || !pts || pts.length === 0) return
-    const idx = findFrameIdx(pts, v.currentTime)
-    if (frameIdxRef.current === null || Math.abs(frameIdxRef.current - idx) > 1) frameIdxRef.current = idx
+    const frames = framesRef.current
+    if (!v || !frames || frames.pts.length === 0) return
+    // 再生終了時は最後の表示通知が届かなくても、撮り逃しを含む末尾の行に留まる。
+    if (v.ended) {
+      setPos({ idx: frames.pts.length - 1, gap: 0 })
+      heldRef.current = true
+      return
+    }
+    const sec = stoppedAtSec(frames, shownSecRef.current, v.currentTime, missingAfter, stepSec)
+    setPos(shownFramePos(frames, sec, missingAfter, stepSec))
   }
 
   // タイムシートへ打つ直前に呼ぶ。流れていれば止め、いま映っているコマを返す。
@@ -340,7 +360,7 @@ export function useFramePosition({
       heldRef.current = true
     }
     refreshFrameReadout()
-    return { idx: currentFrameIdx(), gap: gapOffsetRef.current }
+    return currentPos()
   }
 
   // **流れ始めたらコマ送りの添字を捨てる。** 位置は seeked を出さずに進むので、
@@ -349,6 +369,7 @@ export function useFramePosition({
   // （コマ表示も、止めた瞬間に古い番号が出ていた）。
   function forgetPosition(): void {
     heldRef.current = false
+    shownSecRef.current = null
     frameIdxRef.current = null
     gapOffsetRef.current = 0
   }
@@ -359,8 +380,10 @@ export function useFramePosition({
   // 「撮り逃し / 要注意」の注記も高速に明滅して読めたものではなくなる。
   function followPlayback(mediaTime: number): void {
     if (heldRef.current) return
-    const pts = framesRef.current?.pts
-    if (pts && pts.length > 0) { frameIdxRef.current = findFrameIdx(pts, mediaTime); gapOffsetRef.current = 0 }
+    const frames = framesRef.current
+    if (!frames || frames.pts.length === 0) return
+    shownSecRef.current = mediaTime
+    setPos(shownFramePos(frames, mediaTime, missingAfter, stepSec))
   }
 
   return {

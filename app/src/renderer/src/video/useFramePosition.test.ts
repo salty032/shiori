@@ -9,10 +9,10 @@ import { useFramePosition } from './useFramePosition'
 
 afterEach(cleanup)
 
-async function setup() {
+async function setup(over: Partial<ClipFrames> = {}) {
   // 表は偶数枚目だけを使う（24fps の 0,2,4,… 枚目）。
-  const pts = Array.from({ length: 12 }, (_, k) => (2 * k) / 24)
-  const frames: ClipFrames = { pts, dur: pts.map(() => 1 / 24), sourceBased: true, quality: pts.map(() => 0), gaps: [] }
+  const pts = over.pts ?? Array.from({ length: 12 }, (_, k) => (2 * k) / 24)
+  const frames: ClipFrames = { pts, dur: pts.map(() => 1 / 24), sourceBased: true, quality: pts.map(() => 0), gaps: [], ...over }
   vi.stubGlobal('api', { getClipFrames: async () => frames })
   const video = document.createElement('video')
   const { result } = renderHook(() => useFramePosition({
@@ -43,14 +43,14 @@ describe('playbackStopped', () => {
   })
 })
 
+function playing(video: HTMLVideoElement): void {
+  let paused = false
+  Object.defineProperty(video, 'paused', { get: () => paused })
+  video.pause = () => { paused = true }
+}
+
 // タイムシートへ打つ直前に止める口。返した行と、その後に画面へ出る行が食い違うと、別のコマに記入が入る。
 describe('stopHere', () => {
-  function playing(video: HTMLVideoElement): void {
-    let paused = false
-    Object.defineProperty(video, 'paused', { get: () => paused })
-    video.pause = () => { paused = true }
-  }
-
   it('再生を止め、映っていたコマを返す', async () => {
     const { video, position } = await setup()
     playing(video)
@@ -73,5 +73,90 @@ describe('stopHere', () => {
     position.forgetPosition()                // もう一度流せば、また追いかける
     position.followPlayback(12 / 24)
     expect(position.currentFrameIdx()).toBe(6)
+  })
+})
+
+// 撮り逃しの行は手前のコマと同じ時刻。時刻から決めると、絵のあるコマで止めても撮り逃しに居ることになり、打った番号が捨てられる。
+describe('撮り逃しと抜けのある録画', () => {
+  // 0〜4、撮り逃し 2 行（4 と同じ絵・同じ時刻）、7、抜け 3 コマ、11、12
+  const holes = {
+    pts: [0, 1, 2, 3, 4, 4, 4, 7, 11, 12].map((f) => f / 24),
+    quality: [0, 0, 0, 0, 0, 1, 1, 0, 0, 0] as ClipFrames['quality'],
+    gaps: [{ afterIndex: 7, missing: 3, measured: true, animeMissing: 3 }],
+  }
+
+  it('絵のあるコマで止めたら、同じ時刻の撮り逃しではなく、そのコマに居る', async () => {
+    const { video, position } = await setup(holes)
+    playing(video)
+    position.followPlayback(4 / 24)
+    video.currentTime = 4.3 / 24
+    expect(position.stopHere()).toEqual({ idx: 4, gap: 0 })
+  })
+
+  it('抜けの途中の絵で止めたら抜けの中に居る（手前のコマにしない）。絵は手前のコマに寄せる', async () => {
+    const { video, position } = await setup(holes)
+    playing(video)
+    position.followPlayback(9 / 24)
+    video.currentTime = 9.4 / 24
+    expect(position.stopHere()).toEqual({ idx: 7, gap: 2 })
+    position.snapToShownFrame()
+    expect(video.currentTime).toBeCloseTo(7.5 / 24, 6)
+    position.syncFrameIdx()                   // 寄せたシークが着いても、抜けの中のまま
+    expect(position.stopHere()).toEqual({ idx: 7, gap: 2 })
+    position.moveFrames(1)
+    expect(position.stopHere()).toEqual({ idx: 7, gap: 3 })
+  })
+
+  it('コマ送りで選んだ撮り逃しのコマは、時刻が同じでも手前へ戻さない', async () => {
+    const { video, position } = await setup(holes)
+    position.goToFrame(4)
+    position.syncFrameIdx()
+    position.moveFrames(1)
+    position.syncFrameIdx()
+    position.refreshFrameReadout()
+    position.snapToShownFrame()
+    expect(position.stopHere()).toEqual({ idx: 5, gap: 0 })
+    position.moveFrames(1)
+    expect(position.stopHere()).toEqual({ idx: 6, gap: 0 })
+    position.moveFrames(-2)
+    expect(position.stopHere()).toEqual({ idx: 4, gap: 0 })
+    expect(video.currentTime).toBeCloseTo(4.5 / 24, 6)
+  })
+
+  it('再生中にコマ送りしたとき、後から届く停止と絵の知らせで、選んだコマから動かない', async () => {
+    for (const steps of [1, 2]) {
+      const { video, position } = await setup(holes)
+      playing(video)
+      position.followPlayback(4 / 24)
+      video.currentTime = 4.3 / 24
+      for (let i = 0; i < steps; i++) position.moveFrames(1)
+      position.followPlayback(7 / 24)
+      position.playbackStopped()
+      expect(position.stopHere()).toEqual({ idx: 4 + steps, gap: 0 })
+      cleanup()
+    }
+  })
+
+  it('終了時に表示通知が途切れても、遅れて届いても、末尾の番号を保つ', async () => {
+    const { video, position } = await setup({ pts: [0, 1, 2, 2].map((f) => f / 24), quality: [0, 0, 0, 1] })
+    position.followPlayback(1 / 24)
+    video.currentTime = 3 / 24
+    Object.defineProperty(video, 'ended', { value: true })
+    position.playbackStopped()
+    expect(position.currentFrameIdx()).toBe(3)
+    position.followPlayback(2 / 24)
+    expect(position.currentFrameIdx()).toBe(3)
+    position.forgetPosition()
+    position.followPlayback(0)
+    expect(position.currentFrameIdx()).toBe(0)
+  })
+
+  it('最後まで流れたときは、最後のコマが撮り逃しでも最後の番号にする', async () => {
+    const { video, position } = await setup({ pts: [0, 1, 1].map((f) => f / 24), quality: [0, 0, 1] })
+    position.followPlayback(1 / 24)
+    video.currentTime = 2 / 24
+    Object.defineProperty(video, 'ended', { value: true })
+    position.playbackStopped()
+    expect(position.currentFrameIdx()).toBe(2)
   })
 })

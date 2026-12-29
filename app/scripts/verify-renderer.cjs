@@ -208,14 +208,14 @@ async function checkFrameStepping(evaluate, until, click, mouseClick) {
   const key = (target, k) => `${target}.dispatchEvent(new KeyboardEvent('keydown', { key: '${k}', bubbles: true }))`
 
   // タイムシート：再生中に打つと、止まって、見えている絵のコマに入る（再生を始めたコマではない）。
-  // 7 枚目は撮り逃し（6 枚目と同じ絵）。前からある記入を消せるが、新しくは打てない。
+  // 7 枚目は撮り逃し（6 枚目と同じ絵）。前からある記入を消せるが、新しくは打てない。18 枚目は抜け。
   async function checkTimesheet() {
     const send = (k, init = '') => evaluate(`void document.body.dispatchEvent(new KeyboardEvent('keydown', { key: '${k}', ${init} bubbles: true, cancelable: true }))`)
     await evaluate(`void (() => {
       window.smokeSheetApi = { frames: window.api.getClipFrames, get: window.api.getTimesheet, save: window.api.saveTimesheet }
-      const f = Array.from({ length: 24 }, (_, i) => i)
+      const f = Array.from({ length: 24 }, (_, i) => i).filter(i => i !== 18)
       window.api.getClipFrames = async () => ({ pts: f.map(i => (i === 7 ? 6 : i) / 24), dur: f.map(() => 1 / 24),
-        sourceBased: true, quality: f.map(i => i === 7 ? 1 : 0), gaps: [] })
+        sourceBased: true, quality: f.map(i => i === 7 ? 1 : 0), gaps: [{ afterIndex: 17, missing: 1, measured: true, animeMissing: 1 }] })
       window.api.getTimesheet = async () => '[[2,"5"],[7,"9"]]'
       window.api.saveTimesheet = async (_id, data) => { window.smokeSheet = JSON.parse(data) }
       window.smokeSheet = [[2, '5'], [7, '9']]
@@ -283,7 +283,37 @@ async function checkFrameStepping(evaluate, until, click, mouseClick) {
     await send('6')
     await send('Home')
     await settled()
-    expectFrames('sheet Home commits at end', [await row(), (await sheet()).at(-1)], [0, '23:6'])
+    expectFrames('sheet Home commits at end', [await row(), (await sheet()).at(-1)], [0, '22:6'])
+    // 撮り逃しのすぐ手前（6 枚目）が映っているときに打てば 6 枚目に入る。次の絵（表に無い 7 枚目）を見て打っても、
+    // 6 枚目には入らない。流しながらコマ送りで選んだ撮り逃しのコマは、止まった後も手前へ戻らない。
+    const label = () => evaluate(`[...document.querySelectorAll('span')].map(e => e.textContent).filter(t => /^コマ \\d+ /.test(t)).pop() ?? ''`)
+    const pressAt = async (f, k) => {
+      await send('Home')
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      await until(`!${video}.seeking`)
+      await evaluate(`void (${video}.playbackRate = 0.25, document.body.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true })))`)
+      await evaluate(playUntil(`f >= ${f}`).replace('v.pause()', `document.body.dispatchEvent(new KeyboardEvent('keydown', { key: '${k}', bubbles: true, cancelable: true }))`))
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      await until(`!${video}.seeking`)
+      return Number(/\d+/.exec(await label())?.[0]) - 1
+    }
+    const before = await sheet()
+    expectFrames('sheet typed on the picture before a missed frame', [await pressAt(6, '3')], [6])
+    await send('Enter')
+    expectFrames('sheet entry before a missed frame', (await sheet()).filter((m) => !before.includes(m)), ['6:3'])
+    await send('ArrowUp')
+    await send('Backspace')
+    expectFrames('sheet typed on a picture outside the table', [await pressAt(7, '3')], [7])
+    await send('Enter')
+    expectFrames('sheet has no entry for that picture', await sheet(), before)
+    // 抜けの途中の絵を見て打っても、手前（17 枚目）に入らない。番号は抜けの中、絵は手前のコマのものになる。
+    expectFrames('sheet typed on a picture inside a gap', [await pressAt(18, '3')], [18])
+    const inGap = await evaluate(brightness)
+    expectFrames('picture shown inside a gap', [levels.reduce((best, l, f) => (Math.abs(l - inGap) < Math.abs(levels[best] - inGap) ? f : best), 0)], [17])
+    await send('Enter')
+    expectFrames('sheet has no entry for a gap', await sheet(), before)
+    expectFrames('frame step onto a missed frame while playing', [await pressAt(6, '.')], [7])
+    await evaluate(`void (${video}.playbackRate = 1)`)
     await evaluate(`void Object.assign(window.api, { getClipFrames: window.smokeSheetApi.frames, getTimesheet: window.smokeSheetApi.get, saveTimesheet: window.smokeSheetApi.save })`)
     await send('Escape')
     await until(`!document.querySelector('[data-timesheet]')`)

@@ -3,6 +3,7 @@ import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { encodeTimesheet } from '../../../shared/timesheet'
 import { FRAME_QUALITY, type ClipFrames } from '../../../shared/api.video'
+import { useFramePosition } from '../video/useFramePosition'
 import { useModal } from './useModal'
 import { useTimesheet } from './useTimesheet'
 
@@ -375,5 +376,55 @@ describe('押し間違いで消えないように', () => {
     expect([result.current.visible, result.current.marks.length]).toEqual([true, 1])
     modal.unmount()
     expect(press('Backspace')).toBe(true)
+  })
+})
+
+// ビューアの位置とつないで、流しながら打つ。見ていた絵と違うコマに入ると、コマ数を数え間違える。
+describe('再生中に、撮り逃しと抜けの近くで打ったとき', () => {
+  // 0〜4、撮り逃し（4 と同じ絵・同じ時刻）、6、抜け 3 コマ、10〜
+  const src = [0, 1, 2, 3, 4, 4, 6, ...Array.from({ length: 73 }, (_, i) => 10 + i)]
+  const table: ClipFrames = {
+    rowKey: 'k', sourceBased: true, pts: src.map((f) => f / 24), dur: src.map(() => 1 / 24),
+    quality: src.map((_, i) => (i === 5 ? FRAME_QUALITY.reused : FRAME_QUALITY.captured)),
+    gaps: [{ afterIndex: 6, missing: 3, measured: true, animeMissing: 3 }],
+  }
+
+  async function typeWhilePlaying(f: number): Promise<string | undefined> {
+    getTimesheet.mockResolvedValue(null)
+    vi.stubGlobal('api', { getTimesheet, saveTimesheet, getClipFrames: async () => table })
+    const video = document.createElement('video')
+    let paused = false
+    Object.defineProperty(video, 'paused', { get: () => paused })
+    video.pause = () => { paused = true }
+    const { result } = renderHook(() => {
+      const sheet = useTimesheet(1, 24)
+      const position = useFramePosition({
+        videoRef: { current: video }, id: 1, preloadFrameTable: true, stepSec: 1 / 24, clipSource: 'capture', clipFps: 24,
+        onFramesReady: sheet.onFramesReady, onFrameIndex: sheet.onFrameIndex, onManualStep: () => {},
+      })
+      if (!position.frameLabelRef.current) (position.frameLabelRef as { current: HTMLSpanElement | null }).current = document.createElement('span')
+      return { sheet, position }
+    })
+    await waitFor(() => expect(result.current.sheet.ready).toBe(true))
+    const at = result.current.position
+    act(() => {
+      result.current.sheet.bindPlayer({ stepFrame: at.stepFrame, goToFrame: at.goToFrame, stopHere: at.stopHere })
+      result.current.sheet.setOpen(true)
+    })
+    act(() => { at.followPlayback(f / 24); video.currentTime = (f + 0.3) / 24 })
+    for (const key of ['5', 'Enter']) act(() => { result.current.sheet.handleKey(new KeyboardEvent('keydown', { key })) })
+    return (saveTimesheet.mock.calls.at(-1) as unknown as [number, string] | undefined)?.[1]
+  }
+
+  it('絵のあるコマで打てば、次のコマが撮り逃しでも、そのコマに入る', async () => {
+    expect(await typeWhilePlaying(4)).toBe(encodeTimesheet([{ frame: 4, value: '5' }]))
+  })
+
+  it.each([5, 7, 8, 9])('表に無い絵（%i 枚目）を見て打っても、手前のコマに入らない', async (f) => {
+    expect(await typeWhilePlaying(f)).toBeUndefined()
+  })
+
+  it('抜けを抜けた最初のコマで打てば、そのコマに入る', async () => {
+    expect(await typeWhilePlaying(10)).toBe(encodeTimesheet([{ frame: 7, value: '5' }]))
   })
 })

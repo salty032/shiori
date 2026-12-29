@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { frameSeekSec, stepFramePos, type FramePos } from './frameStep'
+import { frameSeekSec, shownFramePos, stepFramePos, stoppedAtSec, type FramePos } from './frameStep'
 
 const S = 1 / 24
 // 6 行目は撮り逃し（5 行目と同じ時刻）。10 行目の後ろに 2 コマの抜け。
@@ -70,5 +70,77 @@ describe('frameSeekSec - 映すためのシーク先', () => {
   it('動画の長さを超えない・負にならない', () => {
     expect(frameSeekSec({ pts, dur: pts.map(() => S) }, total - 1, S, 13 * S)).toBeCloseTo(13 * S, 9)
     expect(frameSeekSec({ pts: [0], dur: [S] }, 0, S, 0)).toBe(0)
+  })
+})
+
+// 再生やシークバーで着いた時刻から、見えている絵のコマを決める。間違えると、見ていた絵と違うコマに記入が入る。
+describe('shownFramePos - 映っている絵のコマ', () => {
+  // 1 コマ目〜: 撮れた 0〜5、撮り逃し 2 行（5 と同じ時刻）、8、抜け 3 コマ、12、13
+  const table = {
+    pts: [0, 1, 2, 3, 4, 5, 5, 5, 8, 12, 13].map((f) => f * S),
+    dur: Array.from({ length: 11 }, () => S),
+    quality: [0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0],
+  }
+  const missing = (idx: number): number => (idx === 8 ? 3 : 0)
+  const at = (f: number, over: Partial<typeof table> = {}): FramePos => shownFramePos({ ...table, ...over }, f * S, missing, S)
+
+  it('撮れたコマの絵が映っている間は、後ろに並ぶ撮り逃しではなく、そのコマ', () => {
+    expect([5, 5.4, 5.9].map((f) => at(f))).toEqual(Array(3).fill({ idx: 5, gap: 0 }))
+    // 録画の絵が次に変わるまで長く映っているなら、その間ずっと。
+    const dur = table.dur.map((d, i) => (i >= 5 && i <= 7 ? 3 * S : d))
+    expect(at(7.5, { dur })).toEqual({ idx: 5, gap: 0 })
+  })
+
+  it('撮り逃しの間に表に無い絵が映っていたら、手前のコマにしない', () => {
+    expect([6.1, 7.1].map((f) => at(f))).toEqual([{ idx: 6, gap: 0 }, { idx: 7, gap: 0 }])
+  })
+
+  it('抜けの間に映っている絵は、抜けの何コマ目か。手前のコマの絵が続いている間は手前のコマ', () => {
+    expect([8, 8.9, 9.1, 10.1, 11.1, 11.9, 12].map((f) => at(f))).toEqual([
+      { idx: 8, gap: 0 }, { idx: 8, gap: 0 }, { idx: 8, gap: 1 }, { idx: 8, gap: 2 }, { idx: 8, gap: 3 }, { idx: 8, gap: 3 }, { idx: 9, gap: 0 },
+    ])
+    const dur = table.dur.map((d, i) => (i === 8 ? 4 * S : d))
+    expect(at(11, { dur })).toEqual({ idx: 8, gap: 0 })
+  })
+
+  it('撮り逃しの直後に抜けが続く所も、順に数える', () => {
+    const after = (idx: number): number => (idx === 7 ? 2 : 0)
+    // 5(絵) 6,7(撮り逃し) 抜け 2 コマ、次は 10 コマ目の位置
+    const pts = [0, 1, 2, 3, 4, 5, 5, 5, 10, 11, 12].map((f) => f * S)
+    expect([5.5, 6.1, 7.1, 8.1, 9.1, 10].map((f) => shownFramePos({ ...table, pts }, f * S, after, S))).toEqual([
+      { idx: 5, gap: 0 }, { idx: 6, gap: 0 }, { idx: 7, gap: 0 }, { idx: 7, gap: 1 }, { idx: 7, gap: 2 }, { idx: 8, gap: 0 },
+    ])
+  })
+
+  it('先頭の撮り逃しは後ろのコマの絵を借りている。絵の持ち主がどこにも無ければ撮り逃しのまま', () => {
+    const lead = { pts: [0, 0, 1].map((f) => f * S), dur: [S, S, S] }
+    expect(shownFramePos({ ...lead, quality: [1, 0, 0] }, 0, () => 0, S)).toEqual({ idx: 1, gap: 0 })
+    expect(shownFramePos({ ...lead, quality: [0, 0, 0] }, 0, () => 0, S)).toEqual({ idx: 0, gap: 0 })
+    expect(lead.pts.length && shownFramePos({ ...lead, quality: [1, 1, 0] }, 0.5 * S, () => 0, S).idx).toBeLessThan(2)
+  })
+
+  it('抜けも撮り逃しも無ければ、これまでと同じ行', () => {
+    const pts = [0, 2, 4, 6].map((f) => f * S)
+    // 表が使わない絵（奇数枚目）で止まっても、その番号のコマ。
+    expect([0, 1.5, 2, 3.5, 6, 9].map((f) => shownFramePos({ pts, dur: pts.map(() => S) }, f * S, () => 0, S).idx)).toEqual([0, 0, 1, 1, 3, 3])
+  })
+})
+
+describe('stoppedAtSec - 映った知らせと再生位置のどちらを信じるか', () => {
+  const pts = [0, 1, 2, 2, 2, 5, 9, 10].map((f) => f * S)
+  const table = { pts, dur: [1, 1, 3, 3, 3, 1, 1, 1].map((n) => n * S), quality: [0, 0, 0, 1, 1, 0, 0, 0] }
+  const missing = (idx: number): number => (idx === 5 ? 3 : 0)
+  const pick = (shown: number | null, now: number): number => Math.round(stoppedAtSec(table, shown === null ? null : shown * S, now * S, missing, S) / S * 100) / 100
+
+  it('隣の絵なら映った方。撮り逃しの行が挟まっていても、絵が隣なら同じ', () => {
+    expect([pick(0, 1.1), pick(1, 0.9), pick(2, 5.1), pick(5, 4.9)]).toEqual([0, 1, 2, 5])
+  })
+
+  it('知らせが途切れて離れたら再生位置。抜けをまたぐときは 1 行の差でも離れている', () => {
+    expect([pick(null, 1.5), pick(0, 5.1), pick(5, 8.5), pick(5, 9.2)]).toEqual([1.5, 5.1, 8.5, 9.2])
+  })
+
+  it('抜けの中の絵を見て止めたなら、再生位置が次のコマに掛かっていても抜けの中', () => {
+    expect(pick(7, 9.2)).toBe(7)
   })
 })

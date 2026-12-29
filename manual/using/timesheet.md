@@ -34,7 +34,8 @@ While the sheet is open, the keys follow Toei Digital Timesheet.
 
 Moving to another cell with the arrow keys, `Home` or `End` confirms the number or symbol in the cell you leave. If you reach an edge and cannot move, you can keep typing. Press `Esc` before moving to cancel.
 
-If you type during playback, the video stops and the entry goes into the frame it stopped on.
+If you type during playback, the video stops and the entry goes into the frame whose picture you were seeing.
+If it stops on a missed frame or inside a gap, nothing is entered. The note next to the frame number tells you which it is.
 Pressing `Enter` without typing does not change a number you already entered. To switch it to a serial number, delete it with `Backspace`, then press `Enter`.
 
 ### Undo
