@@ -1,8 +1,11 @@
 @echo off
-rem 日常の開発エントリ。録画ごとの診断ファイルを frame-diag\ へ書き出し、テスト動画（frame-test\）を
-rem http://localhost:8790/ で配る（scripts\frame-test.cjs）。
-set ELECTRON_RUN_AS_NODE=
-set SHIORI_FRAME_DIAGNOSTICS_DIR=%~dp0frame-diag
+setlocal
+set "ELECTRON_RUN_AS_NODE="
+set "SHIORI_FRAME_DIAGNOSTICS_DIR=%~dp0frame-diag"
 cd /d "%~dp0app"
-if exist "%~dp0frame-test" start "" /b node scripts\frame-test.cjs serve
-npm run dev
+if exist "%~dp0frame-test" (
+    node -e "require('net').connect(8790,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))"
+    if errorlevel 1 start "" /b node scripts\frame-test.cjs serve
+)
+call "%~dp0tauri\scripts\start-dev.cmd"
+exit /b %errorlevel%
