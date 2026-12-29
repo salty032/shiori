@@ -20,8 +20,14 @@ pub fn recover_unreported_frames(rows: &mut Vec<StoredFrame>, signatures: &[Vec<
             continue;
         }
         let (Some(from), Some(to)) = (a.presented_frames, b.presented_frames) else { continue };
-        // The browser's own count and the media clock must both say that one frame is missing.
-        if to - from != 2 || ((b.media_time - a.media_time) / period).round() != 2.0 {
+        // A missing presentation report does not imply a single missing source
+        // position. Rounding 50 ms / 33 ms to two would put the midpoint
+        // between ticks of a 60 fps source. With millisecond timestamps a
+        // single interval and half a double interval can differ by up to 1 ms.
+        let gap = b.media_time - a.media_time;
+        if to - from != 2 || (gap / period).round() != 2.0
+            || (gap / 2.0 - period).abs() > 0.001 + 1e-9
+        {
             continue;
         }
         if let Some(index) = only_picture_between(signatures, a.frame_index, b.frame_index) {
@@ -181,6 +187,34 @@ mod tests {
         let mut different = table;
         restore_held_positions(&mut different, &pictures(&[1, 2, 3, 4, 5, 6, 7, 8]), &owners);
         assert_eq!(different[3].frame_index, 3);
+    }
+
+    #[test]
+    fn three_ticks_between_sparse_reports_have_no_middle_tick() {
+        let mut table = rows(|n| n);
+        // 60 Hz, mostly every other notification. A jump of two in the
+        // presentation counter need not span two source positions.
+        for (row, ms) in table.iter_mut().zip([0, 17, 50, 100, 133, 167, 183]) {
+            row.media_time = ms as f64 / 1000.0;
+        }
+        let before = table.clone();
+        assert_eq!(recover_unreported_frames(&mut table, &pictures(&[1, 2, 3, 4, 5, 6, 7, 8])), 0);
+        assert_eq!(table, before);
+    }
+
+    #[test]
+    fn rounded_timestamps_still_allow_one_missing_report() {
+        for fps in [23.976, 24., 25., 29.97, 30., 50., 59.94, 60.] {
+            for phase in 0..10 {
+                let mut table = rows(|n| n);
+                for row in &mut table {
+                    let ms = 1000.0 * row.frame_index as f64 / fps + phase as f64 / 10.0;
+                    row.media_time = ms.round() / 1000.0;
+                }
+                let images = pictures(&[1, 2, 3, 4, 5, 6, 7, 8]);
+                assert_eq!(recover_unreported_frames(&mut table, &images), 1, "{fps} phase {phase}");
+            }
+        }
     }
 
     #[test]
