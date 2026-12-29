@@ -97,7 +97,7 @@ fn score_rows(
         }
         _ => &[],
     };
-    let recovered = finish_picture_matching(&mut result.matches, &pictures, owners);
+    let recovered = finish_picture_matching(&mut result.matches, &pictures, owners, &masked, drawn);
     let fps = (if rate == 1 { 24000.0 } else { 30000.0 }) / 1001.0;
     let expected = |time: f64| (time * fps).round() as u32 + 1;
     let mut correct = 0;

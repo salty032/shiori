@@ -14,7 +14,7 @@ use crate::video::frames::{
 
 // ── frame-thumbs.ts constants ──
 const CANDIDATE_SPAN: isize = 2;
-const DECIDE_MARGIN: f64 = 0.02;
+pub(super) const DECIDE_MARGIN: f64 = 0.02;
 pub(super) const SAME_PICTURE: f64 = 0.995;
 /// Two browser pictures below this clearly differ. Kept apart from `SAME_PICTURE`: a change right at
 /// that line can fall on either side of it once recorded, and must not count as a repeated capture.
@@ -775,7 +775,7 @@ impl CaptureTiming<'_> {
     }
 }
 
-const CLOCK_SIMILARITY: f64 = 0.90;
+pub(super) const CLOCK_SIMILARITY: f64 = 0.90;
 /// Lower than `CLOCK_SIMILARITY`: here the time and the neighbouring frames already agree, and fine
 /// patterns shrink differently in the browser and in the recording (0.87 on real YouTube anime).
 /// Only a picture of something else must fail; the one real case scored 0.36.

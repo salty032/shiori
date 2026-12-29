@@ -1490,7 +1490,7 @@ pub fn verify_clip_frames(
     }
 
     let recovered = super::gap_pictures::finish_picture_matching(
-        &mut frames, &decoded.signatures, &capture_owners,
+        &mut frames, &decoded.signatures, &capture_owners, source_frames, drawn_at.unwrap_or_default(),
     );
     if recovered > 0 {
         log_info(&format!(

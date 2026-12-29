@@ -1,20 +1,71 @@
 //! Give a source frame the browser never reported its own picture back, when the recording has it.
 //! Rows are added only for pictures that were recorded; a frame is never made up from timing alone.
-use super::frames::{median_interval, FrameVerify, StoredFrame};
-use super::rematch::{cosine_sim, normalize_pixels, SAME_PICTURE};
+use super::frames::{median_interval, FrameVerify, SourceFrame, StoredFrame};
+use super::rematch::{
+    cosine_sim, decode_thumb, normalize_pixels, CLOCK_SIMILARITY, DECIDE_MARGIN, SAME_PICTURE,
+};
+
+// Sparse notifications can make the usual interval twice the source period.
+// Never infer a picture from that period alone: a shifted pair of endpoints
+// would put a real picture on the wrong source tick.
+fn confirmed_middle(
+    source: &[SourceFrame], drawn: &[f64], pictures: &[Vec<u8>],
+    a: &StoredFrame, b: &StoredFrame,
+) -> bool {
+    let (left, right) = (a.frame_index, b.frame_index);
+    if right.checked_sub(left) != Some(2) || drawn.len() != pictures.len() || right >= drawn.len() {
+        return false;
+    }
+    let tick = (b.media_time - a.media_time) * 500.0;
+    let times = &drawn[left..=right];
+    if !times.windows(2).all(|w| (w[1] - w[0] - tick).abs() < tick / 2.0)
+        || (times[2] - times[0] - 2.0 * tick).abs() >= tick / 2.0
+    {
+        return false;
+    }
+    let Ok(i) = source.binary_search_by(|f| f.media_time.total_cmp(&a.media_time)) else {
+        return false;
+    };
+    let Some(next) = source.get(i + 1) else { return false };
+    if next.media_time != b.media_time || next.seek_id != source[i].seek_id {
+        return false;
+    }
+    let Some(middle) = normalize_pixels(&pictures[left + 1]) else { return false };
+    [(left, &source[i]), (right, next)].iter().all(|&(index, frame)| {
+        let thumb = decode_thumb(frame.thumb.as_deref()).and_then(|v| normalize_pixels(&v));
+        let Some(reference) = thumb else { return false };
+        let Some(image) = normalize_pixels(&pictures[index]) else { return false };
+        if image.len() != reference.len() || middle.len() != image.len() {
+            return false;
+        }
+        let score = cosine_sim(&reference, &image);
+        score >= CLOCK_SIMILARITY && score - cosine_sim(&reference, &middle) >= DECIDE_MARGIN
+    })
+}
+
 
 /// Adds a row for each single unreported frame whose picture is unmistakable: both neighbours are
 /// captured, and exactly one picture unlike either of them was recorded in between. A held drawing
 /// looks the same as a missed capture, so those gaps stay gaps. Returns the number of added rows.
-pub fn recover_unreported_frames(rows: &mut Vec<StoredFrame>, signatures: &[Vec<u8>]) -> usize {
+fn recover_pictures(
+    rows: &mut Vec<StoredFrame>, signatures: &[Vec<u8>], source: &[SourceFrame], drawn: &[f64],
+) -> usize {
     let times: Vec<f64> = rows.iter().map(|r| r.media_time).collect();
     let period = median_interval(&times, true);
     if !(period > 0.0) {
         return 0;
     }
-    // Sparse reports may make four source ticks look like two. A finer
-    // timeline can veto a midpoint, never authorize a new one on its own.
     let source_period = super::frames::table_period_ms(&times, rows).map(|ms| ms / 1000.0);
+    // Only a single increasing timeline can identify the two source
+    // thumbnails by media time. Require all reports to fit the finer grid.
+    let sparse_tick = source_period.filter(|&tick| {
+        period >= 1.5 * tick && source.len() >= 20
+            && source.windows(2).all(|p| p[0].media_time < p[1].media_time && p[0].seek_id == p[1].seek_id)
+            && source.iter().all(|frame| {
+                let elapsed = frame.media_time - source[0].media_time;
+                (elapsed - (elapsed / tick).round() * tick).abs() <= 0.0015
+            })
+    });
     let mut found = Vec::new();
     for (k, pair) in rows.windows(2).enumerate() {
         let (a, b) = (&pair[0], &pair[1]);
@@ -28,9 +79,12 @@ pub fn recover_unreported_frames(rows: &mut Vec<StoredFrame>, signatures: &[Vec<
         // between ticks of a 60 fps source. With millisecond timestamps a
         // single interval and half a double interval can differ by up to 1 ms.
         let gap = b.media_time - a.media_time;
-        if to - from != 2 || (gap / period).round() != 2.0
-            || (gap / 2.0 - period).abs() > 0.001 + 1e-9
+        let double = |tick: f64| (gap / tick).round() == 2.0
+            && (gap / 2.0 - tick).abs() <= 0.001 + 1e-9;
+        if to.checked_sub(from) != Some(2)
             || source_period.is_some_and(|tick| (gap / tick).round() > 2.0)
+            || (!double(period) && !(sparse_tick.is_some_and(double)
+                && confirmed_middle(source, drawn, signatures, a, b)))
         {
             continue;
         }
@@ -84,8 +138,10 @@ pub(super) fn finish_picture_matching(
     rows: &mut Vec<StoredFrame>,
     pictures: &[Vec<u8>],
     owners: &[Option<i64>],
+    source: &[SourceFrame],
+    drawn: &[f64],
 ) -> usize {
-    let recovered = recover_unreported_frames(rows, pictures);
+    let recovered = recover_pictures(rows, pictures, source, drawn);
     restore_held_positions(rows, pictures, owners);
     recovered
 }
@@ -134,6 +190,10 @@ fn restore_held_positions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn recover_unreported_frames(rows: &mut Vec<StoredFrame>, signatures: &[Vec<u8>]) -> usize {
+        recover_pictures(rows, signatures, &[], &[])
+    }
 
     fn picture(seed: usize) -> Vec<u8> {
         (0..1024).map(|i| (((i * (seed * 13 + 7)) ^ (seed * 53)) % 256) as u8).collect()
@@ -210,6 +270,43 @@ mod tests {
         }
         let images: Vec<_> = (0..41).map(picture).collect();
         assert_eq!(recover_unreported_frames(&mut table, &images), 0);
+    }
+
+    #[test]
+    fn sparse_reports_need_one_recorded_tick_and_two_confirmed_ends() {
+        use base64::Engine as _;
+        let images: Vec<_> = (0..64).map(picture).collect();
+        let drawn: Vec<_> = (0..64).map(|n| n as f64 * 1000.0 / 60.0).collect();
+        let mut table = Vec::new();
+        let mut source = Vec::new();
+        let mut tick = 0;
+        for k in 0..36 {
+            let mut row = rows(|n| n)[0].clone();
+            row.frame_index = tick;
+            row.media_time = (drawn[tick].round()) / 1000.0;
+            row.presented_frames = Some(tick as i64);
+            source.push(SourceFrame {
+                media_time: row.media_time, display_at: drawn[tick], presented_at: None,
+                called_at: None, presented_frames: row.presented_frames, seek_id: None,
+                thumb: Some(base64::engine::general_purpose::STANDARD.encode(&images[tick])),
+            });
+            table.push(row);
+            tick += if k % 3 == 0 { 1 } else { 2 };
+        }
+        let mut shifted = images.clone();
+        shifted[1] = images[0].clone();
+        shifted[2] = images[1].clone();
+        shifted[3] = images[2].clone();
+        let mut wrong = table.clone();
+        finish_picture_matching(&mut wrong, &shifted, &[], &source, &drawn);
+        assert!(!wrong.iter().any(|r| r.frame_index == 2));
+        let mut late = drawn.clone();
+        late[2] = late[3] - 1.0;
+        let mut delayed = table.clone();
+        finish_picture_matching(&mut delayed, &images, &[], &source, &late);
+        assert!(!delayed.iter().any(|r| r.frame_index == 2));
+        assert_eq!(finish_picture_matching(&mut table, &images, &[], &source, &drawn), 23);
+        assert!(table.iter().enumerate().all(|(i, r)| r.frame_index == i));
     }
 
     #[test]
