@@ -30,7 +30,8 @@ describe('playbackStopped', () => {
     video.currentTime = 19.3 / 24            // 実際は 19 枚目まで流れていた
     position.playbackStopped()
     expect(position.currentFrameIdx()).toBe(9)
-    position.snapToShownFrame()
+    expect(video.currentTime).toBeCloseTo(19.3 / 24, 6)
+    position.stopHere()
     expect(video.currentTime).toBeCloseTo(18.5 / 24, 6)
   })
 
@@ -51,6 +52,26 @@ function playing(video: HTMLVideoElement): void {
 
 // タイムシートへ打つ直前に止める口。返した行と、その後に画面へ出る行が食い違うと、別のコマに記入が入る。
 describe('stopHere', () => {
+  it('末尾の停止中は録画時刻を保ち、記入時だけコマ表の絵に合わせる', async () => {
+    const { video, position } = await setup({ pts: [0, 6.983], dur: [0.04, 3.017] })
+    video.currentTime = 9.9
+    position.playbackStopped()
+    expect(video.currentTime).toBe(9.9)
+    expect(position.stopHere()).toEqual({ idx: 1, gap: 0 })
+    expect(video.currentTime).toBeCloseTo(8.4915, 6)
+  })
+
+  it('冒頭をシークした後は同じ行を選んでも表の絵に移る', async () => {
+    const { video, position } = await setup({ pts: [6.415, 6.469], dur: [0.054, 0.04] })
+    position.goToFrame(0)
+    position.syncFrameIdx()
+    video.currentTime = 3
+    position.syncFrameIdx()
+    expect(video.currentTime).toBe(3)
+    position.goToFrame(0)
+    expect(video.currentTime).toBeCloseTo(6.442, 6)
+  })
+
   it('再生を止め、映っていたコマを返す', async () => {
     const { video, position } = await setup()
     playing(video)
@@ -99,7 +120,6 @@ describe('撮り逃しと抜けのある録画', () => {
     position.followPlayback(9 / 24)
     video.currentTime = 9.4 / 24
     expect(position.stopHere()).toEqual({ idx: 7, gap: 2 })
-    position.snapToShownFrame()
     expect(video.currentTime).toBeCloseTo(7.5 / 24, 6)
     position.syncFrameIdx()                   // 寄せたシークが着いても、抜けの中のまま
     expect(position.stopHere()).toEqual({ idx: 7, gap: 2 })
@@ -114,7 +134,6 @@ describe('撮り逃しと抜けのある録画', () => {
     position.moveFrames(1)
     position.syncFrameIdx()
     position.refreshFrameReadout()
-    position.snapToShownFrame()
     expect(position.stopHere()).toEqual({ idx: 5, gap: 0 })
     position.moveFrames(1)
     expect(position.stopHere()).toEqual({ idx: 6, gap: 0 })

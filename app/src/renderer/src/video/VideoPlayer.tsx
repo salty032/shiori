@@ -267,7 +267,7 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
     onSeekFrame: handleManualSeekFrame,
   })
   const {
-    readout, readoutRef, frameLabelRef, framesRef, gapIndexRef, frameEnd,
+    readout, readoutRef, frameLabelRef, framesRef, gapIndexRef,
     currentFrameIdx, syncFrameIdx, stepFrame, goToFrame
   } = position
 
@@ -310,7 +310,7 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
   // 付け直さずに、呼ぶ時点の最新を使う。
   const frameActionsRef = useLatestRef({
     moveFrames: position.moveFrames, refreshFrameReadout: position.refreshFrameReadout, goToFrame, currentFrameIdx,
-    peekNextRow: position.peekNextRow, updateVcTime, stepSec, snapWhenStopped, markPlaybackEnd
+    peekNextRow: position.peekNextRow, updateVcTime, stepSec, markPlaybackEnd
   })
   const followPlaybackRef = useLatestRef(position.followPlayback)
 
@@ -343,8 +343,6 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
   }), [])
   // 掴んで動かしている間の、まだ出していない行き先（handleSeekPointerDown の注記）。
   const pendingScrubRef = useRef<number | null>(null)
-  // シークバーから指を離した。着いたら、そのコマが使っている絵へ寄せる（snapToFrameShown）。
-  const snapAfterScrubRef = useRef(false)
 
   function drainScrubSeek(): void {
     const v = videoRef.current
@@ -357,30 +355,12 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
   // 等速の再生もコマ再生も止め、いま映っているコマを返す。
   function stopHere(): FramePos {
     setFramePlay(false)
-    return position.stopHere()
-  }
-
-  // シークバーで止めた位置を、番号のコマが使っている絵へ寄せる（理由は useFramePosition の snapToShownFrame）。
-  function snapToFrameShown(): void {
-    snapAfterScrubRef.current = false
-    position.snapToShownFrame()
+    return position.stopHere(!stepInFlight() && !framePlayRef.current)
   }
 
   // コマ送りの移動がまだ動画の位置へ反映されていないか（先読みの絵を重ねている間・前のシーク待ち）。
   function stepInFlight(): boolean {
     return pendingVideoSyncRef.current !== null || pendingMissSeekRef.current !== null
-  }
-
-  // 止まっているなら、番号のコマが使っている絵へ寄せる。シークバーを掴んでいる間は指に逆らわず、
-  // コマ送り・コマ再生の途中は、そちらが同じ絵へ動かすので触らない。
-  function snapWhenStopped(): void {
-    const v = videoRef.current
-    if (!v || !v.paused || v.readyState < 2 || scrubbing || framePlayRef.current || stepInFlight()) return
-    // 自動再生が始まる前も paused なので、まだ一度も流れていなければ待つ。
-    if (v.autoplay && v.played.length === 0) return
-    const ended = v.ended
-    position.snapToShownFrame()
-    if (ended) markPlaybackEnd()
   }
 
   // 最後の絵の表示位置はそのままに、再生し切ったときだけ経過表示を総時間にする。
@@ -398,7 +378,6 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
     syncFrameIdx()
     drainScrubSeek()
     const v = videoRef.current
-    if (snapAfterScrubRef.current && v && !v.seeking) snapToFrameShown()
     if (!v || framePlayRef.current) return
     if (preloadFrameTable && v.paused && !v.seeking && framesRef.current && framesRef.current.pts.length > 0) {
       const landedRow = activeSeekRowRef.current ?? currentFrameIdx()
@@ -526,18 +505,9 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
     else { v.pause(); setFramePlay(true) }
   }
 
-  // シークバーの右端に当たる時刻。**コマ表があるうちは最後のコマの時刻**にする。
-  //
-  // duration を右端にすると、最後のコマ（例：109/109）に居ても右端との間に 1 コマ分の
-  // 隙間が残り、「コマは最後まで来ているのにバーは終わっていない」状態になる。
-  // その隙間は最後のコマが映り続けている時間で、そこへ飛んでも絵は変わらない——
-  // つまりバーの上で意味のある範囲は最初のコマから最後のコマまでしかない。
-  // 表が無いとき（詳細パネル・解析失敗）だけ従来どおり duration を右端にする。
-  //
-  // 代償：右端を掴んだときの飛び先が duration ではなく最後のコマになる。見える絵は同じだが、
-  // 時刻ラベル（本物の currentTime / duration を出す）とはコンマ以下がズレる。
+  // バーは録画全体を表す。最後の素材コマより後にも停止中の映像が続く。
   const seekEndRef = useRef(0)
-  seekEndRef.current = frameEnd ?? vcDuration
+  seekEndRef.current = vcDuration
 
   function seekRatio(t: number): number {
     const end = seekEndRef.current
@@ -586,11 +556,9 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
   //
   // playing も見る：再生中は書き換えを止めているので、止めた瞬間に最後のコマへ追いつかせる
   // 必要がある（これが無いと、再生して止めたときだけ古い番号が残る）。
-  // 絵も同じときに寄せる。録画ファイルには表が使わない絵（次のコマの絵のことがある）も入っていて、
-  // そこで止まると番号と違う絵が見え、タイムシートにも 1 コマ早く打ってしまう。
+  // 通常の停止・表の読み込みでは録画時刻を動かさない。
   useEffect(() => {
     frameActionsRef.current.refreshFrameReadout()
-    if (!playing) frameActionsRef.current.snapWhenStopped()
   }, [readout, t, playing, frameActionsRef])
 
   useEffect(() => {
@@ -679,9 +647,6 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
     // バーがホバーしていなくても出たままになる。
     const onUp = () => {
       setScrubbing(false)
-      // まだシーク中なら着いたとき（handleSeeked）に寄せる。もう着いていればここで寄せる。
-      snapAfterScrubRef.current = true
-      if (!videoRef.current?.seeking && pendingScrubRef.current === null) snapToFrameShown()
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
       window.removeEventListener('pointercancel', onUp)
@@ -733,7 +698,7 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
           }}
           // シークバー操作など、コマ送り以外で位置が動いたときに添字を引き直す。
           onSeeked={handleSeeked}
-          onLoadedData={() => { syncFrameIdx(); warmAtCurrent(0); snapWhenStopped() }}
+          onLoadedData={() => { syncFrameIdx(); warmAtCurrent(0) }}
           // 再生し終えたら**終端に残す**。以前はここで頭出しに戻していたため、
           // 最後まで見た瞬間にバーが左端へ飛び、コマ表示も 1 コマ目に戻っていた
           // （コマ再生で終わったときは最後のコマに留まるので、同じ「終わった」でも

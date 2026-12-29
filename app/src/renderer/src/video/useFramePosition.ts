@@ -95,8 +95,6 @@ export function useFramePosition({
   onFrameIndexRef.current = onFrameIndex
   const onSeekFrameRef = useRef(onSeekFrame)
   onSeekFrameRef.current = onSeekFrame
-  // 最後のコマの時刻（コマ表が取れているときだけ）。シークバーの右端に使う。
-  const [frameEnd, setFrameEnd] = useState<number | null>(null)
 
   function setReadoutKind(kind: ReadoutKind): void {
     readoutRef.current = kind
@@ -116,7 +114,6 @@ export function useFramePosition({
     heldRef.current = false
     shownSecRef.current = null
     pendingStepsRef.current = 0
-    setFrameEnd(null)
     if (!preloadFrameTable) { setReadoutKind('off'); return }
     setReadoutKind('loading')
     let canceled = false
@@ -129,7 +126,6 @@ export function useFramePosition({
       gapIndexRef.current = buildGapIndex(frames)
       // 判定は frameTable の isClipUnreliable が持つ（トリマーも同じものを読む）。
       unreliableRef.current = isClipUnreliable(frames)
-      setFrameEnd(frames && frames.pts.length > 0 ? frames.pts[frames.pts.length - 1] : null)
       setReadoutKind(!frames || frames.pts.length === 0 ? 'estimated' : frames.sourceBased ? 'source' : 'file')
       onFramesReadyRef.current?.(frames && frames.pts.length > 0 ? frames : null)
       const pending = pendingStepsRef.current
@@ -188,6 +184,7 @@ export function useFramePosition({
     const pos = shownFramePos(frames, v.currentTime, missingAfter, stepSec)
     // **流れている間の添字は残さない。** 着いた先からすぐ動き出すので、残せばその瞬間に
     // 古くなる。null にしておけば、次に押したときの位置から引き直される（onPlay と同じ理由）。
+    heldRef.current = false
     if (v.paused) setPos(pos)
     else { frameIdxRef.current = null; gapOffsetRef.current = 0 }
     shownSecRef.current = null
@@ -252,13 +249,14 @@ export function useFramePosition({
     const frames = framesRef.current
     if (frames && frames.pts.length > 0) {
       const cur = currentFrameIdx()
+      const aligned = heldRef.current && !v.ended
       const { idx: next, gap: nextGap } = stepFromHere(delta, frames.pts.length)
       setPos({ idx: next, gap: nextGap })
       heldRef.current = true
       // 端でも表示だけは更新する。「719 / 719」で止まっていれば、壊れているのではなく
       // 端まで来たのだと分かる（以前は無反応で、どちらか区別できなかった）。
       updateFrameReadout(next, nextGap)
-      if (next === cur) return
+      if (next === cur && aligned) return
       const target = frameSeekSec(frames, next, stepSec, seekLimit(v))
       if (onSeekFrameRef.current?.(next, target, delta)) return
       selfSeekRef.current = true
@@ -307,7 +305,7 @@ export function useFramePosition({
     const moved = next !== cur.idx || cur.gap !== 0
     setPos({ idx: next, gap: 0 })
     updateFrameReadout(next, 0)
-    if (!moved) return
+    if (!moved && heldRef.current && !v.ended) return
     v.pause()
     heldRef.current = true
     const target = frameSeekSec(frames, next, stepSec, seekLimit(v))
@@ -316,12 +314,7 @@ export function useFramePosition({
     v.currentTime = target
   }
 
-  // 止めた位置を、番号のコマが使っている絵へ寄せる（一時停止・開いた直後・再生し終えたとき・シークバーから指を離したとき）。
-  //
-  // **録画ファイルには素材 1 コマにつき 2 枚ほど絵があり、表が使うのはそのうち 1 枚だけ。**
-  // 使っていない方で止まると、その絵がもう次のコマのものであることがある（テスト動画の
-  // 録画で、行と行の間の 228 枚のうち 56 枚）。そのままだと番号は前のコマなのに絵は次のコマで、
-  // 1 コマ進めても同じ絵が出る。寄せる幅は最大 1 コマ。掴んでいる間は寄せない（指に逆らう）。
+  // 記入先を確定するときだけ、その行が使う絵へ合わせる。通常再生の停止では呼ばない。
   function snapToShownFrame(): void {
     const v = videoRef.current
     const frames = framesRef.current
@@ -352,12 +345,17 @@ export function useFramePosition({
   // タイムシートへ打つ直前に呼ぶ。流れていれば止め、いま映っているコマを返す。
   // **返したコマは、次に流すまで動かさない。** 止めた直後にも「絵が映った」知らせや pause の引き直しが
   // 遅れて届く。そこで 1 コマ動くと、記入したコマと画面に出るコマが食い違う。
-  function stopHere(): FramePos {
+  function stopHere(alignPicture = true): FramePos {
     const v = videoRef.current
     if (v && !v.paused) {
       v.pause()
       playbackStopped()
+    }
+    if (v && framesRef.current?.pts.length) {
+      // 表の読み込み直後は添字が未確定。シークする前に抜けの中の位置も固定する。
+      setPos(currentPos())
       heldRef.current = true
+      if (alignPicture) snapToShownFrame()
     }
     refreshFrameReadout()
     return currentPos()
@@ -394,7 +392,6 @@ export function useFramePosition({
     frameLabelRef,
     framesRef,
     gapIndexRef,
-    frameEnd,
     currentFrameIdx,
     markSelfSeek,
     syncFrameIdx,
@@ -403,7 +400,6 @@ export function useFramePosition({
     peekNextRow,
     stepFrame,
     goToFrame,
-    snapToShownFrame,
     playbackStopped,
     stopHere,
     forgetPosition,

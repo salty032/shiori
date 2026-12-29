@@ -372,7 +372,7 @@ async function checkFrameStepping(evaluate, until, click, mouseClick) {
   await evaluate(key('window', 'Escape'))
   await new Promise((resolve) => setTimeout(resolve, 180))
 
-  // 止めたら、番号のコマが使う絵を出す。表は 2,4,…,20 枚目だけを使い、0・1 枚目（表の始まる前）、奇数枚目、
+  // 通常再生では表にない絵の上でも時刻を保つ。表は 2,4,…,20 枚目だけを使い、0・1 枚目（表の始まる前）、奇数枚目、
   // 21 枚目より後ろ（最後のコマより後）は使わない絵。開いた直後・一時停止・再生し終えたときの 3 つを見る。
   const used = Array.from({ length: 10 }, (_, k) => 2 * k + 2)
   await evaluate(`void (() => {
@@ -382,13 +382,15 @@ async function checkFrameStepping(evaluate, until, click, mouseClick) {
     window.api.getClipFrames = () => new Promise((resolve) => { window.releaseSmokeFrames = () => resolve(table) })
     window.releaseSmokeFrames = null
   })()`)
-  async function expectStopped(what, number) {
+  async function expectStopped(what, number, sec, picture) {
     await new Promise((resolve) => setTimeout(resolve, 200))
     await until(`!${video}.seeking`)
     const text = await evaluate(`[...document.querySelectorAll('span')].map(e => e.textContent).filter(t => /^コマ \\d+ /.test(t)).pop() ?? ''`)
     const level = await evaluate(brightness)
     const shown = levels.reduce((best, l, f) => (Math.abs(l - level) < Math.abs(levels[best] - level) ? f : best), 0)
-    expectFrames(`${what} (number, picture)`, [Number(/\d+/.exec(text)?.[0]), shown], [number, used[number - 1]])
+    const time = await evaluate(`${video}.currentTime`)
+    if (Math.abs(time - sec) > 0.001) throw new Error(what + ': expected time ' + sec + ', got ' + time)
+    expectFrames(what + ' (number, picture)', [Number(/\d+/.exec(text)?.[0]), shown], [number, picture])
   }
   await evaluate(`document.querySelector('[data-img-id="1"]').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`)
   await until(`document.querySelectorAll('video').length === 2 && Boolean(window.releaseSmokeFrames)`)
@@ -396,16 +398,30 @@ async function checkFrameStepping(evaluate, until, click, mouseClick) {
   await evaluate(`void (${video}.pause(), ${video}.currentTime = 0)`)
   await until(`!${video}.seeking`)
   await evaluate(`window.releaseSmokeFrames()`)
-  await expectStopped('viewer opened before the first row', 1)
+  await expectStopped('viewer opened before the first row', 1, 0, 0)
+  // バーの中央は録画時間の半分。素材の最終コマの時刻に引きずられない。
+  await evaluate(`void (() => {
+    const label = [...${video}.parentElement.querySelectorAll('span')].find(e => /^\\d+:\\d+ \\/ \\d+:\\d+$/.test(e.textContent))
+    const track = label.previousElementSibling
+    const rect = track.getBoundingClientRect()
+    track.setPointerCapture = () => {}
+    track.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: rect.left + rect.width / 2 }))
+    window.dispatchEvent(new PointerEvent('pointerup'))
+  })()`)
+  await until(`!${video}.seeking`)
+  const middle = await evaluate(`${video}.currentTime / ${video}.duration`)
+  if (Math.abs(middle - 0.5) > 0.005) throw new Error('viewer seek ratio ' + middle)
+  await evaluate(`void (${video}.currentTime = 0)`)
+  await until(`!${video}.seeking`)
   // 使わない絵が映った瞬間に止める。
   await evaluate(`${video}.play()`)
-  const stoppedAt = await evaluate(playUntil('f >= 7 && f % 2 === 1'))
-  await expectStopped('viewer paused', (stoppedAt - 1) / 2)
+  const [stoppedAt, pausedSec] = await evaluate(playUntil('f >= 7 && f % 2 === 1').replace('resolve(f)', 'resolve([f, v.currentTime])'))
+  await expectStopped('viewer paused', (stoppedAt - 1) / 2, pausedSec, stoppedAt)
   await evaluate(`new Promise((resolve) => { const v = ${video}; v.addEventListener('ended', () => resolve(), { once: true }); void v.play() })`)
-  await expectStopped('viewer played to the end', used.length)
+  await expectStopped('viewer played to the end', used.length, await evaluate(`${video}.duration`), 23)
   const timeLabel = () => evaluate(`[...document.querySelectorAll('span')].map(e => e.textContent).find(t => /^\\d+:\\d+ \\/ \\d+:\\d+$/.test(t))`)
   expectFrames('elapsed time at natural end', [await timeLabel()], ['0:01 / 0:01'])
-  // 最後のコマへ戻した後も、もう一度押せば先頭から流れる（残りだけ流れて終わらない）。
+  // 再生し終わった後も、もう一度押せば先頭から流れる。
   await evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true }))`)
   await until(`!${video}.paused`)
   const restarted = await evaluate(`${video}.currentTime`)

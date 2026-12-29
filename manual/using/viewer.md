@@ -20,7 +20,9 @@ Double-click to toggle zoom. `+` / `-` zoom in and out, and `0` resets.
 `.` goes forward one frame and `,` goes back one frame.
 The bottom left of the video shows which frame of the original video you are on, such as "Frame 128 / 719".
 
-This frame number counts frames of the original video. Missing frames are counted too, so dividing the frame number by the fps gives the time in seconds, and the numbers match those in the timesheet.
+The seek bar shows elapsed recording time, including pauses in the original video. Frame numbers match the timesheet and include missing frames.
+
+Pausing normal playback keeps your position. Stepping through frames or entering a value in the timesheet moves the video to the picture assigned to the selected frame.
 
 If a mark appears next to the frame number, see [What "missed", "frames missing" and "unreliable" mean](../concepts/frame-markers.md).
 
