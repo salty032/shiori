@@ -89,6 +89,7 @@ pub fn specta_builder() -> Builder<tauri::Wry> {
         commands::start_image_drag,
         commands::get_timeline_strip,
         commands::trim_video,
+        commands::save_clip_still,
         commands::export_images,
         commands::images_export_cancel,
         commands::share_export,

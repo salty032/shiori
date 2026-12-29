@@ -42,6 +42,7 @@ export const commands = {
 	startImageDrag: (ids: number[], options?: InvokeOptions) => __TAURI_INVOKE<DragResult>("start_image_drag", { ids }, options),
 	getTimelineStrip: (imageId: number, count: number, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("get_timeline_strip", { imageId, count }, options),
 	trimVideo: (imageId: number, inSec: number | null, outSec: number | null, removeAudio: boolean, wholeClip: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<TrimVideoResult_Serialize>("trim_video", { imageId, inSec, outSec, removeAudio, wholeClip }, options),
+	saveClipStill: (imageId: number, seconds: number | null, row: number | null, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("save_clip_still", { imageId, seconds, row }, options),
 	exportImages: (imageIds: number[], agreedMissing: number, options?: InvokeOptions) => __TAURI_INVOKE<ExportImagesResult_Serialize>("export_images", { imageIds, agreedMissing }, options),
 	imagesExportCancel: (options?: InvokeOptions) => __TAURI_INVOKE<void>("images_export_cancel", undefined, options),
 	shareExport: (agreedMissing: number, options?: InvokeOptions) => __TAURI_INVOKE<ShareExportResult_Serialize>("share_export", { agreedMissing }, options),

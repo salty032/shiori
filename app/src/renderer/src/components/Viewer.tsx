@@ -36,6 +36,7 @@ type Props = {
   onToggleDetailPanel: () => void
   // 手打ちのタイムシート。**表そのものは App が詳細パネルの場所に出す**ので、ここは
   // 現在コマを流し込むのと、開いている間キーを譲るのが役目。
+  showToast: import('../hooks/useToast').ShowToast
   timesheet: Timesheet
 }
 
@@ -50,7 +51,7 @@ function containedSize(frameW: number, frameH: number, mediaW: number, mediaH: n
     : { w: frameH * mediaW / mediaH, h: frameH }
 }
 
-export default function Viewer({ images, index, setIndex, total, onToggleDetailPanel, timesheet }: Props) {
+export default function Viewer({ images, index, setIndex, total, onToggleDetailPanel, timesheet, showToast }: Props) {
   const { t } = useT()
   // トリミング等のオーバーレイに覆われている間は再生を止める（overlaySignal の注記を参照）。
   const overlayOpen = useOverlayOpen()
@@ -416,7 +417,7 @@ export default function Viewer({ images, index, setIndex, total, onToggleDetailP
             }}
             clipMedia={zoom > 1}
             autoPlay pauseWhen={overlayOpen} fps={img.fps ?? undefined} clipFps={img.fps} showRateLoop preloadFrameTable clipSource={img.source} onVideoClick={handleVideoClick}
-            onFramesReady={timesheet.onFramesReady} onFrameIndex={timesheet.onFrameIndex} />
+            showToast={showToast} onFramesReady={timesheet.onFramesReady} onFrameIndex={timesheet.onFrameIndex} />
         ) : (
           // 拡大した絵は枠で切り取る（動画の clipMedia と同じ）。切り取らないと、拡大した画像だけが
           // 枠の外の余白にまではみ出して見えていた。

@@ -409,6 +409,11 @@ export const en: Record<keyof typeof ja, string> = {
   'replay.hotkeyLabel': 'Save replay hotkey',
 
   // ── Video editing (cut range, audio) ──
+  'video.saveStill': 'Save this frame as an image',
+  'video.stillWait': 'Wait for the frame to appear, then try again',
+  'video.stillSaved': 'Image saved',
+  'video.stillNoTime': 'Image saved without the original playback time',
+  'video.stillFailed': 'Could not save the image',
   'video.trim': 'Edit video',
   // Readout for , / . in the browser. The extension carries no wording of its own
   'video.stepBlocked': 'Cannot step any further',

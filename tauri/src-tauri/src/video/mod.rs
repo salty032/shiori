@@ -11,6 +11,7 @@ mod pause;
 pub mod recorder;
 pub mod rematch;
 pub mod replay;
+pub(crate) mod still;
 pub mod trim;
 
 fn notify_audio_fallback(app: &tauri::AppHandle, lang: crate::types::Lang) {

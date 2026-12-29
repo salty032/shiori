@@ -468,6 +468,11 @@ export const ja = {
   'replay.hotkeyLabel': 'リプレイ保存ホットキー',
 
   // ── 動画の編集（範囲の切り出し・音声） ──
+  'video.saveStill': 'このコマを静止画として保存',
+  'video.stillWait': '映像が切り替わってから、もう一度押してください',
+  'video.stillSaved': '静止画を保存しました',
+  'video.stillNoTime': '静止画を保存しました（元の再生位置は不明です）',
+  'video.stillFailed': '静止画を保存できませんでした',
   'video.trim': '動画を編集',
   // ブラウザ側 , / . の読み取り表示。拡張は文言を持たないので settings で配る
   'video.stepBlocked': 'これ以上進めません',

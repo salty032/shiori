@@ -91,6 +91,7 @@ type Props = {
   // 詳細パネル（サムネの隣で内容を確かめるだけの小さい枠）には出さない。
   // 狭いバーにボタンが増えるほど、そこでの用途である「どのクリップか確認する」が
   // やりにくくなるため。既定は出さない側に倒す。
+  showToast?: import('../hooks/useToast').ShowToast
   showRateLoop?: boolean
   /** コマ表の取得が終わったら 1 度だけ知らせる（null は表が無い＝コマ単位で数えられない）。 */
   onFramesReady?: (frames: ClipFrames | null) => void
@@ -100,7 +101,7 @@ type Props = {
   onFrameIndex?: (idx: number, gap: number) => void
 }
 
-const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ id, wrapperStyle, videoStyle, clipMedia, autoPlay, pauseWhen, onVideoClick, fps, clipFps, showRateLoop, preloadFrameTable, clipSource, onFramesReady, onFrameIndex }, ref) {
+const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ id, wrapperStyle, videoStyle, clipMedia, autoPlay, pauseWhen, onVideoClick, fps, clipFps, showToast, showRateLoop, preloadFrameTable, clipSource, onFramesReady, onFrameIndex }, ref) {
   const videoRef = useRef<HTMLVideoElement>(null)
   // コマ再生・手動コマ送りキャッシュで、先に作った絵を映像の真上に重ねる先。
   const frameOverlayRef = useRef<HTMLCanvasElement>(null)
@@ -457,6 +458,31 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
   // 再生中か（等速の再生でも、コマ再生でも）。**再生/停止ボタンは 1 つ**なので、
   // どちらで動いていても同じ「止める」に見える必要がある。
   const running = playing || framePlay
+  const [savingStill, setSavingStill] = useState(false)
+  const stillDisabled = running || scrubbing || savingStill
+  async function saveStill() {
+    const v = videoRef.current
+    if (!v || stillDisabled || !v.paused || !window.api.saveClipStill) return
+    // The visible canvas can be several steps ahead of the video during rapid stepping.
+    const overlay = overlayRowRef.current
+    const frames = framesRef.current
+    const seconds = overlay === null ? v.currentTime : frames?.pts[overlay]
+    if (seconds === undefined || pendingMissSeekRef.current !== null ||
+        (overlay === null && (v.seeking || v.readyState < 2))) {
+      showToast?.(t('video.stillWait'))
+      return
+    }
+    const row = frames?.sourceBased ? (overlay ?? currentFrameIdx()) : null
+    setSavingStill(true)
+    try {
+      const timed = await window.api.saveClipStill(id, seconds, row)
+      showToast?.(t(timed ? 'video.stillSaved' : 'video.stillNoTime'), 'success')
+    } catch {
+      showToast?.(t('video.stillFailed'), 'error')
+    } finally {
+      setSavingStill(false)
+    }
+  }
 
   // バーを出すかどうか。**ビューアと詳細パネルで勝手が違う。**
   //
@@ -756,6 +782,16 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
           <span ref={vcTimeLabelRef} style={vcTimeLabelStyle}>{fmtDur(vcTimeRef.current)} / {fmtDur(vcDuration)}</span>
           {showRateLoop && <SpeedControl speed={speed} onPick={pickSpeed} />}
           {showRateLoop && <LoopButton loop={vcLoop} onToggle={() => { const next = !vcLoop; lastLoop = next; setVcLoop(next) }} />}
+          {showRateLoop && window.api.saveClipStill && (
+            <button type="button" style={{ ...vcBtnStyle, opacity: stillDisabled ? 0.45 : 1 }}
+              disabled={stillDisabled} title={t('video.saveStill')} aria-label={t('video.saveStill')}
+              onClick={saveStill}>
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+                <path d="M3 7h4l2-3h6l2 3h4a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1Z" />
+                <circle cx="12" cy="13" r="4" />
+              </svg>
+            </button>
+          )}
           <VolumeControl videoRef={videoRef} volume={previewVolume.volume} muted={previewVolume.muted} />
         </div>
       </div>

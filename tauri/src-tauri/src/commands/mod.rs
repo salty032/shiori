@@ -637,6 +637,27 @@ pub async fn get_timeline_strip(
 }
 
 #[tauri::command]
+pub async fn save_clip_still(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    image_id: JsInt,
+    seconds: f64,
+    row: Option<i32>,
+) -> Result<bool, String> {
+    let db = state.db.clone();
+    let settings = state.settings.get();
+    let ffmpeg = state.ffmpeg_path.clone();
+    let tagger = state.tagger.clone();
+    let guard = state.busy.begin(crate::system::busy::BusyTaskKind::Trim);
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        crate::video::still::save(&app, &db, &settings, &tagger, &ffmpeg, image_id.0, seconds, row)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn trim_video(
     app: AppHandle,
     state: State<'_, AppState>,

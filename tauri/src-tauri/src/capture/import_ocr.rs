@@ -11,7 +11,7 @@ use crate::types::Settings;
 
 struct ImportOcr(mpsc::UnboundedSender<(AppHandle, i64)>);
 
-pub(super) fn enqueue(app: &AppHandle, id: i64) {
+pub(crate) fn enqueue(app: &AppHandle, id: i64) {
     let _ = app.state::<ImportOcr>().0.send((app.clone(), id));
 }
 

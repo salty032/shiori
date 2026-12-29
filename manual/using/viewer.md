@@ -26,6 +26,12 @@ Pausing normal playback keeps your position. Stepping through frames or entering
 
 If a mark appears next to the frame number, see [What "missed", "frames missing" and "unreliable" mean](../concepts/frame-markers.md).
 
+## Save a frame as an image
+
+Pause the video and step to the picture you want. Click the camera button on the playback bar to add a PNG to your library at the video's resolution. Zoom and player controls do not affect the image.
+
+The image inherits the video's title and URL when available. If Shiori cannot determine the original playback time from the frame table, it saves the image without a timestamp and lets you know.
+
 ## Frame-by-frame playback
 
 Shiori can step through the original video automatically, showing each frame for a set time.

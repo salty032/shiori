@@ -141,6 +141,10 @@ async function run() {
 // VIDEO_SYNC_DEBOUNCE_MS）。押した直後の動画の位置は古いままで正しいので、**見えている絵**を読み、
 // 動画の位置は手を止めた後に 1 回だけ確かめる。
 async function checkFrameStepping(evaluate, until, click, mouseClick) {
+  await evaluate(`void (window.api.saveClipStill = async (id, sec, row) => {
+    window.stillRequest = [id, Math.floor(sec * 24), row]
+    return true
+  })`)
   const rows = [0, 1, 2, 3, 4, 5, 5, 6, 7, 8, 9, ...Array.from({ length: 12 }, (_, i) => 12 + i)]
   await evaluate(`void (window.api.getClipFrames = async () => ({
     pts: ${JSON.stringify(rows)}.map(f => f / 24),
@@ -342,6 +346,8 @@ async function checkFrameStepping(evaluate, until, click, mouseClick) {
   await new Promise((resolve) => setTimeout(resolve, 100))
   // ビューア：撮り逃しの行では同じ絵のまま 1 つ進み、9 枚目の後ろの抜けでは 2 回止まる。
   expectFrames('viewer .', await pressVisible(key('window', '.'), 13, levels), [1, 2, 3, 4, 5, 5, 6, 7, 8, 9, 9, 9, 12])
+  await evaluate(`document.querySelector('button[aria-label="このコマを静止画として保存"]').click()`)
+  expectFrames('save displayed picture after stepping', await evaluate('window.stillRequest'), [1, 12, 11])
   await expectSettled('viewer . settled', 12)
   expectFrames('viewer ,', await pressVisible(key('window', ','), 4, levels), [9, 9, 9, 8])
   await expectSettled('viewer , settled', 8)

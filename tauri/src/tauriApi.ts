@@ -401,6 +401,7 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
     },
     clipboardCopyImage: (id: number) => commands.clipboardCopyImage(id),
     getPathForFile: (file: File) => filePathMap.get(file) ?? '',
+    saveClipStill: (id, seconds, row) => commands.saveClipStill(id, seconds, row),
     trimVideo: async (
       imageId: number,
       inSec: number,

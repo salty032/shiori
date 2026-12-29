@@ -148,6 +148,8 @@ export interface VideoApi {
   setReplayHotkey?: (hotkey: string) => Promise<boolean>
   getClipFrames: (imageId: number) => Promise<ClipFrames>
   getTimelineStrip: (imageId: number, count: number) => Promise<string | null>
+  /** Returns whether the saved image has an original playback time. */
+  saveClipStill?: (imageId: number, seconds: number, row: number | null) => Promise<boolean>
   trimVideo: (imageId: number, inSec: number, outSec: number, removeAudio: boolean, wholeClip?: boolean) => Promise<TrimVideoResult>
   /**
    * トリミングの進み具合を受け取る。戻り値を呼ぶと購読をやめる。

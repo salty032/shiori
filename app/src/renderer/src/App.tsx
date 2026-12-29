@@ -730,6 +730,7 @@ export default function App({ firstRun = true }: { firstRun?: boolean }) {
 
         {viewerIdx !== null && activeImages[viewerIdx] && (
           <Viewer
+            showToast={showToast}
             images={activeImages}
             index={viewerIdx}
             setIndex={setViewerIdx}
