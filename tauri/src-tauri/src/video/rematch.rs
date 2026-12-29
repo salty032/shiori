@@ -72,6 +72,20 @@ pub(super) fn cosine_sim(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
+// Both changes must be closer to each other than to no change.
+// Constant or repeated pictures provide no evidence of the position.
+fn changes_agree(a: &[f64], b: &[f64], x: &[f64], y: &[f64]) -> bool {
+    let (mut source, mut recorded, mut error) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for ((a, b), (x, y)) in a.iter().zip(b).zip(x.iter().zip(y)) {
+        let u = a - b;
+        let v = x - y;
+        source += u * u;
+        recorded += v * v;
+        error += (u - v) * (u - v);
+    }
+    error < source.min(recorded)
+}
+
 pub struct ThumbRefineResult {
     pub matches: Vec<StoredFrame>,
     pub moved: usize,
@@ -392,6 +406,56 @@ impl CaptureTiming<'_> {
             {
                 chosen[k] = Some(i);
                 next = i;
+            }
+        }
+        // One picture may arrive just outside its clock window. Recover only
+        // a single unused capture bracketed by two timed, consecutive reports.
+        // Keep the original clock owners: this is picture evidence only.
+        for k in 1..chosen.len().saturating_sub(1) {
+            if chosen[k].is_some() || rows[k].after_seek || rows[k + 1].after_seek {
+                continue;
+            }
+            let (Some(left), Some(right)) = (chosen[k - 1], chosen[k + 1]) else { continue };
+            if right != left + 2 {
+                continue;
+            }
+            let q = first + k;
+            let j = self.indices[q];
+            if picks[j].is_some()
+                || self.indices[q - 1] + 1 != j || self.indices[q + 1] != j + 1
+                || picks[j - 1].map(|p| p.0) != Some(left)
+                || picks[j + 1].map(|p| p.0) != Some(right)
+            {
+                continue;
+            }
+            let trio = &self.source[j - 1..=j + 1];
+            if !trio.windows(2).all(|pair| {
+                pair[0].seek_id == pair[1].seek_id
+                    && pair[0].presented_frames.zip(pair[1].presented_frames)
+                        .is_some_and(|(a, b)| a.checked_add(1) == Some(b))
+                    && ((pair[1].media_time - pair[0].media_time) * 1000.0 - self.period).abs() <= 1.0
+            }) {
+                continue;
+            }
+            let i = left + 1;
+            if (self.drawn[i] - trio[1].display_at - delay).abs() >= self.period {
+                continue;
+            }
+            // Compare the changes on both sides. A static background may
+            // dominate all three similarities even when the subject moves.
+            let Some(image) = recorded[i].as_deref() else { continue };
+            let reference = own[q].as_deref()?;
+            let score = cosine_sim(reference, image);
+            if score >= CLOCK_SIMILARITY
+                && [(q - 1, left), (q + 1, right)].iter().all(|&(r, c)| {
+                    own[r].as_deref().zip(recorded[c].as_deref()).is_some_and(|(other, captured)| {
+                        score > cosine_sim(other, image)
+                            && score > cosine_sim(reference, captured)
+                            && changes_agree(reference, other, image, captured)
+                    })
+                })
+            {
+                chosen[k] = Some(i);
             }
         }
         let mut previous = chosen.iter().flatten().next().copied()?;
@@ -1378,6 +1442,75 @@ mod tests {
         let rows = rematch_from_pictures(&source, &drawn, &pictures, true).unwrap().matches;
         assert!(rows.iter().all(|r| r.captured
             && r.frame_index as i64 + 1 == r.presented_frames.unwrap()));
+    }
+
+    #[test]
+    fn late_capture_with_a_small_change_survives_picture_matching() {
+        // Strong changes establish the clock, then only a few pixels move.
+        let mut pictures: Vec<_> = (0..32).map(make_pattern).collect();
+        for (k, image) in pictures.iter_mut().enumerate().skip(8) {
+            *image = make_pattern(0);
+            image[k] = 255 - image[k];
+        }
+        let source: Vec<_> = pictures.iter().enumerate().map(|(k, image)| SourceFrame {
+            media_time: k as f64 / 60.0,
+            display_at: k as f64 * 1000.0 / 60.0,
+            presented_at: None,
+            called_at: None,
+            presented_frames: Some(k as i64 + 1),
+            seek_id: Some(0),
+            thumb: Some(b64(image)),
+        }).collect();
+        let mut drawn: Vec<_> = source.iter().map(|r| r.display_at + 12.0).collect();
+        drawn[12] += 10.0;
+        let result = rematch_from_pictures(&source, &drawn, &pictures, true).unwrap();
+        assert_eq!(result.matches.len(), source.len());
+        for (k, row) in result.matches.iter().enumerate() {
+            assert!(row.captured, "missing {k}");
+            assert_eq!(row.frame_index, k);
+        }
+    }
+
+    #[test]
+    fn isolated_miss_requires_a_unique_picture_between_confirmed_neighbours() {
+        let images: Vec<_> = (0..32).map(make_pattern).collect();
+        let source: Vec<_> = images.iter().enumerate().map(|(k, image)| SourceFrame {
+            media_time: k as f64 * 0.04,
+            display_at: k as f64 * 40.0,
+            presented_at: None, called_at: None,
+            presented_frames: Some(k as i64 + 1),
+            seek_id: Some(0), thumb: Some(b64(image)),
+        }).collect();
+        let drawn: Vec<_> = source.iter().map(|r| r.display_at + 6.0).collect();
+        let indices: Vec<_> = (0..32).collect();
+        let original = match_frames_detailed(&source, &drawn, None).unwrap();
+        for case in 0..6 {
+            let mut src = source.clone();
+            let mut times = drawn.clone();
+            let mut pictures = images.clone();
+            times[12] += 23.0;
+            match case {
+                0 => {}
+                1 => pictures[12] = images[11].clone(),
+                2 => src[12].thumb = src[11].thumb.clone(),
+                3 => {
+                    times.insert(13, times[12] + 2.0);
+                    pictures.insert(13, images[12].clone());
+                }
+                4 => src[13].seek_id = Some(1),
+                _ => src[12].presented_frames = None,
+            }
+            let own: Vec<_> = src.iter().map(|s| normalize_pixels(&decode_thumb(s.thumb.as_deref()).unwrap())).collect();
+            let clock = CaptureTiming {
+                source: &src, indices: &indices, drawn: &times, offset: 6.0, period: 40.0,
+            };
+            let mut rows = original.matches.clone();
+            rows[12].captured = false;
+            rows[12].frame_index = 11;
+            clock.select_by_clock(&mut rows, &own, &pictures, &mut HashMap::new(), 0).unwrap();
+            assert_eq!(rows[12].captured, case == 0, "case {case}");
+            assert_eq!(rows[12].frame_index, if case == 0 { 12 } else { 11 });
+        }
     }
 
     #[test]
