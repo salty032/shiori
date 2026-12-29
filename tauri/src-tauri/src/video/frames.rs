@@ -395,23 +395,65 @@ fn numbering_period(times: &[f64], rows: &[StoredFrame]) -> Option<f64> {
     (singles[0] >= 3 && singles[1] >= 3).then_some(tick)
 }
 
+// Older tables could split three source ticks into two equal intervals
+// when a browser report was missing. The midpoint is ambiguous. Count it
+// at the earlier tick for numbering only, keeping both anchors untouched.
+// Keep the original times unless the whole adjusted series passes the
+// same clock checks as a regular table.
+fn numbering_clock(times: &mut [f64], rows: &[StoredFrame]) -> Option<f64> {
+    if let Some(tick) = numbering_period(times, rows) {
+        return Some(tick);
+    }
+    if times.len() < 20 || rows.iter().any(|r| r.paused || r.unconfirmed)
+        || rows.iter().skip(1).any(|r| r.after_seek)
+    {
+        return None;
+    }
+    let shortest = times.windows(2).map(|p| p[1] - p[0]).fold(f64::INFINITY, f64::min);
+    if shortest <= 0.0 {
+        return None;
+    }
+    let mut adjusted = None;
+    for i in 1..times.len() - 1 {
+        let (a, b) = (times[i - 1], times[i + 1]);
+        let row = &rows[i];
+        if !row.captured || row.verified != FrameVerify::Unknown || row.misaligned
+            || (times[i] - (a + b) / 2.0).abs() > 1e-9
+            || ((b - a) / shortest).round() != 3.0
+        {
+            continue;
+        }
+        let n = row.presented_frames;
+        if n.is_none() || rows[i - 1].presented_frames.and_then(|x| x.checked_add(1)) != n
+            || n.and_then(|x| x.checked_add(1)) != rows[i + 1].presented_frames
+        {
+            continue;
+        }
+        adjusted.get_or_insert_with(|| times.to_vec())[i] = a + (b - a) / 3.0;
+    }
+    let adjusted = adjusted?;
+    let tick = numbering_period(&adjusted, rows)?;
+    times.copy_from_slice(&adjusted);
+    Some(tick)
+}
+
 pub fn find_clip_gaps(frames: &[StoredFrame]) -> Vec<ClipGap> {
     if frames.len() < 3 {
         return Vec::new();
     }
-    let times: Vec<f64> = frames.iter().map(|f| f.media_time).collect();
+    let mut times: Vec<f64> = frames.iter().map(|f| f.media_time).collect();
     let median = median_interval(&times, false);
     if !(median > 0.0) {
         return Vec::new();
     }
 
-    let grid = numbering_period(&times, frames);
+    let grid = numbering_clock(&mut times, frames);
     let mut gaps = Vec::new();
     for i in 0..(frames.len() - 1) {
         if frames[i + 1].after_seek || frames[i + 1].media_time < frames[i].media_time {
             continue;
         }
-        let diff = frames[i + 1].media_time - frames[i].media_time;
+        let diff = times[i + 1] - times[i];
         let estimated = (diff / grid.unwrap_or(median)).round() as i64 - 1;
         let counted = match (frames[i].presented_frames, frames[i + 1].presented_frames) {
             (Some(from), Some(to)) if to > from => Some(to - from - 1),
@@ -1198,6 +1240,32 @@ mod tests {
             }
             assert_eq!(count_frame_table(&rows).anime_missing as usize, number - 1 - rows.len());
         }
+    }
+
+    #[test]
+    fn legacy_half_tick_does_not_compress_the_rest_of_the_clip() {
+        let mut rows = sparse_table(60.0);
+        // One old interpolated row split three ticks into two 25 ms intervals.
+        let i = 31;
+        let mut t = 0;
+        for (j, row) in rows.iter_mut().enumerate() {
+            row.media_time = (t as f64 * 1000.0 / 60.0).round() / 1000.0;
+            row.frame_index = t;
+            row.presented_frames = Some(j as i64);
+            t += [1, 2, 2, 1, 3][j % 5];
+        }
+        rows[i].media_time = (rows[i-1].media_time + rows[i+1].media_time) / 2.0;
+        let original = rows.clone();
+        let gaps = find_clip_gaps(&rows);
+        let mut number = 0;
+        for (j, row) in rows.iter().enumerate() {
+            assert_eq!(number, row.frame_index, "row {j}");
+            number += 1 + gaps.iter().find(|g| g.after_index as usize == j)
+                .map_or(0, |g| g.anime_missing.unwrap() as usize);
+        }
+        assert_eq!(rows, original);
+        rows[i].media_time += 0.003;
+        assert!(find_clip_gaps(&rows).iter().any(|g| g.anime_missing.is_none()));
     }
 
     #[test]
