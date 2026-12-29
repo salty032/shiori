@@ -148,6 +148,14 @@ struct CaptureTiming<'a> {
 }
 
 impl CaptureTiming<'_> {
+    fn skipped_before(&self, j: usize) -> bool {
+        let Some(prev) = j.checked_sub(1).map(|i| &self.source[i]) else { return false };
+        let current = &self.source[j];
+        prev.seek_id == current.seek_id
+            && prev.presented_frames.zip(current.presented_frames)
+                .is_some_and(|(p, n)| n.checked_sub(p).is_some_and(|gap| gap > 1))
+    }
+
     // Measure this recording's display-to-capture delay from picture transitions.
     // Matching both sides avoids treating every copy of a held drawing as a clock.
     fn measured_delay(
@@ -210,6 +218,19 @@ impl CaptureTiming<'_> {
                 found = Some(i);
             }
             if let Some(i) = found {
+                // With a missing report the first capture that resembles b
+                // can still be the intervening picture. Don't use that edge
+                // to time the entire clip if the next capture fits b better.
+                // It may itself belong to another report, so don't promote it.
+                if self.skipped_before(self.indices[k + 1])
+                    && recorded.get(i + 1).and_then(Option::as_deref).is_some_and(|next| {
+                        self.drawn[i + 1] - self.drawn[i] < self.period
+                            && recorded[i].as_deref().is_some_and(|image|
+                                cosine_sim(b, next) - cosine_sim(b, image) >= DECIDE_MARGIN)
+                    })
+                {
+                    continue;
+                }
                 let delay = self.drawn[i] - display;
                 delays.push(delay);
                 // Five equal spans of elapsed time, not five groups of pictures.
@@ -336,17 +357,21 @@ impl CaptureTiming<'_> {
                 // already assigned to this same notification by the clock.
                 let prior = row.frame_index;
                 // A skipped notification can put the preceding picture just
-                // inside this window. Keep the existing picture match only
-                // if it wins both against the clock pick and nearby reports.
+                // inside this window. The original picture match can even
+                // fall in the next window. In that case require the next
+                // report to reject it by the same margin used in agrees().
                 let skipped = !row.after_seek && q > 0 && q + 1 < own.len()
-                    && j > 0 && self.source[j - 1].seek_id == self.source[j].seek_id
-                    && self.source[j - 1].presented_frames.zip(self.source[j].presented_frames)
-                        .is_some_and(|(prev, now)| now.checked_sub(prev).is_some_and(|n| n > 1));
+                    && self.skipped_before(j);
                 let keep_change = skipped && row.captured && prior == i + 1
-                    && matches!(owners.get(prior), Some(Some((owner, _))) if *owner == j)
-                    && recorded[prior].as_deref().is_some_and(|candidate| {
+                    && recorded.get(prior).and_then(Option::as_deref).is_some_and(|candidate| {
                         let score = cosine_sim(reference, candidate);
-                        score >= CLOCK_SIMILARITY
+                        let Some((owner, _)) = owners[prior] else { return false };
+                        let rejected_by_next = owner == j + 1 && self.indices[q + 1] == owner
+                            && self.source[j].seek_id == self.source[owner].seek_id
+                            && self.drawn[prior] - self.drawn[i] < self.period
+                            && own[q + 1].as_deref().is_some_and(|other|
+                                score > cosine_sim(other, candidate) + DECIDE_MARGIN);
+                        (owner == j || rejected_by_next) && score >= CLOCK_SIMILARITY
                             && recorded[i].as_deref().is_some_and(|image|
                                 score - cosine_sim(reference, image) >= DECIDE_MARGIN)
                             && [q - 1, q + 1].iter().all(|&n| own[n].as_deref()
@@ -1444,6 +1469,15 @@ mod tests {
         let row = result.matches.iter().find(|r| r.presented_frames == Some(33)).unwrap();
         assert!(row.captured);
         assert_eq!(row.frame_index, 17);
+
+        // The real change can fall in the next report's window. That
+        // report rejects it because it matches this one more closely.
+        drawn[17] = source[16].display_at + 34.0;
+        let result = rematch_from_pictures(&source, &drawn, &recorded, true).unwrap();
+        let row = result.matches.iter().find(|r| r.presented_frames == Some(33)).unwrap();
+        assert!(row.captured);
+        assert_eq!(row.frame_index, 17);
+        assert_eq!(result.matches.iter().filter(|r| r.captured && r.frame_index == 17).count(), 1);
     }
 
     #[test]
@@ -1800,6 +1834,38 @@ mod tests {
                 assert_eq!(rows.last().unwrap().frame_index, 31 + usize::from(case == 7));
             }
         }
+    }
+
+    #[test]
+    fn an_unreported_picture_must_not_set_the_clock_one_tick_early() {
+        // Each pair of reports spans two source ticks. Some intermediate
+        // pictures resemble the upcoming drawing, the others the previous one.
+        let images: Vec<_> = (0..24).map(make_pattern).collect();
+        let own: Vec<_> = images.iter().map(|p| normalize_pixels(p)).collect();
+        let source: Vec<_> = (0..24).map(|k| SourceFrame {
+            media_time: k as f64 * 0.04,
+            display_at: k as f64 * 40.0,
+            presented_at: None,
+            called_at: None,
+            presented_frames: Some(2 * k + 1),
+            seek_id: None,
+            thumb: None,
+        }).collect();
+        let mut recorded = vec![own[0].clone()];
+        for k in 1..images.len() {
+            let mut between = images[if k % 3 == 0 { k - 1 } else { k }].clone();
+            for pixel in &mut between[..24] {
+                *pixel = 255 - *pixel;
+            }
+            recorded.push(normalize_pixels(&between));
+            recorded.push(own[k].clone());
+        }
+        let drawn: Vec<_> = (0..recorded.len()).map(|k| 18.0 + k as f64 * 20.0).collect();
+        let indices: Vec<_> = (0..images.len()).collect();
+        let clock = CaptureTiming {
+            source: &source, indices: &indices, drawn: &drawn, offset: 0.0, period: 40.0,
+        };
+        assert_eq!(clock.measured_delay(&own, &recorded).unwrap().delay_ms, 18.0);
     }
 
     #[test]
