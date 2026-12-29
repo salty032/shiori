@@ -86,6 +86,12 @@ fn changes_agree(a: &[f64], b: &[f64], x: &[f64], y: &[f64]) -> bool {
     error < source.min(recorded)
 }
 
+// Compare normalized pixels directly: 1 - cosine can round above zero
+// even for identical thumbnails. A held drawing must leave the clock alone.
+fn squared_distance(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum()
+}
+
 pub struct ThumbRefineResult {
     pub matches: Vec<StoredFrame>,
     pub moved: usize,
@@ -408,28 +414,30 @@ impl CaptureTiming<'_> {
                 next = i;
             }
         }
-        // One picture may arrive just outside its clock window. Recover only
-        // a single unused capture bracketed by two timed, consecutive reports.
-        // Keep the original clock owners: this is picture evidence only.
+        // A late capture can be unused, or the only capture assigned to the
+        // next report when that picture was lost. Require clock anchors on
+        // both sides. Keep the original clock owners for diagnostics.
         for k in 1..chosen.len().saturating_sub(1) {
             if chosen[k].is_some() || rows[k].after_seek || rows[k + 1].after_seek {
                 continue;
             }
-            let (Some(left), Some(right)) = (chosen[k - 1], chosen[k + 1]) else { continue };
-            if right != left + 2 {
+            let (Some(left), Some(next)) = (chosen[k - 1], chosen[k + 1]) else { continue };
+            let i = left + 1;
+            let right = left + 2;
+            let occupied = next == i;
+            let end = k + 1 + usize::from(occupied);
+            if chosen.get(end) != Some(&Some(right)) || rows[end].after_seek {
                 continue;
             }
             let q = first + k;
             let j = self.indices[q];
-            if picks[j].is_some()
-                || self.indices[q - 1] + 1 != j || self.indices[q + 1] != j + 1
-                || picks[j - 1].map(|p| p.0) != Some(left)
-                || picks[j + 1].map(|p| p.0) != Some(right)
+            if self.indices[q - 1..=first + end].windows(2).any(|pair| pair[0] + 1 != pair[1])
+                || (k - 1..=end).any(|r| picks[self.indices[first + r]].map(|p| p.0) != chosen[r])
             {
                 continue;
             }
-            let trio = &self.source[j - 1..=j + 1];
-            if !trio.windows(2).all(|pair| {
+            let reports = &self.source[j - 1..=self.indices[first + end]];
+            if !reports.windows(2).all(|pair| {
                 pair[0].seek_id == pair[1].seek_id
                     && pair[0].presented_frames.zip(pair[1].presented_frames)
                         .is_some_and(|(a, b)| a.checked_add(1) == Some(b))
@@ -437,14 +445,32 @@ impl CaptureTiming<'_> {
             }) {
                 continue;
             }
-            let i = left + 1;
-            if (self.drawn[i] - trio[1].display_at - delay).abs() >= self.period {
+            let lateness = self.drawn[i] - self.source[j].display_at - delay;
+            if lateness.abs() >= self.period {
                 continue;
             }
-            // Compare the changes on both sides. A static background may
-            // dominate all three similarities even when the subject moves.
-            let Some(image) = recorded[i].as_deref() else { continue };
             let reference = own[q].as_deref()?;
+            if occupied {
+                // Only move an existing match if the capture precedes its
+                // expected time. Require all three picture errors to be
+                // smaller than half the distance between the two alternatives.
+                let separation = squared_distance(reference, own[q + 1].as_deref()?);
+                if lateness >= half && self.drawn[i] < self.source[j + 1].display_at + delay
+                    && [(q - 1, left), (q, i), (q + 2, right)].iter().all(|&(r, c)| {
+                        own[r].as_deref().zip(recorded[c].as_deref()).is_some_and(|(a, b)| {
+                            cosine_sim(a, b) >= CLOCK_SIMILARITY
+                                && 4.0 * squared_distance(a, b) < separation
+                        })
+                    })
+                {
+                    chosen[k] = Some(i);
+                    chosen[k + 1] = None;
+                }
+                continue;
+            }
+            // For an unused capture, check both changes even when a static
+            // background dominates all three similarities.
+            let Some(image) = recorded[i].as_deref() else { continue };
             let score = cosine_sim(reference, image);
             if score >= CLOCK_SIMILARITY
                 && [(q - 1, left), (q + 1, right)].iter().all(|&(r, c)| {
@@ -1461,13 +1487,27 @@ mod tests {
             seek_id: Some(0),
             thumb: Some(b64(image)),
         }).collect();
-        let mut drawn: Vec<_> = source.iter().map(|r| r.display_at + 12.0).collect();
-        drawn[12] += 10.0;
-        let result = rematch_from_pictures(&source, &drawn, &pictures, true).unwrap();
-        assert_eq!(result.matches.len(), source.len());
-        for (k, row) in result.matches.iter().enumerate() {
-            assert!(row.captured, "missing {k}");
-            assert_eq!(row.frame_index, k);
+        // With just one capture between the two anchors, either the earlier
+        // or the later source position can be missing at the very same time.
+        for (missing, held) in [(None, false), (Some(12), false), (Some(13), false), (Some(12), true)] {
+            let mut source = source.clone();
+            if held {
+                // Identical references cannot justify moving the clock match.
+                source[12].thumb = source[13].thumb.clone();
+            }
+            let mut drawn: Vec<_> = source.iter().map(|r| r.display_at + 12.0).collect();
+            drawn[12] += 10.0;
+            let mut images = pictures.clone();
+            if let Some(i) = missing {
+                images.remove(i);
+                drawn.remove(13);
+            }
+            let result = rematch_from_pictures(&source, &drawn, &images, true).unwrap();
+            assert_eq!(result.matches.len(), source.len());
+            for (k, row) in result.matches.iter().enumerate() {
+                assert_eq!(row.captured, missing != Some(k), "row {k}, missing {missing:?}");
+                assert_eq!(row.frame_index, k - usize::from(missing.is_some_and(|i| i <= k)));
+            }
         }
     }
 
