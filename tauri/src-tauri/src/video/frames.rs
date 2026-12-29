@@ -366,6 +366,35 @@ pub fn collapse_duplicate_reports(source: &[SourceFrame]) -> Vec<SourceFrame> {
     frames
 }
 
+// A presentation counter describes what the browser presented, not every
+// source tick. Use a source clock only when the entire uninterrupted clip
+// fits one grid and single-tick intervals recur in both halves.
+fn numbering_period(times: &[f64], rows: &[StoredFrame]) -> Option<f64> {
+    if rows.iter().skip(1).any(|r| r.after_seek) || rows.iter().any(|r| r.paused || r.unconfirmed) {
+        return None;
+    }
+    let tick = table_period_ms(times, rows)? / 1000.0;
+    if tick < 1.0 / 240.0 || !fits_timestamps(&[times], tick, tick) {
+        return None;
+    }
+    let mid = (times.len() - 1) / 2;
+    let mut singles = [0, 0];
+    for (i, pair) in times.windows(2).enumerate() {
+        let step = ((pair[1] - pair[0]) / tick).round();
+        if step < 1.0 {
+            return None;
+        }
+        // Every other report may be missing throughout a clip. Such a
+        // counter jump is not evidence for a slower source clock.
+        let consecutive = rows[i].presented_frames.zip(rows[i + 1].presented_frames)
+            .is_none_or(|(a, b)| a.checked_add(1) == Some(b));
+        if step == 1.0 && consecutive {
+            singles[usize::from(i >= mid)] += 1;
+        }
+    }
+    (singles[0] >= 3 && singles[1] >= 3).then_some(tick)
+}
+
 pub fn find_clip_gaps(frames: &[StoredFrame]) -> Vec<ClipGap> {
     if frames.len() < 3 {
         return Vec::new();
@@ -376,13 +405,14 @@ pub fn find_clip_gaps(frames: &[StoredFrame]) -> Vec<ClipGap> {
         return Vec::new();
     }
 
+    let grid = numbering_period(&times, frames);
     let mut gaps = Vec::new();
     for i in 0..(frames.len() - 1) {
         if frames[i + 1].after_seek || frames[i + 1].media_time < frames[i].media_time {
             continue;
         }
         let diff = frames[i + 1].media_time - frames[i].media_time;
-        let estimated = (diff / median).round() as i64 - 1;
+        let estimated = (diff / grid.unwrap_or(median)).round() as i64 - 1;
         let counted = match (frames[i].presented_frames, frames[i + 1].presented_frames) {
             (Some(from), Some(to)) if to > from => Some(to - from - 1),
             _ => None,
@@ -394,7 +424,11 @@ pub fn find_clip_gaps(frames: &[StoredFrame]) -> Vec<ClipGap> {
         if missing >= 1 {
             let measured = counted.map(|c| c == estimated).unwrap_or(false);
             let missing_i32 = missing.min(i64::from(i32::MAX)) as i32;
-            let anime_missing = if measured {
+            let anime_missing = if grid.is_some() {
+                // Keep the notification count for diagnostics only. A skipped
+                // notification may also span two consecutive source ticks.
+                Some(estimated.min(i64::from(i32::MAX)) as i32)
+            } else if measured {
                 Some(missing_i32)
             } else {
                 frames[i].anime_gap_missing
@@ -1132,6 +1166,65 @@ pub fn build_clip_frames(pts: &[f64], table: Option<&[StoredFrame]>) -> ClipFram
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sparse_table(rate: f64) -> Vec<StoredFrame> {
+        // A duplicate notification, a skipped presentation and a missing
+        // browser report need not have the same counter and media-time deltas.
+        let mut frames = Vec::new();
+        let mut tick = 0;
+        let template = decode_frames("[[0,0,1,0,0,1,-1]]").unwrap().remove(0);
+        for i in 0..90 {
+            let mut row = template.clone();
+            row.media_time = (tick as f64 * 1000.0 / rate).round() / 1000.0;
+            row.frame_index = tick;
+            row.presented_frames = Some(1 + i as i64 + i as i64 / 2);
+            frames.push(row);
+            tick += [1, 2, 2, 1, 3][i % 5];
+        }
+        frames
+    }
+
+    #[test]
+    fn sparse_numbers_follow_source_time_even_when_reports_look_like_half_rate() {
+        for rate in [24000.0/1001.0, 24.0, 25.0, 30000.0/1001.0, 30.0, 60000.0/1001.0, 60.0] {
+            let mut rows = sparse_table(rate);
+            rows[1].anime_gap_missing = Some(2);
+            let gaps = find_clip_gaps(&rows);
+            let mut number = 1;
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(number, row.frame_index + 1, "rate {rate} row {i}");
+                number += 1 + gaps.iter().find(|g| g.after_index == i as u32)
+                    .map_or(0, |g| g.anime_missing.unwrap() as usize);
+            }
+            assert_eq!(count_frame_table(&rows).anime_missing as usize, number - 1 - rows.len());
+        }
+    }
+
+    #[test]
+    fn a_counter_jumping_on_every_report_cannot_establish_a_slower_clock() {
+        let mut rows = sparse_table(60.0);
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.media_time = i as f64 / 30.0;
+            row.presented_frames = Some(2 * i as i64);
+        }
+        let gaps = find_clip_gaps(&rows);
+        assert_eq!(gaps.len(), rows.len() - 1);
+        assert!(gaps.iter().all(|g| g.anime_missing.is_none()));
+    }
+
+    #[test]
+    fn an_interruption_or_irregular_clock_does_not_authorize_grid_numbers() {
+        for mode in 0..4 {
+            let mut rows = sparse_table(60.0);
+            match mode {
+                0 => rows[44].after_seek = true,
+                1 => rows[44].paused = true,
+                2 => rows[44].media_time += 0.005,
+                _ => rows.truncate(12),
+            }
+            assert!(find_clip_gaps(&rows).iter().any(|g| g.anime_missing.is_none()));
+        }
+    }
 
     #[test]
     fn recorded_edges_survive_when_the_source_table_only_covers_playback() {

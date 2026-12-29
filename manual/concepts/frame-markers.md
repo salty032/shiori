@@ -19,7 +19,8 @@ Shiori omits the missed frame count for 60fps recordings ([About frame accuracy]
 ## frames missing ("8 frames missing" and so on)
 
 **Some frames from the original video are missing from the frame table.** You may see a picture during playback, but Shiori cannot tell which source frame it belongs to.
-When Shiori can estimate the number of missing frames, pressing `.` steps through them one at a time. The picture from before the gap stays on screen as you step through it.
+When the source timestamps show a regular frame duration, Shiori counts missing frames from the time between them.
+When the gap length is known or estimated, `.` steps forward and `,` steps back one frame at a time through the gap. While “no picture” is shown, the picture from before the gap stays on screen.
 Where the number is unknown, `.` jumps over the gap.
 The mark appears on the frame just before the gap.
 

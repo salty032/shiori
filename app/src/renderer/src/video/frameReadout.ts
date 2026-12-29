@@ -5,8 +5,6 @@
 // 出る」「抜けの手前で番号と違う絵が映る」は、どちらも実際にここで起きた。
 // VideoPlayer.tsx の中に置いたままだと、映像要素と React の描画を用意しないと 1 行も
 // 確かめられない。判定だけをここへ出し、書き込み（el.textContent / style）は呼び出し側に残す。
-//
-// **表示の見え方は変えていない。** 文言・色・優先順位はすべて元のまま。
 import { FRAME_QUALITY, type ClipFrames } from '../../../shared/api.video'
 import { isMissingSevere } from '../../../shared/frame-severity'
 import type { MessageKey, Translate } from '../i18n'
@@ -46,7 +44,7 @@ export const FRAME_NOTE: Record<number, { label: MessageKey; color: string } | n
   [FRAME_QUALITY.misaligned]: null,
 }
 
-// 実測行の後ろにある抜け。**通知欠落数（technicalMissing）と、録画画像から推定した
+// 実測行の後ろにある抜け。**通知欠落数（technicalMissing）と、素材時刻や録画画像から求めた
 // アニメの抜けコマ数（missing）を混ぜない**（docs/ANIME-FRAMES.md「抜けの数え方」）。コマ送りと番号に
 // 使うのは後者だけで、推定できなければ known:false のまま 0 にする。
 export interface GapInfo {
@@ -290,9 +288,10 @@ export function frameReadout(input: FrameReadoutInput, tr: Translate['t']): Fram
   }
 
   // 精度を保証しない素材（30fps 超）と、対応を確認できていない録画では、要注意・撮り逃し・抜けの
-  // どれも出さず「精度保証外」とだけ出す。抜けの中に居るときも同じ（番号は抜けを数えたまま）。
+  // 前の絵を表示する抜けの中だけ、番号に対応する絵がないことも伝える。
   if (!guaranteed || frames.unconfirmed) {
-    return { cur, text: `${tr('viewer.frameIndex', params)} · ${tr('viewer.frameUnguaranteed')}`, color: FRAME_COLOR.muted }
+    const note = gap > 0 ? ` · ${tr('viewer.frameNoPicture')}` : ''
+    return { cur, text: `${tr('viewer.frameIndex', params)} · ${tr('viewer.frameUnguaranteed')}${note}`, color: FRAME_COLOR.muted }
   }
 
   // このコマの次に抜けている枚数（小さい抜けのときだけ使う）。

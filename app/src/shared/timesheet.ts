@@ -77,7 +77,7 @@ export function buildToeiClipboard(marks: readonly TimesheetMark[], total: numbe
 // 全体が詰まり、そこから下のコマ番号が元の動画とずれる——しかも画面には何も出ない。
 // 差し込めば番号は元の動画と一致し、打つ人には「ここは数えられない」場所が見える。
 //
-// 行数に使うのは録画画像から出したアニメの抜け推定（ClipGap.animeMissing）。通知が無かった
+// 行数に使うのは素材時刻などから求めた抜けコマ数（ClipGap.animeMissing）。通知が無かった
 // フレーム数（missing）をそのまま使うと、後ろの絵の先頭まで灰色に数えてしまう。
 export const GAP_ROW = -1
 

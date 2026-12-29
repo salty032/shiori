@@ -191,6 +191,20 @@ describe('frameReadout - 何を出すか', () => {
     expect(out?.color).toBe(FRAME_COLOR.muted)
   })
 
+  it('60fpsでも抜けを1コマずつ往復し、抜けの中だけ絵がないと示す', () => {
+    const f = frames({ gaps: [gap(1, 2, 2)] })
+    const index = buildGapIndex(f)
+    let pos = { idx: 1, gap: 0 }
+    for (const number of [3, 4, 5, 4, 3, 2]) {
+      const delta = number > sourceFrameNo(pos.idx, index.gapBefore, pos.gap) ? 1 : -1
+      pos = walkFrames(pos.idx, pos.gap, delta, f.pts.length, i => index.gaps.get(i)?.missing ?? 0)
+      const out = frameReadout({ ...base, kind: 'source', frames: f, index, ...pos, guaranteed: false }, tr)
+      const note = number === 3 || number === 4 ? ' · viewer.frameNoPicture' : ''
+      expect(out?.text).toBe(`viewer.frameIndex(cur=${number},total=6) · viewer.frameUnguaranteed${note}`)
+      expect(out?.color).toBe(FRAME_COLOR.muted)
+    }
+  })
+
   describe('注記が重なったら重い方だけを出す', () => {
     const f = frames({
       quality: [FRAME_QUALITY.captured, FRAME_QUALITY.reused, FRAME_QUALITY.captured, FRAME_QUALITY.captured],

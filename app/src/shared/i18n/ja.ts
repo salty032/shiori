@@ -338,6 +338,7 @@ export const ja = {
   // 続き、抜けは前後の関係が壊れるので、そのコマだけの問題ではない。1 つでもあれば
   // そのクリップのコマ送り自体が当てにならないので、番号ごと赤で通す。
   'viewer.frameUnreliable': '要注意',
+  'viewer.frameNoPicture': '絵なし',
   'viewer.frameUnguaranteed': '精度保証外',
   'viewer.statusUnguaranteed': '30fps を超える動画では、コマの抜けや撮り逃しを表示していません。',
   'viewer.statusUnconfirmed': '絵と元の動画のコマの対応を確認できていません。',

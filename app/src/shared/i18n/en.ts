@@ -291,6 +291,7 @@ export const en: Record<keyof typeof ja, string> = {
   'viewer.frameIndexFile': 'File frame {cur} / {total}',
   'viewer.frameNeedsReview': 'missed',
   'viewer.frameUnreliable': 'unreliable',
+  'viewer.frameNoPicture': 'no picture',
   'viewer.frameUnguaranteed': 'accuracy not guaranteed',
   'viewer.statusUnguaranteed': 'Missing or uncaptured frames are not shown for videos above 30fps.',
   'viewer.statusUnconfirmed': 'The match between these pictures and the source video’s frames has not been confirmed.',
