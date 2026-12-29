@@ -104,7 +104,7 @@ fn finalize_quit_and_exit(app: &AppHandle, wait_for_tasks: bool) {
 /// Centralized quit flow matching `app/src/main/system/shutdown.ts`:
 /// - If any task or recording is active, asks for confirmation (default: Cancel).
 /// - Prevents concurrent confirmation dialogs.
-/// - Finish manual recording before teardown. Give other tasks up to 3s to roll back.
+/// - Finish accepted clips (including verification) before teardown. Give other tasks up to 3s to roll back.
 pub fn request_quit(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else {
         mark_quitting();
@@ -115,6 +115,7 @@ pub fn request_quit(app: &AppHandle) {
     let lang = state.settings.get().language;
     let recording = state.recorder.is_in_progress();
     let labels = state.busy.active_labels(lang, recording);
+    let saving = recording || state.recorder.has_clip_jobs();
 
     let Some(guard) = try_acquire_quit_confirm() else {
         return;
@@ -134,13 +135,13 @@ pub fn request_quit(app: &AppHandle) {
     };
     let joined = labels.join(sep);
     let (title, body) = match lang {
-        Lang::Ja if recording => (
+        Lang::Ja if saving => (
                 "終了の確認",
-                format!("{joined}が進行中です。\n\n手動録画を停止して保存処理が終わるまで待ちます。ほかの処理は中断されます。\n終了しますか？"),
+                format!("{joined}が進行中です。\n\n録画中なら停止し、動画の保存とコマの確認が終わるまで待ちます。ほかの処理は中断されます。\n終了しますか？"),
             ),
-            Lang::En if recording => (
+            Lang::En if saving => (
                 "Confirm quit",
-                format!("Still running: {joined}\n\nShiori will stop manual recording and wait for it to save. Other tasks will be canceled.\nContinue?"),
+                format!("Still running: {joined}\n\nShiori will stop any active recording and wait for video saving and frame checks to finish. Other tasks will be canceled.\nContinue?"),
             ),
             Lang::Ja => (
                 "終了の確認",
@@ -191,6 +192,7 @@ pub fn request_update_install(app: &AppHandle) -> Result<(), String> {
     let lang = state.settings.get().language;
     let recording = state.recorder.is_in_progress();
     let labels = state.busy.active_labels(lang, recording);
+    let saving = recording || state.recorder.has_clip_jobs();
 
     if !labels.is_empty() {
         let sep = match lang {
@@ -199,13 +201,13 @@ pub fn request_update_install(app: &AppHandle) -> Result<(), String> {
         };
         let joined = labels.join(sep);
         let (title, body) = match lang {
-            Lang::Ja if recording => (
+            Lang::Ja if saving => (
                 "更新の確認",
-                format!("{joined}が進行中です。\n\n手動録画を停止して保存処理が終わるまで待ちます。ほかの処理は中断されます。\n更新しますか？"),
+                format!("{joined}が進行中です。\n\n録画中なら停止し、動画の保存とコマの確認が終わるまで待ちます。ほかの処理は中断されます。\n更新しますか？"),
             ),
-            Lang::En if recording => (
+            Lang::En if saving => (
                 "Confirm update",
-                format!("Still running: {joined}\n\nShiori will stop manual recording and wait for it to save. Other tasks will be canceled.\nContinue?"),
+                format!("Still running: {joined}\n\nShiori will stop any active recording and wait for video saving and frame checks to finish. Other tasks will be canceled.\nContinue?"),
             ),
             Lang::Ja => (
                 "更新の確認",
@@ -224,12 +226,12 @@ pub fn request_update_install(app: &AppHandle) -> Result<(), String> {
             return Ok(());
         }
         cancel_active_tasks(&state);
-        wait_for_busy_tasks(&state);
     }
 
     // Launch installer BEFORE marking quitting / tearing down hotkeys & WS so any launch error
     // leaves Shiori fully functional instead of a zombie process.
     state.recorder.finish_for_exit();
+    wait_for_busy_tasks(&state);
     if let Err(err) =
         crate::system::updater::spawn_silent_installer(&downloaded.installer_path, true)
     {

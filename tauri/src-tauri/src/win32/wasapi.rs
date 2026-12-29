@@ -31,6 +31,7 @@ struct AudioRingInner {
     channels: u16,
     max_ms: f64,
     chunks: VecDeque<AudioChunk>,
+    interruptions: VecDeque<(f64, Option<f64>)>,
 }
 
 /// Bounded in-memory ring buffer of 32-bit float interleaved PCM chunks tagged with epoch ms,
@@ -50,6 +51,7 @@ impl AudioRingBuffer {
                 channels: 0,
                 max_ms: (max_seconds.max(5) as f64) * 1000.0,
                 chunks: VecDeque::with_capacity(2048),
+                interruptions: VecDeque::new(),
             })),
         }
     }
@@ -66,6 +68,16 @@ impl AudioRingBuffer {
         }
     }
 
+    // A silent or paused player is not a failed audio device. Only mark explicit
+    // WASAPI failures, ending the gap at the first packet after reconnection.
+    fn interrupt(&self, at: f64) {
+        if let Ok(mut g) = self.inner.lock() {
+            if !matches!(g.interruptions.back(), Some((_, None))) {
+                g.interruptions.push_back((at, None));
+            }
+        }
+    }
+
     pub fn push_chunk(&self, end_ms: f64, frames_read: u32, pcm_f32: Vec<u8>) {
         if self.paused.load(Ordering::Acquire) || frames_read == 0 || pcm_f32.is_empty() {
             return;
@@ -76,12 +88,18 @@ impl AudioRingBuffer {
             }
             let dur_ms = (f64::from(frames_read) * 1000.0) / f64::from(g.sample_rate);
             let start_ms = end_ms - dur_ms;
+            if let Some((start, end @ None)) = g.interruptions.back_mut() {
+                *end = Some(start_ms.max(*start));
+            }
             g.chunks.push_back(AudioChunk {
                 start_ms,
                 end_ms,
                 pcm_f32,
             });
             let cutoff = end_ms - g.max_ms;
+            while matches!(g.interruptions.front(), Some((_, Some(end))) if *end < cutoff) {
+                g.interruptions.pop_front();
+            }
             while let Some(front) = g.chunks.front() {
                 if front.end_ms < cutoff {
                     g.chunks.pop_front();
@@ -102,7 +120,7 @@ impl AudioRingBuffer {
         if !(win_end_ms > win_start_ms) {
             return None;
         }
-        let (sample_rate, channels, snapshot) = {
+        let (sample_rate, channels, snapshot, interrupted) = {
             let g = self.inner.lock().ok()?;
             if g.sample_rate == 0 || g.channels == 0 || g.chunks.is_empty() {
                 return None;
@@ -113,7 +131,10 @@ impl AudioRingBuffer {
                 .filter(|c| c.end_ms > win_start_ms && c.start_ms < win_end_ms)
                 .cloned()
                 .collect();
-            (g.sample_rate, g.channels, matching)
+            let interrupted = g.interruptions.iter().any(|(start, end)| {
+                *start < win_end_ms && end.is_none_or(|end| end > win_start_ms)
+            });
+            (g.sample_rate, g.channels, matching, interrupted)
         };
         if snapshot.is_empty() {
             return None;
@@ -160,7 +181,7 @@ impl AudioRingBuffer {
         if total_bytes == 0 { return None; }
         Some(WasapiRecordingResult {
             pcm_path: pcm_path.to_path_buf(),
-            interrupted: false,
+            interrupted,
             sample_rate,
             channels,
             total_bytes,
@@ -674,6 +695,13 @@ fn capture_loopback_ring_thread(
             if !stream_lost || stop_flag.load(Ordering::Relaxed) {
                 break;
             }
+            ring.interrupt(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs_f64()
+                    * 1000.,
+            );
             reopen_failures += 1;
             if reopen_failures > MAX_REOPEN_ATTEMPTS {
                 log_info("[wasapi] replay loopback stopped after repeated interruptions");
@@ -791,5 +819,26 @@ mod tests {
         assert_eq!(f32::from_le_bytes(bytes[0..4].try_into().unwrap()), 5.0);
         assert_eq!(f32::from_le_bytes(bytes[2000..2004].try_into().unwrap()), 6.0);
         assert_eq!(f32::from_le_bytes(bytes[7996..8000].try_into().unwrap()), 7.0);
+    }
+    #[test]
+    fn replay_warns_only_for_windows_overlapping_device_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample.pcm");
+        let ring = AudioRingBuffer::new(10);
+        ring.set_format(1000, 1);
+        ring.push_chunk(1000., 1000, vec![1; 4000]);
+        ring.interrupt(1000.);
+        let interrupted = |from, to| {
+            ring.write_window_to_file(from, to, &file)
+                .unwrap()
+                .interrupted
+        };
+        assert!(!interrupted(0., 1000.));
+        assert!(interrupted(0., 1200.));
+        ring.push_chunk(2400., 1000, vec![2; 4000]);
+        assert!(interrupted(800., 2000.));
+        assert!(!interrupted(1400., 2400.));
+        ring.push_chunk(2800., 100, vec![2; 400]);
+        assert!(!interrupted(1400., 2800.));
     }
 }

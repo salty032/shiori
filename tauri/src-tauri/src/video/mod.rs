@@ -1,3 +1,6 @@
+mod clip;
+mod jobs;
+mod input;
 pub mod display_clock;
 pub mod ffmpeg;
 pub mod frames;

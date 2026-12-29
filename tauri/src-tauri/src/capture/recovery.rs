@@ -156,7 +156,6 @@ impl Pending {
         ffmpeg: &Path,
         retry: bool,
     ) -> Result<bool, String> {
-        use crate::video::ffmpeg::{mux_video_and_pcm_audio, remux_video_to_mp4};
         let parts = self.recording.as_ref().ok_or("no recording")?;
         let id = uuid::Uuid::parse_str(&parts.id).map_err(|e| e.to_string())?;
         let dir = db.paths.data_dir.join("pending-recordings");
@@ -182,50 +181,77 @@ impl Pending {
         if (parts.audio.is_some() || ext == "mp4") && !ffmpeg.is_file() {
             return Err("FFmpeg unavailable".into());
         }
-        let parent = self.file.parent().ok_or("missing destination")?;
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        // Never publish a partial copy as a completed recording, including on process exit.
-        let tmp = tempfile::Builder::new()
-            .suffix(&format!(".{ext}"))
-            .tempfile_in(parent)
-            .map_err(|e| e.to_string())?
-            .into_temp_path();
-        let muxed = if let Some((rate, channels)) = parts.audio {
-            match mux_video_and_pcm_audio(ffmpeg, video, &pcm, rate, channels, &tmp) {
-                Ok(()) => true,
-                Err(e) if retry => return Err(e),
-                Err(e) => {
-                    log_warn(&format!(
-                        "[clip] audio mux failed (falling back to video-only): {e}"
-                    ));
-                    false
-                }
-            }
-        } else {
-            false
-        };
-        if !muxed {
-            if ext == "mp4" {
-                remux_video_to_mp4(ffmpeg, video, &tmp)?;
-            } else {
-                fs::copy(video, &tmp).map_err(|e| e.to_string())?;
-            }
-        }
-        if !regular(&tmp) {
-            return Err("empty recording output".into());
-        }
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&tmp)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| e.to_string())?;
-        tmp.persist_noclobber(&self.file)
-            .map_err(|e| e.error.to_string())?;
+        let audio = parts.audio.map(|(rate, channels)| (pcm.as_path(), rate, channels));
+        let input = if ext == "webm" { ClipInput::ReadyWebm } else { ClipInput::Stream };
+        let muxed = publish_clip(ffmpeg, video, audio, &self.file, input, retry)?;
         for path in [raw, pcm, held] {
             let _ = fs::remove_file(path);
         }
         Ok(muxed)
     }
+}
+
+/// A finalized VP8 file can be copied. A replay ring still needs a seek index,
+/// even for silent WebM. Both writers publish only a complete, flushed file.
+pub(crate) enum ClipInput {
+    ReadyWebm,
+    Stream,
+}
+
+pub(crate) fn publish_clip(
+    ffmpeg: &Path,
+    video: &Path,
+    audio: Option<(&Path, u32, u16)>,
+    file: &Path,
+    input: ClipInput,
+    retry: bool,
+) -> Result<bool, String> {
+    use crate::video::ffmpeg::{mux_video_and_pcm_audio, remux_video_only};
+    let ext = match file.extension().and_then(|s| s.to_str()) {
+        Some("mp4") => "mp4",
+        Some("webm") => "webm",
+        _ => return Err("invalid recording format".into()),
+    };
+    let parent = file.parent().ok_or("missing destination")?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    // Never publish a partial copy as a completed recording, including on process exit.
+    let tmp = tempfile::Builder::new()
+        .suffix(&format!(".{ext}"))
+        .tempfile_in(parent)
+        .map_err(|e| e.to_string())?
+        .into_temp_path();
+    let muxed = if let Some((pcm, rate, channels)) = audio {
+        match mux_video_and_pcm_audio(ffmpeg, video, pcm, rate, channels, &tmp) {
+            Ok(()) => true,
+            Err(e) if retry => return Err(e),
+            Err(e) => {
+                log_warn(&format!(
+                    "[clip] audio mux failed (falling back to video-only): {e}"
+                ));
+                false
+            }
+        }
+    } else {
+        false
+    };
+    if !muxed {
+        if matches!(input, ClipInput::Stream) {
+            remux_video_only(ffmpeg, video, &tmp)?;
+        } else {
+            fs::copy(video, &tmp).map_err(|e| e.to_string())?;
+        }
+    }
+    if !fs::symlink_metadata(&tmp).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return Err("empty recording output".into());
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| e.to_string())?;
+    tmp.persist_noclobber(file)
+        .map_err(|e| e.error.to_string())?;
+    Ok(muxed)
 }
 
 fn retry(db: &ShioriDb, settings: &Settings, path: &Path, ffmpeg: &Path) -> Result<bool, String> {
@@ -342,6 +368,24 @@ mod tests {
             }),
         };
         (root, db, p, raw)
+    }
+
+    #[test]
+    fn failed_publish_leaves_no_partial_clip_and_never_replaces_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join("input.webm");
+        let dest = dir.path().join("saved.webm");
+        let ff = dir.path().join("absent.exe");
+        fs::write(&raw, []).unwrap();
+        assert!(publish_clip(&ff, &raw, None, &dest, ClipInput::ReadyWebm, false).is_err());
+        assert!(!dest.exists());
+        assert!(publish_clip(&ff, &raw, None, &dest, ClipInput::Stream, false).is_err());
+        assert!(!dest.exists());
+        fs::write(&dest, b"original").unwrap();
+        fs::write(&raw, b"new").unwrap();
+        assert!(publish_clip(&ff, &raw, None, &dest, ClipInput::ReadyWebm, false).is_err());
+        assert_eq!(fs::read(dest).unwrap(), b"original");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]

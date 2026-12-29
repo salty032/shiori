@@ -38,6 +38,7 @@ pub struct CaptureTimecode {
     pub current_time: Option<f64>,
     pub url: Option<String>,
     pub video_size: Option<VideoSize>,
+    pub frame_dur_ms: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -75,7 +76,6 @@ struct ExtensionStateInner {
     video_rect: Option<VideoRect>,
     browser_fullscreen: bool,
     last_playing: Option<bool>,
-    last_frame_dur_ms: Option<f64>,
     suppress_target_updates: bool,
     bundled_version: Option<String>,
     reloads: HashMap<u64, ReloadRequest>,
@@ -102,7 +102,6 @@ impl ExtensionStateInner {
         self.browser_window = None;
         self.video_rect = None;
         self.last_playing = None;
-        self.last_frame_dur_ms = None;
         true
     }
 
@@ -146,6 +145,7 @@ impl ExtensionStateInner {
             current_time: msg.current_time,
             url: msg.url.clone(),
             video_size: msg.video_size,
+            frame_dur_ms: msg.frame_dur_ms,
         });
         self.last_timecode_at = Some(now);
 
@@ -160,7 +160,6 @@ impl ExtensionStateInner {
         self.video_rect = msg.video_rect;
         self.browser_fullscreen = msg.fullscreen;
         self.last_playing = msg.playing;
-        self.last_frame_dur_ms = msg.frame_dur_ms;
         true
     }
 
@@ -439,7 +438,12 @@ impl ExtensionBridge {
     pub fn snapshot_replay_state(&self) -> (Option<bool>, Option<f64>) {
         self.inner
             .lock()
-            .map(|g| (g.last_playing, g.last_frame_dur_ms))
+            .map(|g| {
+                (
+                    g.last_playing,
+                    g.last_timecode.as_ref().and_then(|tc| tc.frame_dur_ms),
+                )
+            })
             .unwrap_or((None, None))
     }
 
@@ -468,6 +472,7 @@ impl ExtensionBridge {
                 current_time: msg.current_time,
                 url: msg.url.clone(),
                 video_size: msg.video_size,
+                frame_dur_ms: msg.frame_dur_ms,
             });
             guard.last_timecode_at = Some(Instant::now());
             guard.browser_window = Some(BrowserWindowRect {
@@ -481,7 +486,6 @@ impl ExtensionBridge {
             guard.video_rect = msg.video_rect;
             guard.browser_fullscreen = msg.fullscreen;
             guard.last_playing = msg.playing;
-            guard.last_frame_dur_ms = msg.frame_dur_ms;
         }
     }
 

@@ -6,33 +6,27 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::Local;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 use tokio::sync::Notify;
 
 use crate::browser::bridge::ExtensionBridge;
 use crate::browser::ws_server::{AppToExtensionMessage, ExtensionMessage, TabSource, TimecodeMessage};
-use crate::capture::pipeline::{compute_video_crop, CaptureDoneEvent};
-use crate::capture::thumb::{extract_video_thumb, thumb_path_for};
+use super::clip::{timeline, Completion, Kind, Pictures, Position, SavedClip};
+use crate::capture::recovery::{publish_clip, ClipInput};
 use crate::db::ShioriDb;
-use crate::system::diag_log::{log_error, log_info, log_warn};
+use crate::system::diag_log::{log_info, log_warn};
 use crate::system::settings::SettingsStore;
 use crate::types::Lang;
 use crate::video::ffmpeg::{
-    detect_recording_encoder, mux_video_and_pcm_audio, remux_video_only, RecordingEncoder,
+    detect_recording_encoder, RecordingEncoder,
 };
-use crate::video::frames::{
-    count_frame_table, fit_source_period_ms, match_frames, video_bitrate_for, SourceFrame,
-};
+use crate::video::frames::SourceFrame;
 use super::pause::PauseEdges;
-use crate::video::recorder::{finalize_outcome, resolve_video_output_size, verify_clip_frames};
-use crate::win32::display::{
-    display_at_point, enumerate_displays, find_browser_window_at_video, is_window_usable, DipRect,
-    PhysicalRect,
-};
+use crate::video::recorder::finalize_outcome;
+use crate::win32::display::is_window_usable;
 use crate::win32::wasapi::{start_wasapi_ring_loopback, AudioRingBuffer, WasapiRingHandle};
 use crate::win32::wgc::{
-    encode_ebml_vint, start_wgc_replay_stream, WgcCrop, WgcRecordingConfig, WgcReplayHandle,
-    WgcWindowTarget,
+    encode_ebml_vint, start_wgc_replay_stream, WgcReplayHandle,
 };
 
 const WATCHER_POLL_MS: u64 = 600;
@@ -909,19 +903,13 @@ impl ReplayManager {
         tauri::async_runtime::spawn(async move {
             loop {
                 match frame_rx.recv().await {
-                    Ok(ExtensionMessage::Frame {
-                        source,
-                        media_time,
-                        display_at,
-                        presented_frames,
-                        seek_id,
-                        presented_at,
-                        called_at,
-                        thumb,
-                    }) => {
-                        let running = active_ref.lock().is_ok_and(|g| {
-                            g.as_ref().is_some_and(|sess| sess.source == source)
-                        });
+                    Ok(msg @ ExtensionMessage::Frame { .. }) => {
+                        let Some((source, frame)) = super::input::frame_report(msg) else {
+                            continue;
+                        };
+                        let running = active_ref
+                            .lock()
+                            .is_ok_and(|g| g.as_ref().is_some_and(|sess| sess.source == source));
                         if !running {
                             continue;
                         }
@@ -929,22 +917,14 @@ impl ReplayManager {
                             if pb.source != Some(source) {
                                 continue;
                             }
-                            pb.on_video_frame(media_time);
+                            pb.on_video_frame(frame.media_time);
                         }
                         if let Ok(mut t) = last_sf_at_ref.lock() {
                             *t = Some(Instant::now());
                         }
                         if let Ok(mut q) = sf_ref.lock() {
-                            q.push_back(SourceFrame {
-                                media_time,
-                                display_at,
-                                presented_at,
-                                called_at,
-                                presented_frames: presented_frames.map(|v| v.round() as i64),
-                                seek_id,
-                                thumb,
-                            });
-                            let cutoff = display_at - 38_000.0;
+                            let cutoff = frame.display_at - 38_000.0;
+                            q.push_back(frame);
                             while let Some(front) = q.front() {
                                 if front.display_at < cutoff || q.len() > MAX_SOURCE_RING_FRAMES {
                                     q.pop_front();
@@ -989,7 +969,7 @@ impl ReplayManager {
 
                 let (tc_opt, tc_age, browser_win_opt, video_rect_opt, browser_fs) =
                     bridge.snapshot_target();
-                let (playing_opt, frame_dur_ms) = bridge.snapshot_replay_state();
+                let (playing_opt, _) = bridge.snapshot_replay_state();
 
                 let timeline_paused = mgr
                     .playback
@@ -1032,22 +1012,13 @@ impl ReplayManager {
                     continue;
                 }
 
-                let displays = enumerate_displays();
-                let cx = browser_win.left + browser_win.width / 2.0;
-                let cy = browser_win.top + browser_win.height / 2.0;
-                let Some(display) = display_at_point(&displays, cx, cy).cloned() else {
-                    stability_gate.reset();
-                    mgr.stop_active(&bridge);
-                    continue;
-                };
-                let Some(phys_crop) = compute_video_crop(
-                    browser_win,
-                    video_rect,
-                    browser_fs,
-                    display.physical.width as u32,
-                    display.physical.height as u32,
-                    display.clone(),
-                ) else {
+                let Ok(super::input::Target {
+                    display,
+                    crop: phys_crop,
+                    window,
+                    pid,
+                }) = super::input::locate(browser_win, video_rect, browser_fs)
+                else {
                     stability_gate.reset();
                     mgr.stop_active(&bridge);
                     continue;
@@ -1061,47 +1032,18 @@ impl ReplayManager {
                     continue;
                 }
 
-                let browser_window = compute_video_crop(
-                    browser_win,
-                    video_rect,
-                    browser_fs,
-                    display.dip.width.round().max(1.0) as u32,
-                    display.dip.height.round().max(1.0) as u32,
-                    display.clone(),
-                )
-                .and_then(|dip_crop| {
-                    let video_dip = DipRect {
-                        x: display.dip.x + f64::from(dip_crop.x),
-                        y: display.dip.y + f64::from(dip_crop.y),
-                        width: f64::from(dip_crop.w),
-                        height: f64::from(dip_crop.h),
-                    };
-                    let browser_dip = DipRect {
-                        x: browser_win.left,
-                        y: browser_win.top,
-                        width: browser_win.width,
-                        height: browser_win.height,
-                    };
-                    find_browser_window_at_video(&displays, video_dip, browser_dip)
-                });
-                let Some(bw) = browser_window else {
-                    // Browser window minimized or closed
-                    stability_gate.reset();
-                    mgr.stop_active(&bridge);
-                    continue;
-                };
-
                 let replay_seconds = settings.replay_seconds.clamp(5, 30) as u64;
-                let output_size = resolve_video_output_size(
-                    phys_crop.w,
-                    phys_crop.h,
-                    phys_crop.inset,
-                    settings.capture_resize,
-                    tc.video_size,
-                );
                 let encoder = detect_recording_encoder(&ffmpeg_path);
+                let (wgc_crop, wgc_cfg) = super::input::capture_settings(
+                    &phys_crop,
+                    encoder,
+                    settings.capture_resize,
+                    60.0,
+                    &tc,
+                );
+                let output_size = wgc_cfg.output_size;
                 let desired_key = SessionKey {
-                    hwnd: Some(bw.hwnd),
+                    hwnd: Some(window.hwnd),
                     dev_name: display.device_name.clone(),
                     crop: (phys_crop.x, phys_crop.y, phys_crop.w, phys_crop.h),
                     output_size,
@@ -1155,31 +1097,7 @@ impl ReplayManager {
                     .with_pause(video_ring.paused.clone());
                 let stop_flag = Arc::new(AtomicBool::new(false));
 
-                let hint_fps = frame_dur_ms.filter(|&d| d > 0.0).map(|d| 1000.0 / d);
-                let bitrate_bps = video_bitrate_for(60.0, hint_fps);
-                let wgc_crop = WgcCrop {
-                    x: phys_crop.x,
-                    y: phys_crop.y,
-                    width: phys_crop.w,
-                    height: phys_crop.h,
-                };
-                let wgc_window_target = Some(WgcWindowTarget {
-                    hwnd: bw.hwnd,
-                    video_screen_rect: PhysicalRect {
-                        x: display.physical.x + phys_crop.x as i32,
-                        y: display.physical.y + phys_crop.y as i32,
-                        width: phys_crop.w as i32,
-                        height: phys_crop.h as i32,
-                    },
-                    window_rect: bw.window_rect,
-                    extended_bounds: bw.extended_bounds,
-                });
-                let wgc_cfg = WgcRecordingConfig {
-                    video_bitrate_bps: bitrate_bps,
-                    encoder,
-                    output_size,
-                };
-
+                let wgc_window_target = Some(window);
                 let dev_name = display.device_name.clone();
                 let ff_clone = ffmpeg_path.clone();
                 let vring_clone = video_ring.clone();
@@ -1236,7 +1154,7 @@ impl ReplayManager {
                             continue;
                         }
                         session.wasapi_handle = Some(start_wasapi_ring_loopback(
-                            Some(bw.pid),
+                            Some(pid),
                             session.audio_ring.clone(),
                             session.stop_flag.clone(),
                         ));
@@ -1282,6 +1200,12 @@ impl ReplayManager {
         if !settings.replay_enabled {
             return;
         }
+        let Some(state) = app.try_state::<crate::commands::AppState>() else {
+            return;
+        };
+        let Some(job) = state.recorder.jobs.begin() else {
+            return;
+        };
         if self
             .saving
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -1312,7 +1236,7 @@ impl ReplayManager {
                 }
             }
             let _guard = SaveGuard(mgr.saving.clone());
-            mgr.run_save_replay(app, db, settings_store, bridge, ffmpeg_path)
+            mgr.run_save_replay(app, db, settings_store, bridge, ffmpeg_path, job)
                 .await;
         });
     }
@@ -1324,6 +1248,7 @@ impl ReplayManager {
         settings_store: SettingsStore,
         bridge: ExtensionBridge,
         ffmpeg_path: PathBuf,
+        job: super::jobs::ClipJob,
     ) {
         let settings = settings_store.get();
         let lang = settings.language;
@@ -1390,7 +1315,7 @@ impl ReplayManager {
         };
 
         let still_only = snap.edge.as_ref().is_some_and(PauseEdges::still_only);
-        let (_, frame_dur_ms) = bridge.snapshot_replay_state();
+        let frame_dur_ms = tc_opt.as_ref().and_then(|tc| tc.frame_dur_ms);
         let source_frames: Vec<SourceFrame> = self
             .source_frames
             .lock()
@@ -1410,21 +1335,8 @@ impl ReplayManager {
         let ff = ffmpeg_path.clone();
         let db_save = db.clone();
 
-        struct SavedReplay {
-            verification: crate::db::ClipVerification,
-            id: i64,
-            final_path: PathBuf,
-            thumb_path: Option<PathBuf>,
-            drawn_at: Vec<f64>,
-            signatures: Vec<Vec<u8>>,
-            source_frames: Vec<SourceFrame>,
-            table: Vec<crate::video::frames::StoredFrame>,
-            duration_sec: f64,
-            initial_missed: i32,
-        }
-
         let registration_app = app.clone();
-        let save_res = tauri::async_runtime::spawn_blocking(move || -> Result<SavedReplay, String> {
+        let save_res = tauri::async_runtime::spawn_blocking(move || -> Result<SavedClip, String> {
             let run_id = uuid::Uuid::new_v4();
             let temp_dir = std::env::temp_dir();
             let temp_mkv = temp_dir.join(format!("shiori-replay-{run_id}.mkv"));
@@ -1456,70 +1368,59 @@ impl ReplayManager {
                 .unwrap_or(0);
             let ym = Local::now().format("%Y-%m").to_string();
             let sub_dir = active_capture_dir.join(ym);
-            std::fs::create_dir_all(&sub_dir).map_err(|e| e.to_string())?;
-            let filename = format!("cap_{now_ms}_{run_id}.{}", encoder.final_ext());
-            let final_path = sub_dir.join(filename);
-
-            let mut muxed = false;
-            if let Some(ref a) = audio_res {
-                if let Err(err) = mux_video_and_pcm_audio(&ff, &temp_mkv, &a.pcm_path, a.sample_rate, a.channels, &final_path) {
-                    log_warn(&format!("[replay] audio mux failed: {err}"));
-                    remux_video_only(&ff, &temp_mkv, &final_path)?;
-                    super::notify_audio_fallback(&registration_app, lang);
-                } else {
-                    muxed = true;
-                }
-            } else {
-                remux_video_only(&ff, &temp_mkv, &final_path)?;
-                if !still_only {
-                    crate::system::window::emit_or_queue_notice(&registration_app, "warning", match lang {
-                    Lang::Ja => "ブラウザ音声を取得できなかったため、リプレイは映像のみ保存しました。",
-                        Lang::En => "Browser audio was unavailable. The replay was saved without sound.",
-                    }, true);
-                }
-            }
+            let final_path = sub_dir.join(format!("cap_{now_ms}_{run_id}.{}", encoder.final_ext()));
+            let audio = audio_res
+                .as_ref()
+                .map(|a| (a.pcm_path.as_path(), a.sample_rate, a.channels));
+            let muxed = publish_clip(&ff, &temp_mkv, audio, &final_path, ClipInput::Stream, false)?;
+            super::clip::report_audio(
+                &registration_app,
+                lang,
+                muxed,
+                audio_res.as_ref(),
+                !still_only && audio_res.is_none(),
+                false,
+            );
             drop(_temp_guard);
 
-            let thumb_path = thumb_path_for(&db_save.paths, &final_path, ".jpg");
-            let thumb_ok = extract_video_thumb(&ff, &final_path, &thumb_path).is_ok();
-            let thumb_str = if thumb_ok {
-                Some(thumb_path.to_string_lossy().to_string())
-            } else {
-                None
-            };
-
             let duration_sec = ((snap.win_end_epoch_ms - snap.win_start_epoch_ms) / 1000.0).max(0.1);
-            let source_fps = if still_only { None } else {
-                fit_source_period_ms(&source_frames).or(frame_dur_ms)
-                    .filter(|&d| d > 0.0).map(|d| 1000.0 / d)
+            let time = tc_opt.as_ref().and_then(|tc| tc.current_time);
+            let position = if still_only {
+                Position::Still(time)
+            } else {
+                Position::End(time, duration_sec)
             };
-
-            let mut matched = match_frames(&source_frames, &snap.drawn_at, None);
-            if let Some(rows) = matched.as_mut() {
-                pauses.mark(rows, &snap.drawn_at);
-            }
-            let recorded_start_time = matched
-                .as_ref()
-                .and_then(|t| t.first())
-                .map(|f| f.media_time)
-                .filter(|t| t.is_finite() && *t >= 0.0)
-                .or_else(|| {
-                    tc_opt
-                        .as_ref()
-                        .and_then(|tc| tc.current_time)
-                        .map(|t| if still_only { t } else { (t - duration_sec).max(0.0) })
-                });
-            let title_opt = tc_opt
-                .as_ref()
-                .map(|tc| tc.title.trim())
-                .filter(|s| !s.is_empty());
-            let url_opt = tc_opt.as_ref().and_then(|tc| tc.url.as_deref());
-
-            let (id, verification) = db_save.register_verifying_clip(|| crate::capture::recovery::register(&registration_app, lang, &db_save,
-                &final_path, now_ms, title_opt, recorded_start_time, url_opt,
-                snap.width as i32, snap.height as i32, Some(duration_sec), source_fps,
-                thumb_str.as_deref(), matched.as_deref()))?;
-
+            let metadata = timeline(
+                &source_frames,
+                &snap.drawn_at,
+                Some(&pauses),
+                position,
+                frame_dur_ms,
+            );
+            let pending = metadata.pending(
+                final_path,
+                now_ms,
+                tc_opt.as_ref(),
+                (snap.width, snap.height),
+                duration_sec,
+            );
+            let journal = pending.journal(&db_save);
+            let clip = SavedClip::register(
+                &registration_app,
+                lang,
+                &db_save,
+                &ff,
+                pending,
+                journal,
+                Pictures {
+                    drawn_at: snap.drawn_at,
+                    signatures: snap.signatures,
+                    source: source_frames,
+                },
+                metadata.table,
+                ".jpg",
+            )?;
+            let id = clip.id();
             #[cfg(debug_assertions)]
             if std::env::var("SHIORI_POSITION_TEST").as_deref() == Ok("1") {
                 let env = crate::win32::recording_env::snapshot(
@@ -1527,147 +1428,28 @@ impl ReplayManager {
                 );
                 log_info(&format!("[frame-env] image {id} replay {env}"));
             }
-            let (table, initial_missed) = if let Some(table) = matched {
-                let counts = count_frame_table(&table);
-                (table, counts.uncaptured)
-            } else {
-                (Vec::new(), 0)
-            };
-
             log_info(&format!(
                 "[replay] saved id={id} {}x{} {duration_sec:.2}s ({} frames, source_frames={}, audio={})",
                 snap.width,
                 snap.height,
-                snap.drawn_at.len(),
-                source_frames.len(),
+                clip.pictures.drawn_at.len(),
+                clip.pictures.source.len(),
                 muxed
             ));
 
-            Ok(SavedReplay {
-                verification,
-                id,
-                final_path,
-                thumb_path: if thumb_ok { Some(thumb_path) } else { None },
-                drawn_at: snap.drawn_at,
-                signatures: snap.signatures,
-                source_frames,
-                table,
-                duration_sec,
-                initial_missed,
-            })
-        })
-        .await;
-
-        match finalize_outcome(save_res) {
-            Ok(clip) => {
-                let _ = app.emit(
-                    "shiori://capture",
-                    CaptureDoneEvent {
-                        id: Some(clip.id),
-                        image_path: clip.final_path.to_string_lossy().to_string(),
-                    },
-                );
-                if let Some(ref thumb) = clip.thumb_path {
-                    if let Some(state) = app.try_state::<crate::commands::AppState>() {
-                        crate::capture::tagger::spawn_auto_tag(
-                            app.clone(),
-                            db.clone(),
-                            state.tagger.clone(),
-                            clip.id,
-                            thumb.clone(),
-                            false,
-                        );
-                    }
-                }
-                let secs = clip.duration_sec.round().max(1.0) as u64;
-                let dur_str = format!("{}:{:02}", secs / 60, secs % 60);
-                if !clip.table.is_empty() && !clip.source_frames.is_empty() {
-                    if notify_clip {
-                        bridge.send_browser_notice_pending(
-                            "success",
-                            format_replay_saved_checking(lang, &dur_str),
-                            true,
-                        );
-                    }
-                    let app_v = app.clone();
-                    let db_v = db.clone();
-                    let ff_v = ffmpeg_path.clone();
-                    let bridge_v = bridge.clone();
-                    tauri::async_runtime::spawn_blocking(move || {
-                        let _verification = clip.verification;
-                        let verified_missed = verify_clip_frames(
-                            &app_v,
-                            &db_v,
-                            &ff_v,
-                            clip.id,
-                            &clip.final_path,
-                            &clip.table,
-                            Some(&clip.drawn_at),
-                            Some(&clip.signatures),
-                            &clip.source_frames,
-                        );
-                        if notify_clip {
-                            let (missed, confirmed) = match verified_missed {
-                                Some(m) => (m, true),
-                                None => (clip.initial_missed, false),
-                            };
-                            bridge_v.send_browser_notice(
-                                "success",
-                                format_replay_saved_final(lang, &dur_str, missed, confirmed),
-                            );
-                        }
-                    });
-                } else if notify_clip {
-                    bridge.send_browser_notice(
-                        "success",
-                        format_replay_saved_final(lang, &dur_str, clip.initial_missed, false),
-                    );
-                }
-            }
-            Err(err) => {
-                log_error(&format!("[replay] save failed: {err}"));
-                bridge.send_watching_notice(
-                    &app,
-                    "error",
-                    match lang {
-                        Lang::Ja => "リプレイの保存に失敗しました",
-                        Lang::En => "Could not save the replay",
-                    },
-                    false,
-                );
-            }
+            Ok(clip)
+        }).await;
+        Completion {
+            app,
+            db,
+            bridge,
+            ffmpeg_path,
+            lang,
+            notify_clip,
+            job,
+            kind: Kind::Replay,
         }
-    }
-}
-
-fn format_replay_saved_checking(lang: Lang, duration: &str) -> String {
-    match lang {
-        Lang::Ja => format!("リプレイを保存しました（{duration}・撮り逃し 確認中）"),
-        Lang::En => format!("Replay saved ({duration}, missed frames: checking)"),
-    }
-}
-
-fn format_replay_saved_final(
-    lang: Lang,
-    duration: &str,
-    missed: i32,
-    confirmed: bool,
-) -> String {
-    if missed > 0 {
-        match lang {
-            Lang::Ja => format!("リプレイを保存しました（{duration}・撮り逃し {missed}コマ）"),
-            Lang::En => format!("Replay saved ({duration}, missed frames: {missed})"),
-        }
-    } else if confirmed {
-        match lang {
-            Lang::Ja => format!("リプレイを保存しました（{duration}・撮り逃し なし）"),
-            Lang::En => format!("Replay saved ({duration}, missed frames: none)"),
-        }
-    } else {
-        match lang {
-            Lang::Ja => format!("リプレイを保存しました（{duration}）"),
-            Lang::En => format!("Replay saved ({duration})"),
-        }
+        .finish(finalize_outcome(save_res));
     }
 }
 
@@ -1681,8 +1463,8 @@ mod tests {
         use crate::system::tasks::import_duration_error;
         let ff = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/resources/ffmpeg.exe");
         if !ff.exists() { return; }
-        let tmp = tempfile::tempdir().unwrap();
         for (fps, frames) in [(12,439), (24,240)] {
+            let tmp = tempfile::tempdir().unwrap();
             let encoded = std::process::Command::new(&ff).args([
                 "-v","error","-f","lavfi","-i",&format!("testsrc2=size=128x96:rate={fps}"),
                 "-frames:v",&frames.to_string(),"-fps_mode","passthrough","-enc_time_base","1/1000",
@@ -1699,20 +1481,20 @@ mod tests {
             let raw = tmp.path().join("stream.webm");
             write_rebased_mkv(&raw, &snap.header, &snap.clusters).unwrap();
             let out = tmp.path().join("video.webm");
-            remux_video_only(&ff, &raw, &out).unwrap();
+            assert!(!publish_clip(&ff, &raw, None, &out, ClipInput::Stream, false).unwrap());
             let pcm = tmp.path().join("audio.pcm");
             std::fs::write(&pcm, vec![0u8;48000*8]).unwrap();
             let mux = tmp.path().join("audio.webm");
-            mux_video_and_pcm_audio(&ff,&raw,&pcm,48000,2,&mux).unwrap();
+            assert!(publish_clip(&ff, &raw, Some((&pcm, 48000, 2)), &mux, ClipInput::Stream, false).unwrap());
             if fps == 24 {
                 for end in [13_000., 25_000.] {
                     let paused = ring.snapshot_last(10, Some(PauseWindow { end_ms: 1700000000000. + end })).unwrap();
                     let src = tmp.path().join("paused-in.mkv");
                     let padded = tmp.path().join("padded.mkv");
-                    let saved = tmp.path().join("paused.webm");
+                    let saved = tmp.path().join(format!("paused-{end}.webm"));
                     write_rebased_mkv(&src, &paused.header, &paused.clusters).unwrap();
                     paused.edge.as_ref().unwrap().render(&ff, &src, &padded, RecordingEncoder::Libvpx).unwrap();
-                    remux_video_only(&ff, &padded, &saved).unwrap();
+                    publish_clip(&ff, &padded, None, &saved, ClipInput::Stream, false).unwrap();
                     let dur = get_video_meta(&ff, &saved).unwrap().duration.unwrap();
                     assert!((dur - 10.).abs() < 0.1, "{dur}");
                     let pts = crate::video::ffmpeg::get_video_frame_pts(&ff, &saved);
