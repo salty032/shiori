@@ -28,6 +28,109 @@ const FFMPEG_FINALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 const FRAME_QUEUE_CAPACITY: usize = 24;
 /// Pre-allocated buffers ready before the first frame arrives to avoid initial allocation jitter.
 const INITIAL_POOL_BUFFERS: usize = 4;
+
+type RawFrame = (f64, Vec<u8>);
+
+struct FrameSender {
+    tx: SyncSender<RawFrame>,
+    queued: std::sync::Weak<AtomicUsize>,
+    free: Receiver<Vec<u8>>,
+    spare: Option<Vec<u8>>,
+    allocated: usize,
+    frame_bytes: usize,
+    dropped: Arc<AtomicUsize>,
+}
+
+struct FrameReceiver {
+    rx: Receiver<RawFrame>,
+    queued: Arc<AtomicUsize>,
+}
+
+fn frame_channel(
+    frame_bytes: usize,
+    dropped: Arc<AtomicUsize>,
+) -> (FrameSender, FrameReceiver, SyncSender<Vec<u8>>) {
+    let (tx, rx) = sync_channel(FRAME_QUEUE_CAPACITY);
+    let (free_tx, free) = sync_channel(FRAME_QUEUE_CAPACITY + 2);
+    for _ in 0..INITIAL_POOL_BUFFERS {
+        let _ = free_tx.try_send(Vec::with_capacity(frame_bytes));
+    }
+    let queued = Arc::new(AtomicUsize::new(0));
+    let sender = FrameSender {
+        tx,
+        queued: Arc::downgrade(&queued),
+        free,
+        spare: None,
+        allocated: INITIAL_POOL_BUFFERS,
+        frame_bytes,
+        dropped,
+    };
+    (sender, FrameReceiver { rx, queued }, free_tx)
+}
+
+impl FrameSender {
+    // Single producer. Only the writer can change the depth during readback,
+    // and only downwards. A dead writer must be noticed even with a full queue.
+    fn capture(&mut self, ms: f64, read: impl FnOnce(&mut Vec<u8>) -> bool) -> Result<bool, ()> {
+        let queued = self.queued.upgrade().ok_or(())?;
+        if queued.load(Ordering::Acquire) >= FRAME_QUEUE_CAPACITY {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+        let mut buf = if let Some(buf) = self.spare.take().or_else(|| self.free.try_recv().ok()) {
+            buf
+        } else if self.allocated < FRAME_QUEUE_CAPACITY + 2 {
+            self.allocated += 1;
+            Vec::with_capacity(self.frame_bytes)
+        } else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        };
+        buf.clear();
+        if !read(&mut buf) {
+            self.spare = Some(buf);
+            return Ok(false);
+        }
+        queued.fetch_add(1, Ordering::Release);
+        match self.tx.try_send((ms, buf)) {
+            Ok(()) => Ok(true),
+            Err(err) => {
+                queued.fetch_sub(1, Ordering::Release);
+                match err {
+                    TrySendError::Disconnected(_) => Err(()),
+                    TrySendError::Full((_, buf)) => {
+                        self.spare = Some(buf);
+                        self.dropped.fetch_add(1, Ordering::Relaxed);
+                        Ok(false)
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl FrameReceiver {
+    // The writer may retain a buffer across a replay pause. The queue slot
+    // becomes available on receipt, independently of buffer recycling.
+    fn received(&self, frame: RawFrame) -> RawFrame {
+        self.queued.fetch_sub(1, Ordering::Release);
+        frame
+    }
+
+    fn recv(&self) -> Result<RawFrame, std::sync::mpsc::RecvError> {
+        self.rx.recv().map(|frame| self.received(frame))
+    }
+
+    fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<RawFrame, std::sync::mpsc::RecvTimeoutError> {
+        self.rx
+            .recv_timeout(timeout)
+            .map(|frame| self.received(frame))
+    }
+}
+
 /// Roll over to a new Matroska Cluster every 20s so SimpleBlock's signed 16-bit relative
 /// timestamp (`i16`, max 32,767ms) never overflows on long recordings.
 const MATROSKA_CLUSTER_ROLLOVER_MS: u64 = 20_000;
@@ -755,9 +858,7 @@ pub fn run_wgc_recording(
         recording_started: Arc<AtomicBool>,
         arming_unconfirmed: Arc<AtomicBool>,
         stop_flag: Arc<AtomicBool>,
-        frame_tx_slot: Arc<Mutex<Option<SyncSender<(f64, Vec<u8>)>>>>,
-        free_rx: Arc<Mutex<Option<Receiver<Vec<u8>>>>>,
-        dropped_queue_full: Arc<AtomicUsize>,
+        frame_tx_slot: Arc<Mutex<Option<FrameSender>>>,
     }
 
     struct RecordHandler {
@@ -767,53 +868,15 @@ pub fn run_wgc_recording(
         window_logged: bool,
         even_w: u32,
         even_h: u32,
-        frame_bytes: usize,
         gate: Arc<Mutex<WgcGateState>>,
         capture_ready: Arc<AtomicBool>,
         boundary_passed: bool,
         recording_started: Arc<AtomicBool>,
         arming_unconfirmed: Arc<AtomicBool>,
         stop_flag: Arc<AtomicBool>,
-        frame_tx_slot: Arc<Mutex<Option<SyncSender<(f64, Vec<u8>)>>>>,
-        frame_tx: Option<SyncSender<(f64, Vec<u8>)>>,
-        free_rx_slot: Arc<Mutex<Option<Receiver<Vec<u8>>>>>,
-        free_rx: Option<Receiver<Vec<u8>>>,
-        allocated_buffers: usize,
-        dropped_queue_full: Arc<AtomicUsize>,
+        frame_tx_slot: Arc<Mutex<Option<FrameSender>>>,
+        frame_tx: Option<FrameSender>,
         scratch: Vec<u8>,
-    }
-
-    impl RecordHandler {
-        fn ensure_channels(&mut self) {
-            if self.frame_tx.is_none() {
-                if let Ok(mut g) = self.frame_tx_slot.lock() {
-                    if let Some(tx) = g.take() {
-                        self.frame_tx = Some(tx);
-                    }
-                }
-            }
-            if self.free_rx.is_none() {
-                if let Ok(mut g) = self.free_rx_slot.lock() {
-                    if let Some(rx) = g.take() {
-                        self.free_rx = Some(rx);
-                    }
-                }
-            }
-        }
-
-        fn acquire_buffer(&mut self) -> Option<Vec<u8>> {
-            if let Some(rx) = self.free_rx.as_ref() {
-                if let Ok(mut buf) = rx.try_recv() {
-                    buf.clear();
-                    return Some(buf);
-                }
-            }
-            if self.allocated_buffers < FRAME_QUEUE_CAPACITY + 2 {
-                self.allocated_buffers += 1;
-                return Some(Vec::with_capacity(self.frame_bytes));
-            }
-            None
-        }
     }
 
     impl GraphicsCaptureApiHandler for RecordHandler {
@@ -830,7 +893,6 @@ pub fn run_wgc_recording(
                 window_logged: false,
                 even_w: ctx.flags.even_w,
                 even_h: ctx.flags.even_h,
-                frame_bytes,
                 gate: ctx.flags.gate,
                 capture_ready: ctx.flags.capture_ready,
                 boundary_passed: false,
@@ -839,10 +901,6 @@ pub fn run_wgc_recording(
                 stop_flag: ctx.flags.stop_flag,
                 frame_tx_slot: ctx.flags.frame_tx_slot,
                 frame_tx: None,
-                free_rx_slot: ctx.flags.free_rx,
-                free_rx: None,
-                allocated_buffers: INITIAL_POOL_BUFFERS,
-                dropped_queue_full: ctx.flags.dropped_queue_full,
                 scratch: Vec::with_capacity(frame_bytes),
             })
         }
@@ -937,30 +995,23 @@ pub fn run_wgc_recording(
                 return Ok(());
             }
 
-            self.ensure_channels();
-            if self.frame_tx.is_some() {
-                let Ok(buf) = frame.buffer_crop(sx, sy, ex, ey) else {
-                    return Ok(());
-                };
-                let Some(mut dst) = self.acquire_buffer() else {
-                    self.dropped_queue_full.fetch_add(1, Ordering::Relaxed);
-                    return Ok(());
-                };
-                let raw = buf.as_nopadding_buffer(&mut self.scratch);
-                dst.extend_from_slice(raw);
-                let send_res = self
-                    .frame_tx
-                    .as_ref()
-                    .map(|tx| tx.try_send((now_ms, dst)));
-                match send_res {
-                    Some(Ok(())) => {
-                        self.recording_started.store(true, Ordering::SeqCst);
-                    }
-                    Some(Err(TrySendError::Full(_))) => {
-                        self.allocated_buffers = self.allocated_buffers.saturating_sub(1);
-                        self.dropped_queue_full.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Some(Err(TrySendError::Disconnected(_))) | None => {
+            if self.frame_tx.is_none() {
+                if let Ok(mut slot) = self.frame_tx_slot.lock() {
+                    self.frame_tx = slot.take();
+                }
+            }
+            if let Some(tx) = &mut self.frame_tx {
+                let result = tx.capture(now_ms, |dst| {
+                    let Ok(buf) = frame.buffer_crop(sx, sy, ex, ey) else {
+                        return false;
+                    };
+                    dst.extend_from_slice(buf.as_nopadding_buffer(&mut self.scratch));
+                    true
+                });
+                match result {
+                    Ok(true) => self.recording_started.store(true, Ordering::SeqCst),
+                    Ok(false) => {}
+                    Err(()) => {
                         self.frame_tx.take();
                         control.stop();
                         return Ok(());
@@ -982,8 +1033,7 @@ pub fn run_wgc_recording(
     }
 
     let dropped_queue_full = Arc::new(AtomicUsize::new(0));
-    let frame_tx_slot = Arc::new(Mutex::new(None::<SyncSender<(f64, Vec<u8>)>>));
-    let free_rx_slot = Arc::new(Mutex::new(None::<Receiver<Vec<u8>>>));
+    let frame_tx_slot = Arc::new(Mutex::new(None::<FrameSender>));
 
     let make_flags = |wt: Option<WgcWindowTarget>| RecordFlags {
         crop,
@@ -997,8 +1047,6 @@ pub fn run_wgc_recording(
         arming_unconfirmed: arming_unconfirmed.clone(),
         stop_flag: stop_flag.clone(),
         frame_tx_slot: frame_tx_slot.clone(),
-        free_rx: free_rx_slot.clone(),
-        dropped_queue_full: dropped_queue_full.clone(),
     };
 
     // Never substitute a monitor: a different application may cover the video.
@@ -1077,17 +1125,9 @@ pub fn run_wgc_recording(
     });
 
     // Decouple WGC capture from FFmpeg pipe I/O with a bounded channel and recycled frame buffers.
-    let (frame_tx, frame_rx) = sync_channel::<(f64, Vec<u8>)>(FRAME_QUEUE_CAPACITY);
-    let (free_tx, free_rx) = sync_channel::<Vec<u8>>(FRAME_QUEUE_CAPACITY + 2);
-    for _ in 0..INITIAL_POOL_BUFFERS {
-        let _ = free_tx.try_send(Vec::with_capacity(frame_bytes));
-    }
-
+    let (frame_tx, frame_rx, free_tx) = frame_channel(frame_bytes, dropped_queue_full.clone());
     if let Ok(mut g) = frame_tx_slot.lock() {
         *g = Some(frame_tx);
-    }
-    if let Ok(mut g) = free_rx_slot.lock() {
-        *g = Some(free_rx);
     }
 
     let writer_handle = match std::thread::Builder::new()
@@ -1352,8 +1392,7 @@ pub fn start_wgc_replay_stream(
         frame_bytes: usize,
         stop_flag: Arc<AtomicBool>,
         alive: Arc<AtomicBool>,
-        frame_tx_slot: Arc<Mutex<Option<SyncSender<(f64, Vec<u8>)>>>>,
-        free_rx: Arc<Mutex<Option<Receiver<Vec<u8>>>>>,
+        frame_tx_slot: Arc<Mutex<Option<FrameSender>>>,
     }
 
     struct ReplayHandler {
@@ -1363,48 +1402,11 @@ pub fn start_wgc_replay_stream(
         last_window_crop: Option<(u32, u32)>,
         even_w: u32,
         even_h: u32,
-        frame_bytes: usize,
         stop_flag: Arc<AtomicBool>,
         alive: Arc<AtomicBool>,
-        frame_tx_slot: Arc<Mutex<Option<SyncSender<(f64, Vec<u8>)>>>>,
-        frame_tx: Option<SyncSender<(f64, Vec<u8>)>>,
-        free_rx_slot: Arc<Mutex<Option<Receiver<Vec<u8>>>>>,
-        free_rx: Option<Receiver<Vec<u8>>>,
-        allocated_buffers: usize,
+        frame_tx_slot: Arc<Mutex<Option<FrameSender>>>,
+        frame_tx: Option<FrameSender>,
         scratch: Vec<u8>,
-    }
-
-    impl ReplayHandler {
-        fn ensure_channels(&mut self) {
-            if self.frame_tx.is_none() {
-                if let Ok(mut g) = self.frame_tx_slot.lock() {
-                    if let Some(tx) = g.take() {
-                        self.frame_tx = Some(tx);
-                    }
-                }
-            }
-            if self.free_rx.is_none() {
-                if let Ok(mut g) = self.free_rx_slot.lock() {
-                    if let Some(rx) = g.take() {
-                        self.free_rx = Some(rx);
-                    }
-                }
-            }
-        }
-
-        fn acquire_buffer(&mut self) -> Option<Vec<u8>> {
-            if let Some(rx) = self.free_rx.as_ref() {
-                if let Ok(mut buf) = rx.try_recv() {
-                    buf.clear();
-                    return Some(buf);
-                }
-            }
-            if self.allocated_buffers < FRAME_QUEUE_CAPACITY + 2 {
-                self.allocated_buffers += 1;
-                return Some(Vec::with_capacity(self.frame_bytes));
-            }
-            None
-        }
     }
 
     impl GraphicsCaptureApiHandler for ReplayHandler {
@@ -1420,14 +1422,10 @@ pub fn start_wgc_replay_stream(
                 last_window_crop: None,
                 even_w: ctx.flags.even_w,
                 even_h: ctx.flags.even_h,
-                frame_bytes,
                 stop_flag: ctx.flags.stop_flag,
                 alive: ctx.flags.alive,
                 frame_tx_slot: ctx.flags.frame_tx_slot,
                 frame_tx: None,
-                free_rx_slot: ctx.flags.free_rx,
-                free_rx: None,
-                allocated_buffers: INITIAL_POOL_BUFFERS,
                 scratch: Vec::with_capacity(frame_bytes),
             })
         }
@@ -1475,27 +1473,24 @@ pub fn start_wgc_replay_stream(
                 return Ok(());
             }
 
-            self.ensure_channels();
-            if self.frame_tx.is_some() {
-                let Ok(buf) = frame.buffer_crop(sx, sy, ex, ey) else {
+            if self.frame_tx.is_none() {
+                if let Ok(mut slot) = self.frame_tx_slot.lock() {
+                    self.frame_tx = slot.take();
+                }
+            }
+            if let Some(tx) = &mut self.frame_tx {
+                let result = tx.capture(now_ms, |dst| {
+                    let Ok(buf) = frame.buffer_crop(sx, sy, ex, ey) else {
+                        return false;
+                    };
+                    dst.extend_from_slice(buf.as_nopadding_buffer(&mut self.scratch));
+                    true
+                });
+                if result.is_err() {
+                    self.frame_tx.take();
+                    self.alive.store(false, Ordering::SeqCst);
+                    control.stop();
                     return Ok(());
-                };
-                let Some(mut dst) = self.acquire_buffer() else {
-                    return Ok(());
-                };
-                let raw = buf.as_nopadding_buffer(&mut self.scratch);
-                dst.extend_from_slice(raw);
-                match self.frame_tx.as_ref().map(|tx| tx.try_send((now_ms, dst))) {
-                    Some(Ok(())) => {}
-                    Some(Err(TrySendError::Full(_))) => {
-                        self.allocated_buffers = self.allocated_buffers.saturating_sub(1);
-                    }
-                    Some(Err(TrySendError::Disconnected(_))) | None => {
-                        self.frame_tx.take();
-                        self.alive.store(false, Ordering::SeqCst);
-                        control.stop();
-                        return Ok(());
-                    }
                 }
             }
             Ok(())
@@ -1510,7 +1505,6 @@ pub fn start_wgc_replay_stream(
 
     let alive = Arc::new(AtomicBool::new(true));
     let frame_tx_slot = Arc::new(Mutex::new(None));
-    let free_rx_slot = Arc::new(Mutex::new(None));
 
     let make_flags = |wt: Option<WgcWindowTarget>| ReplayFlags {
         paused: video_ring.paused.clone(),
@@ -1522,7 +1516,6 @@ pub fn start_wgc_replay_stream(
         stop_flag: stop_flag.clone(),
         alive: alive.clone(),
         frame_tx_slot: frame_tx_slot.clone(),
-        free_rx: free_rx_slot.clone(),
     };
 
     // Never substitute a monitor: a different application may cover the video.
@@ -1568,16 +1561,10 @@ pub fn start_wgc_replay_stream(
         return Err("Failed to open ffmpeg replay pipes".to_string());
     };
 
-    let (frame_tx, frame_rx) = sync_channel::<(f64, Vec<u8>)>(FRAME_QUEUE_CAPACITY);
-    let (free_tx, free_rx) = sync_channel::<Vec<u8>>(FRAME_QUEUE_CAPACITY + 2);
-    for _ in 0..INITIAL_POOL_BUFFERS {
-        let _ = free_tx.try_send(Vec::with_capacity(frame_bytes));
-    }
+    let dropped_queue_full = Arc::new(AtomicUsize::new(0));
+    let (frame_tx, frame_rx, free_tx) = frame_channel(frame_bytes, dropped_queue_full.clone());
     if let Ok(mut g) = frame_tx_slot.lock() {
         *g = Some(frame_tx);
-    }
-    if let Ok(mut g) = free_rx_slot.lock() {
-        *g = Some(free_rx);
     }
 
     let ring_for_writer = video_ring.clone();
@@ -1667,6 +1654,10 @@ pub fn start_wgc_replay_stream(
         let _ = child.wait();
         let _ = writer_handle.join();
         let _ = reader_handle.join();
+        let dropped = dropped_queue_full.load(Ordering::Relaxed);
+        if dropped > 0 {
+            log_info(&format!("[wgc] replay stopped (queue_dropped={dropped})"));
+        }
     });
 
     Ok(WgcReplayHandle {
@@ -1691,6 +1682,56 @@ pub fn start_wgc_replay_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_queue_skips_readback_and_recovers_before_buffer_recycling() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (mut tx, rx, _free) = frame_channel(4, drops.clone());
+        assert!(rx.recv_timeout(Duration::ZERO).is_err());
+        for i in 0..FRAME_QUEUE_CAPACITY {
+            assert_eq!(tx.capture(i as f64, |_| true), Ok(true));
+        }
+        for _ in 0..1000 {
+            assert_eq!(
+                tx.capture(40., |_| panic!("unexpected readback")),
+                Ok(false)
+            );
+        }
+        assert_eq!(tx.allocated, FRAME_QUEUE_CAPACITY);
+        assert_eq!(drops.load(Ordering::Relaxed), 1000);
+        let held = rx.recv_timeout(Duration::ZERO).unwrap();
+        assert_eq!(held.0, 0.);
+        assert_eq!(tx.capture(50., |_| true), Ok(true));
+        assert_eq!(tx.capture(51., |_| unreachable!()), Ok(false));
+        let writing = rx.recv().unwrap();
+        assert_eq!(writing.0, 1.);
+        assert_eq!(tx.capture(52., |_| true), Ok(true));
+        drop(rx);
+        assert_eq!(tx.capture(53., |_| unreachable!()), Err(()));
+    }
+
+    #[test]
+    fn failed_readback_reuses_buffer_and_does_not_consume_queue_slots() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (mut tx, rx, free) = frame_channel(4, drops.clone());
+        for _ in 0..100 {
+            assert_eq!(
+                tx.capture(1., |buf| {
+                    buf.push(1);
+                    false
+                }),
+                Ok(false)
+            );
+        }
+        for _ in 0..100 {
+            assert_eq!(tx.capture(2., |buf| buf.is_empty()), Ok(true));
+            let (ms, buf) = rx.recv().unwrap();
+            assert_eq!(ms, 2.);
+            free.try_send(buf).unwrap();
+        }
+        assert_eq!(tx.allocated, INITIAL_POOL_BUFFERS);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn capture_interval_is_left_to_windows_when_unsupported() {
