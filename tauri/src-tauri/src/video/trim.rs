@@ -439,7 +439,7 @@ mod tests {
         use crate::video::frames::FrameVerify;
         let row = StoredFrame {
             media_time: 3.879, frame_index: 2, captured: true, verified: FrameVerify::Unknown,
-            misaligned: false, after_seek: true, unconfirmed: false, presented_frames: Some(128),
+            misaligned: false, after_seek: true, paused: false, unconfirmed: false, presented_frames: Some(128),
             anime_gap_missing: None,
         };
         let mut sliced = slice_frame_table(&[row], &[0.0, 1.68, 1.736], &[0.0, 0.042], 1.736);

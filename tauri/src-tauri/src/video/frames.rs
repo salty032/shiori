@@ -52,6 +52,8 @@ pub struct StoredFrame {
     pub verified: FrameVerify,
     pub misaligned: bool,
     pub after_seek: bool,
+    /// A confirmed playback pause in the recording, independent of seek and picture matching.
+    pub paused: bool,
     /// The recording gave no way to tell how late its pictures are, so every row may be off by whole
     /// frames. Set on all rows of a clip; kept per row so that trimming and sharing carry it along.
     pub unconfirmed: bool,
@@ -92,7 +94,7 @@ pub struct FrameCounts {
     pub anime_missing: i32,
 }
 
-/// Preserve the seven legacy columns. Only a seek landing has an eighth column.
+/// Preserve the seven legacy columns. Optional trailing columns record seek, uncertainty and pause.
 pub fn encode_frames(frames: &[StoredFrame]) -> String {
     let rows: Vec<Value> = frames
         .iter()
@@ -106,10 +108,13 @@ pub fn encode_frames(frames: &[StoredFrame]) -> String {
                 Value::from(f.presented_frames.unwrap_or(-1)),
                 Value::from(f.anime_gap_missing.unwrap_or(-1)),
             ];
-            if f.after_seek || f.unconfirmed {
+            if f.after_seek || f.unconfirmed || f.paused {
                 row.push(Value::from(if f.after_seek { 1 } else { 0 }));
             }
-            if f.unconfirmed {
+            if f.unconfirmed || f.paused {
+                row.push(Value::from(i32::from(f.unconfirmed)));
+            }
+            if f.paused {
                 row.push(Value::from(1));
             }
             Value::Array(row)
@@ -165,6 +170,7 @@ fn decode_frames_value(parsed: &Value) -> Option<Vec<StoredFrame>> {
             verified,
             misaligned,
             after_seek: row.get(7).and_then(Value::as_i64) == Some(1),
+            paused: row.get(9).and_then(Value::as_i64) == Some(1),
             unconfirmed: row.get(8).and_then(Value::as_i64) == Some(1),
             presented_frames,
             anime_gap_missing,
@@ -795,6 +801,7 @@ pub fn match_frames_detailed(
                     verified: FrameVerify::Unknown,
                     misaligned: false,
                     after_seek: k > 0 && starts_segment(&frames[k - 1], &frames[k]),
+                    paused: false,
                     unconfirmed: false,
                     presented_frames: frames[k].presented_frames,
                     anime_gap_missing: None,
@@ -1005,6 +1012,7 @@ pub fn build_clip_frames(pts: &[f64], table: Option<&[StoredFrame]>) -> ClipFram
 
     if usable.is_empty() {
         return ClipFrames {
+            interrupted: false,
             file_pts_range: None,
             row_key: None,
             pts: pts.iter().copied().map(FiniteF64::from).collect(),
@@ -1041,6 +1049,8 @@ pub fn build_clip_frames(pts: &[f64], table: Option<&[StoredFrame]>) -> ClipFram
     let gaps = find_clip_gaps(&usable);
 
     ClipFrames {
+        interrupted: usable.iter().any(|f| f.paused)
+            || usable.windows(2).any(|w| w[1].after_seek || w[1].media_time < w[0].media_time),
         // The first and last recorded pictures can lie outside the source
         // table (a pause at either end). Never add synthetic source rows.
         file_pts_range: Some([FiniteF64::from(pts[0]), FiniteF64::from(pts[pts.len() - 1])]),
@@ -1132,6 +1142,7 @@ mod tests {
             verified: FrameVerify::Unknown,
             misaligned: k == 3,
             after_seek: k == 4,
+            paused: false,
             unconfirmed,
             presented_frames: Some(k as i64),
             anime_gap_missing: None,
@@ -1161,6 +1172,7 @@ mod tests {
                 verified: FrameVerify::Unknown,
                 misaligned: false,
                 after_seek: false,
+                paused: false,
                 unconfirmed: false,
                 presented_frames: Some(10),
                 anime_gap_missing: None,
@@ -1172,6 +1184,7 @@ mod tests {
                 verified: FrameVerify::Changed,
                 misaligned: true,
                 after_seek: false,
+                paused: false,
                 unconfirmed: false,
                 presented_frames: Some(11),
                 anime_gap_missing: Some(2),
@@ -1194,6 +1207,7 @@ mod tests {
                 verified: FrameVerify::Unknown,
                 misaligned: false,
                 after_seek: false,
+                paused: false,
                 unconfirmed: false,
                 presented_frames: Some(100),
                 anime_gap_missing: None,
@@ -1205,6 +1219,7 @@ mod tests {
                 verified: FrameVerify::Unknown,
                 misaligned: false,
                 after_seek: false,
+                paused: false,
                 unconfirmed: false,
                 presented_frames: Some(101),
                 anime_gap_missing: None,
@@ -1217,6 +1232,7 @@ mod tests {
                 verified: FrameVerify::Unknown,
                 misaligned: false,
                 after_seek: false,
+                paused: false,
                 unconfirmed: false,
                 presented_frames: Some(104),
                 anime_gap_missing: None,
@@ -1228,6 +1244,7 @@ mod tests {
                 verified: FrameVerify::Unknown,
                 misaligned: false,
                 after_seek: false,
+                paused: false,
                 unconfirmed: false,
                 presented_frames: Some(105),
                 anime_gap_missing: None,
@@ -1265,10 +1282,10 @@ mod tests {
         // Verify unestimated gap has anime_missing == 0 (never inflated by technical gap count)
         let p = 1.0 / 24.0;
         let unestimated_gap_table = vec![
-            StoredFrame { media_time: 0.0, frame_index: 0, captured: true, verified: FrameVerify::Unknown, misaligned: false, after_seek: false, unconfirmed: false, presented_frames: None, anime_gap_missing: None },
-            StoredFrame { media_time: p, frame_index: 2, captured: true, verified: FrameVerify::Unknown, misaligned: false, after_seek: false, unconfirmed: false, presented_frames: None, anime_gap_missing: None },
-            StoredFrame { media_time: p * 5.0, frame_index: 10, captured: true, verified: FrameVerify::Unknown, misaligned: false, after_seek: false, unconfirmed: false, presented_frames: None, anime_gap_missing: None },
-            StoredFrame { media_time: p * 6.0, frame_index: 12, captured: true, verified: FrameVerify::Unknown, misaligned: false, after_seek: false, unconfirmed: false, presented_frames: None, anime_gap_missing: None },
+            StoredFrame { media_time: 0.0, frame_index: 0, captured: true, verified: FrameVerify::Unknown, misaligned: false, after_seek: false, paused: false, unconfirmed: false, presented_frames: None, anime_gap_missing: None },
+            StoredFrame { media_time: p, frame_index: 2, captured: true, verified: FrameVerify::Unknown, misaligned: false, after_seek: false, paused: false, unconfirmed: false, presented_frames: None, anime_gap_missing: None },
+            StoredFrame { media_time: p * 5.0, frame_index: 10, captured: true, verified: FrameVerify::Unknown, misaligned: false, after_seek: false, paused: false, unconfirmed: false, presented_frames: None, anime_gap_missing: None },
+            StoredFrame { media_time: p * 6.0, frame_index: 12, captured: true, verified: FrameVerify::Unknown, misaligned: false, after_seek: false, paused: false, unconfirmed: false, presented_frames: None, anime_gap_missing: None },
         ];
         let c = count_frame_table(&unestimated_gap_table);
         assert_eq!(c.unreported, 3);
@@ -1316,6 +1333,7 @@ mod tests {
                     verified: FrameVerify::Unknown,
                     misaligned: false,
                     after_seek: false,
+                    paused: false,
                     unconfirmed: false,
                     presented_frames: None,
                     anime_gap_missing: None,
@@ -1367,8 +1385,8 @@ mod tests {
 
         // Out-of-range frame indices dropped safely
         let broken = vec![
-            StoredFrame { media_time: 0.0, frame_index: 9999, captured: true, verified: FrameVerify::Unknown, misaligned: false, after_seek: false, unconfirmed: false, presented_frames: None, anime_gap_missing: None },
-            StoredFrame { media_time: 0.08, frame_index: 2, captured: true, verified: FrameVerify::Unknown, misaligned: false, after_seek: false, unconfirmed: false, presented_frames: None, anime_gap_missing: None },
+            StoredFrame { media_time: 0.0, frame_index: 9999, captured: true, verified: FrameVerify::Unknown, misaligned: false, after_seek: false, paused: false, unconfirmed: false, presented_frames: None, anime_gap_missing: None },
+            StoredFrame { media_time: 0.08, frame_index: 2, captured: true, verified: FrameVerify::Unknown, misaligned: false, after_seek: false, paused: false, unconfirmed: false, presented_frames: None, anime_gap_missing: None },
         ];
         let cleaned = slice_frame_table(&broken, &orig_pts, &orig_pts, 0.0);
         assert_eq!(cleaned.len(), 1);

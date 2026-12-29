@@ -165,7 +165,8 @@ export function expandMarks(marks: readonly TimesheetMark[], rows: readonly numb
 export const TIMESHEET_FPS_MIN = 23.5
 export const TIMESHEET_FPS_MAX = 24.5
 
-export function canBuildTimesheet(frames: ClipFrames | null | undefined, fps: number | null | undefined): boolean {
+export function canBuildTimesheet(frames: ClipFrames | null | undefined, fps: number | null | undefined, hasSavedMarks = false): boolean {
+  if (frames?.interrupted && !hasSavedMarks) return false
   if (typeof fps !== 'number' || !Number.isFinite(fps) || fps <= 0) return false
   if (fps < TIMESHEET_FPS_MIN || fps > TIMESHEET_FPS_MAX) return false
   if (!frames || !frames.sourceBased || frames.pts.length === 0) return false

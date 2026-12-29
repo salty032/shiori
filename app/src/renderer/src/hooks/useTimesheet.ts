@@ -81,7 +81,9 @@ export function useTimesheet(imageId: number | null, fps: number | null) {
 
   // 表を作れないクリップでは ready を立てない。**ボタンも表も出ず、キーも取らない**——ここを
   // false にするだけで、下の visible も handleKey も自動的に止まる。
-  const ready = canBuildTimesheet(clipFrames, fps)
+  // 最後の記入を消しても開いている間は元に戻せる。
+  const [savedFor, setSavedFor] = useState<number | null>(null)
+  const ready = canBuildTimesheet(clipFrames, fps, imageId != null && savedFor === imageId)
   const visible = ready && open
   const total = clipFrames?.pts.length ?? 0
   // 元の動画のコマの並び（抜けの位置に空のコマが入る）。表示も書き出しもこれを母数にする
@@ -106,6 +108,7 @@ export function useTimesheet(imageId: number | null, fps: number | null) {
     setCurrent(0)
     setCurrentGap(0)
     setTrackState(0)
+    setSavedFor(null)
     setMarks([])
     setHistory(NO_HISTORY)
     setPending('')
@@ -117,7 +120,9 @@ export function useTimesheet(imageId: number | null, fps: number | null) {
     window.api.getTimesheet(imageId)
       .then((json) => {
         if (canceled) return
-        setMarks(decodeTimesheet(json))
+        const saved = decodeTimesheet(json)
+        if (saved.length) setSavedFor(imageId)
+        setMarks(saved)
         setLoadState('loaded')
       })
       .catch((err) => {

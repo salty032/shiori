@@ -94,6 +94,8 @@ export interface TrimProgress {
 }
 
 export interface ClipFrames {
+  /** 録画範囲内に一時停止または素材の再生位置の移動がある。 */
+  interrupted?: boolean
   /** 録画ファイルの先頭・末尾フレームの開始秒。停止区間は素材のコマ表からはみ出すことがある。 */
   filePtsRange?: [number, number]
   /** Tauri で、入力時と保存時の素材コマの並びが同じか確かめる。 */

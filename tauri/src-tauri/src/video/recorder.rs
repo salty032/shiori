@@ -474,6 +474,8 @@ impl VideoRecorder {
         let target_url = tc.url.clone();
         let paused = Arc::new(AtomicBool::new(false));
         let paused_for_feed = paused.clone();
+        let pauses = Arc::new(Mutex::new(super::pause::PauseHistory::default()));
+        let feed_pauses = pauses.clone();
         let collected_frames = Arc::new(Mutex::new(Vec::<SourceFrame>::new()));
         let report_gaps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let frames_collector_stop = Arc::new(AtomicBool::new(false));
@@ -488,6 +490,13 @@ impl VideoRecorder {
                 }
                 match tokio::time::timeout(Duration::from_millis(50), frame_rx.recv()).await {
                     Ok(Ok(ExtensionMessage::Timecode(msg))) if msg.source == target_source => {
+                        if msg.url == target_url {
+                            if let Ok(mut history) = feed_pauses.lock() {
+                                let now = SystemTime::now().duration_since(UNIX_EPOCH)
+                                    .unwrap_or_default().as_secs_f64() * 1000.;
+                                history.observe(now, msg.paused);
+                            }
+                        }
                         paused_for_feed.store(
                             msg.url == target_url && msg.playing == Some(false),
                             Ordering::Release,
@@ -1038,7 +1047,10 @@ impl VideoRecorder {
                 None
             };
 
-            let matched = match_frames(&source_frames, &wgc.drawn_at, None);
+            let mut matched = match_frames(&source_frames, &wgc.drawn_at, None);
+            if let (Some(rows), Ok(history)) = (matched.as_mut(), pauses.lock()) {
+                history.mark(rows, &wgc.drawn_at);
+            }
             let recorded_start_time = matched
                 .as_ref()
                 .and_then(|t| t.first())
@@ -1300,6 +1312,7 @@ pub fn verify_clip_frames(
             ));
             if changed > 0 || rematched.matches.len() != table.len() {
                 frames = rematched.matches;
+                super::pause::retain_pauses(table, &mut frames);
                 let counts = count_frame_table(&frames);
                 let _ = db.save_video_frames_and_counts(image_id, &frames, counts, None);
             }

@@ -40,6 +40,29 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+it('一時停止やシークのある録画では新規に打てず、既存の記入は開いて編集できる', async () => {
+  getTimesheet.mockResolvedValueOnce(encodeTimesheet([{ frame: 0, value: '5' }])).mockResolvedValueOnce(null)
+  const { result, rerender } = renderHook((id) => useTimesheet(id, 24), { initialProps: 1 })
+  const interrupted = { ...frames, interrupted: true }
+  act(() => { result.current.onFramesReady(interrupted) })
+  expect(result.current.ready).toBe(false)
+  await waitFor(() => expect(result.current.ready).toBe(true))
+  act(() => { result.current.setOpen(true) })
+  expect(result.current.visible).toBe(true)
+  expect(result.current.marks[0].value).toBe('5')
+  act(() => { result.current.handleKey(new KeyboardEvent('keydown', { key: 'Delete' })) })
+  expect(result.current.marks).toHaveLength(0)
+  expect(result.current.visible).toBe(true)
+  act(() => { result.current.handleKey(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true })) })
+  expect(result.current.marks[0].value).toBe('5')
+  rerender(2)
+  await act(async () => { result.current.onFramesReady(interrupted) })
+  expect(result.current.ready).toBe(false)
+  expect(result.current.visible).toBe(false)
+  act(() => { result.current.onFramesReady(frames) })
+  expect(result.current.ready).toBe(true)
+})
+
 it('対応が未確認でも既存の打鍵を開け、注意表示は現在のコマ表に従う', async () => {
   getTimesheet.mockResolvedValue(encodeTimesheet([{ frame: 0, value: '1' }]))
   const { result } = renderHook(() => useTimesheet(1, 24))

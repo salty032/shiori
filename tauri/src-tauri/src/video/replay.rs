@@ -644,6 +644,7 @@ struct ActiveReplaySession {
     source: TabSource,
     url: Option<String>,
     last_pause: Option<f64>,
+    pauses: super::pause::PauseHistory,
     key: SessionKey,
     video_ring: VideoRingBuffer,
     audio_ring: AudioRingBuffer,
@@ -884,6 +885,7 @@ impl ReplayManager {
             if let Ok(mut active) = self.active.lock() {
                 if let Some(sess) = active.as_mut().filter(|s| s.source == tc.source && s.url == tc.url) {
                     sess.set_paused(paused, now_ms);
+                    sess.pauses.observe(now_ms, tc.paused);
                 }
             }
         }
@@ -1212,6 +1214,7 @@ impl ReplayManager {
                             source: tc.source,
                             url: tc.url.clone(),
                             last_pause: None,
+                            pauses: Default::default(),
                             key: desired_key,
                             video_ring,
                             audio_ring,
@@ -1343,7 +1346,7 @@ impl ReplayManager {
 
         let save_ms = epoch_ms();
         let (tc_opt, _, _, _, _) = bridge.snapshot_target();
-        let (snap_opt, audio_ring_opt, encoder) = {
+        let (snap_opt, audio_ring_opt, encoder, pauses) = {
             let Ok(g) = self.active.lock() else {
                 return;
             };
@@ -1359,8 +1362,9 @@ impl ReplayManager {
                         .snapshot_last(replay_seconds, sess.pause_window(save_ms, replay_seconds)),
                     Some(sess.audio_ring.clone()),
                     sess.key.encoder,
+                    sess.pauses.clone(),
                 ),
-                None => (None, None, RecordingEncoder::Libvpx),
+                None => (None, None, RecordingEncoder::Libvpx, Default::default()),
             }
         };
 
@@ -1484,7 +1488,10 @@ impl ReplayManager {
                     .filter(|&d| d > 0.0).map(|d| 1000.0 / d)
             };
 
-            let matched = match_frames(&source_frames, &snap.drawn_at, None);
+            let mut matched = match_frames(&source_frames, &snap.drawn_at, None);
+            if let Some(rows) = matched.as_mut() {
+                pauses.mark(rows, &snap.drawn_at);
+            }
             let recorded_start_time = matched
                 .as_ref()
                 .and_then(|t| t.first())
@@ -1986,6 +1993,7 @@ mod tests {
             source: TabSource { client: 1, tab: Some(1) },
             url: Some("https://example.com/v".into()),
             last_pause: None,
+            pauses: Default::default(),
             key: SessionKey {
                 hwnd: None,
                 dev_name: "DISPLAY1".into(),
@@ -2023,6 +2031,7 @@ mod tests {
                 source: TabSource { client: 1, tab: Some(2) },
                 url: None,
                 last_pause: None,
+                pauses: Default::default(),
                 key: SessionKey {
                     hwnd: None,
                     dev_name: "DISPLAY1".into(),

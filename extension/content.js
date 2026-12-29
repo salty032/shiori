@@ -116,6 +116,7 @@ function buildPayload() {
     videoRect: target.videoRect,
     videoSize: target.videoSize,
     fullscreen: !!document.fullscreenElement,
+    paused: !!(target.video && target.video.paused && !target.video.ended),
     playing: !!(target.video && !target.video.paused && !target.video.ended),
     // 素材のコマ間隔（ミリ秒）。**録画開始時のビットレートを決めるために送る。**
     //
@@ -146,6 +147,7 @@ function payloadKey(payload) {
     // 画質の切り替わりも「変化」として送る。ここに入れないと、他が全部同じ間は
     // 送信が抑制され、アプリ側が古い画質のまま縮める窓ができる。
     size: payload.videoSize ? [payload.videoSize.width, payload.videoSize.height] : null,
+    paused: payload.paused,
     playing: payload.playing
   })
 }
@@ -176,7 +178,9 @@ function observeVideo(video) {
     if (fpsMetaHandler) observedVideo.removeEventListener('loadedmetadata', fpsMetaHandler)
   }
   observedVideo = video
-  observedHandler = () => sendTimecode({ force: true })
+  // 再生状態の変化は payloadKey で区別できる。強制送信の間隔制限で
+  // 短い一時停止や直後の再開を落とさず、同じ状態の連続通知は省く。
+  observedHandler = (event) => sendTimecode({ force: event.type !== 'play' && event.type !== 'pause' })
   for (const eventName of VIDEO_EVENTS) {
     video.addEventListener(eventName, observedHandler, { passive: true })
   }

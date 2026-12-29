@@ -85,6 +85,7 @@ pub struct TimecodeMessage {
     pub video_size: Option<VideoSize>,
     pub fullscreen: bool,
     pub playing: Option<bool>,
+    pub paused: Option<bool>,
     pub frame_dur_ms: Option<f64>,
     pub version: Option<String>,
 }
@@ -699,6 +700,7 @@ fn parse_client_message(raw: &str, client: u64) -> Option<ExtensionMessage> {
                 video_rect: safe_rect(obj.get("videoRect")),
                 video_size: safe_video_size(obj.get("videoSize")),
                 fullscreen: obj.get("fullscreen").and_then(Value::as_bool) == Some(true),
+                paused: obj.get("paused").and_then(Value::as_bool),
                 playing: obj.get("playing").and_then(Value::as_bool),
                 frame_dur_ms: bounded_f64(
                     obj.get("frameDurMs"),
@@ -805,6 +807,7 @@ mod tests {
             "videoRect": {"left": 0, "top": 0, "width": 1920, "height": 1000},
             "videoSize": {"width": 1920, "height": 1080},
             "fullscreen": false,
+            "paused": true,
             "frameDurMs": 41.7,
             "version": "1.9.3"
         }"#;
@@ -812,6 +815,7 @@ mod tests {
         match msg {
             ExtensionMessage::Timecode(tc) => {
                 assert_eq!(tc.title, "Test Anime Ep 1");
+                assert_eq!(tc.paused, Some(true));
                 assert_eq!(tc.current_time, Some(42.5));
                 assert_eq!(tc.video_size.map(|s| s.height), Some(1080.0));
             }

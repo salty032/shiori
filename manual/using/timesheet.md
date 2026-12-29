@@ -16,6 +16,8 @@ It can only be opened for recordings made from 24fps video (23.976fps when strea
 A timesheet counts 24 frames per second, so in 30fps or 60fps video the frames of the original video do not correspond to the animation's frames.
 It also cannot be opened for an "unreliable" recording ([What "missed", "frames missing" and "unreliable" mean](../concepts/frame-markers.md)) or for videos you imported yourself.
 
+Use a continuous recording for a new timesheet. If Shiori recorded a pause or seek in the original video, you can still open a sheet with existing entries, but you cannot start a new one. You can pause the recording freely in the viewer.
+
 ## Entering
 
 While the sheet is open, the keys follow Toei Digital Timesheet.

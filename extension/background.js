@@ -217,6 +217,7 @@ function normalizePortMessage(msg) {
     // 静止画を配信の実寸より大きく保存しないために使う。落とすと「自動」の解像度が効かない。
     videoSize: safeVideoSize(msg.videoSize),
     fullscreen: msg.fullscreen === true,
+    paused: typeof msg.paused === 'boolean' ? msg.paused : undefined,
     playing: typeof msg.playing === 'boolean' ? msg.playing : undefined,
     // 素材のコマ間隔。**ここに書き足し忘れると content.js が送っていても消える**
     // （この関数は項目を1つずつ書き写して作り直すため）。実際にそれで

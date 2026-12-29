@@ -271,6 +271,7 @@ export async function installTauriApi(): Promise<BootInfo_Serialize> {
     getClipFrames: async (imageId: number) => {
       const res = await commands.getClipFrames(imageId)
       return {
+        ...(res.interrupted ? { interrupted: true } : {}),
         filePtsRange: res.filePtsRange ?? undefined,
         pts: res.pts,
         dur: res.dur,

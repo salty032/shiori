@@ -101,7 +101,7 @@ const FROM_EXTENSION: { [K in ExtensionMessage['type']]: Required<Extract<Extens
     devicePixelRatio: 1.5,
     videoRect: { left: 0, top: 48, width: 1264, height: 711 },
     videoSize: { width: 1920, height: 1080 },
-    fullscreen: true, playing: true, frameDurMs: 41.7, version: '9.8.7'
+    fullscreen: true, playing: true, paused: false, frameDurMs: 41.7, version: '9.8.7'
   },
   ping: { type: 'ping' },
   frame: {
@@ -179,6 +179,8 @@ it('動画のないページでは前面でも作品名や URL を送らず、�
     const empty = { sent: sent.slice(), titles }
     video = { currentTime: 2, paused: true }
     sendTimecodeNow('video', true)
+    video.ended = true
+    sendTimecodeNow('ended', true)
     video = null
     sendTimecode()
     sendTimecode()
@@ -187,8 +189,35 @@ it('動画のないページでは前面でも作品名や URL を送らず、�
   const result = run()
   expect(result.empty).toEqual({ sent: [], titles: 0 })
   expect(result.sent).toEqual([
-    expect.objectContaining({ type: 'timecode', requestId: 'video', currentTime: 2 }),
+    expect.objectContaining({ type: 'timecode', requestId: 'video', currentTime: 2, paused: true }),
+    expect.objectContaining({ type: 'timecode', requestId: 'ended', paused: false, playing: false }),
     { type: 'tab-hidden' },
+  ])
+})
+
+it('同じ秒の中の短い停止と再開も中継し、同じ状態の再通知を省く', () => {
+  const send = new Function('sample', `
+    let lastSentAt = 0, lastPayloadKey = '', observedVideo = null, observedHandler, fpsMetaHandler
+    const sent = [], port = { postMessage: msg => sent.push(msg) }
+    const Date = { now: () => 1000 }, MIN_FORCED_SEND_INTERVAL_MS = 250
+    const VIDEO_EVENTS = ['play', 'pause'], handlers = {}
+    const video = { addEventListener: (type, fn) => { handlers[type] = fn } }
+    function startFrameTracker() {}
+    function resetFrameTracking() {}
+    function sendTimecode(options) { postTimecode(sample, options) }
+    ${extractFunction(contentJs, 'payloadKey')}
+    ${contentJs.slice(contentJs.indexOf('function postTimecode('), contentJs.indexOf('const VIDEO_EVENTS'))}
+    ${extractFunction(contentJs, 'observeVideo')}
+    observeVideo(video)
+    for (const type of ['play', 'pause', 'pause', 'play']) {
+      sample = { ...sample, playing: type === 'play', paused: type === 'pause' }
+      handlers[type]({ type })
+    }
+    return sent
+  `)
+  const messages: Record<string, unknown>[] = send(FROM_EXTENSION.timecode)
+  expect(messages.map(msg => background.relay(42, msg))).toMatchObject([
+    { paused: false }, { paused: true }, { paused: false }
   ])
 })
 

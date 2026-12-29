@@ -1498,6 +1498,7 @@ impl ShioriDb {
         }
 
         let empty = ClipFrames {
+            interrupted: false,
             file_pts_range: None,
             row_key: None,
             pts: Vec::new(),
@@ -1849,7 +1850,7 @@ mod tests {
         db.conn.lock().unwrap().execute("UPDATE images SET current_time = 16.183 WHERE id = 2", []).unwrap();
         let row = StoredFrame {
             media_time: 11.178, frame_index: 0, captured: true, verified: FrameVerify::Unknown,
-            misaligned: false, after_seek: true, unconfirmed: false, presented_frames: Some(101),
+            misaligned: false, after_seek: true, paused: false, unconfirmed: false, presented_frames: Some(101),
             anime_gap_missing: None,
         };
         let rows = [row];
@@ -1906,6 +1907,7 @@ mod tests {
             verified: FrameVerify::Unknown,
             misaligned: false,
             after_seek: false,
+            paused: false,
             unconfirmed: false,
             presented_frames: Some(n as i64),
             anime_gap_missing: None,
@@ -2100,6 +2102,7 @@ mod tests {
                 verified: FrameVerify::Unknown,
                 misaligned: false,
                 after_seek: false,
+                paused: false,
                 unconfirmed: false,
                 presented_frames: Some(1),
                 anime_gap_missing: None,
@@ -2111,6 +2114,7 @@ mod tests {
                 verified: FrameVerify::Unknown,
                 misaligned: false,
                 after_seek: false,
+                paused: false,
                 unconfirmed: false,
                 presented_frames: Some(2),
                 anime_gap_missing: None,
@@ -2122,6 +2126,7 @@ mod tests {
                 verified: FrameVerify::Unknown,
                 misaligned: false,
                 after_seek: false,
+                paused: false,
                 unconfirmed: false,
                 presented_frames: Some(6),
                 anime_gap_missing: None,
