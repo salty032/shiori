@@ -1,5 +1,5 @@
-//! Journal only files produced by this profile. For manual recordings the
-//! journal covers both finalization and DB insertion. Retry before library queries.
+//! Retry library registration of completed captures. Older builds also
+//! journaled raw recording parts; honor those existing entries only.
 use crate::db::{MediaEdits, ShioriDb};
 use crate::system::diag_log::log_warn;
 use crate::system::window::emit_or_queue_notice;
@@ -140,7 +140,17 @@ pub(crate) struct RecordingParts {
 }
 
 impl Pending {
-    pub(crate) fn publish(
+    pub(crate) fn publish_for_registration(
+        &mut self,
+        db: &ShioriDb,
+        ffmpeg: &Path,
+    ) -> Result<(bool, std::io::Result<PathBuf>), String> {
+        let muxed = self.publish(db, ffmpeg, false)?;
+        self.recording = None;
+        Ok((muxed, self.journal(db)))
+    }
+
+    fn publish(
         &self,
         db: &ShioriDb,
         ffmpeg: &Path,
@@ -335,7 +345,28 @@ mod tests {
     }
 
     #[test]
-    fn failed_destination_retries_once_and_preserves_frame_data() {
+    fn failed_export_creates_no_retry_and_finished_export_retries_only_registration() {
+        let (_root, db, mut p, raw) = fixture();
+        let parent = p.file.parent().unwrap().to_owned();
+        fs::write(&raw, b"video").unwrap();
+        fs::write(&parent, b"block directory creation").unwrap();
+        let ff = Path::new("unused");
+        assert!(p.publish_for_registration(&db, ff).is_err());
+        fs::remove_file(&parent).unwrap();
+        assert_eq!(recover(&db, &Settings::default()), (0, 0));
+        assert!(!p.file.exists());
+
+        let (_, journal) = p.publish_for_registration(&db, ff).unwrap();
+        let saved: Pending = serde_json::from_slice(&fs::read(journal.unwrap()).unwrap()).unwrap();
+        assert!(saved.recording.is_none());
+        assert_eq!(recover(&db, &Settings::default()), (1, 0));
+        assert_eq!(recover(&db, &Settings::default()), (0, 0));
+        assert_eq!(fs::read(&p.file).unwrap(), b"video");
+        assert_eq!(db.list_image_paths().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn legacy_failed_destination_retries_once_and_preserves_frame_data() {
         let (_root, db, p, raw) = fixture();
         fs::write(&raw, b"original").unwrap();
         let parent = p.file.parent().unwrap();

@@ -73,71 +73,10 @@ fn audio_warning(
         .then_some(AudioWarning::VideoOnly)
 }
 
-/// What to do with the raw video and audio of a take that will not be saved.
-enum RawFiles {
-    Discard,
-    Keep(Box<dyn FnOnce() + Send>),
+fn recording_cleanup(video: &Path, pcm: PathBuf) -> super::TempFileGuard {
+    super::TempFileGuard::new([video.to_owned(), pcm, video.with_extension("hold.mkv")])
 }
 
-/// Leaves whatever a failed save had recorded; false if there was nothing.
-/// Never write a journal for these: recovery would register a cut-off video as a finished one.
-fn keep_raw_files(files: [&Path; 2]) -> bool {
-    let mut kept = false;
-    for file in files {
-        match std::fs::metadata(file) {
-            Ok(meta) if meta.len() == 0 => {
-                let _ = std::fs::remove_file(file);
-            }
-            Ok(_) => {
-                kept = true;
-                log_warn(&format!("[clip] unsaved recording kept at {}", file.display()));
-            }
-            Err(_) => {}
-        }
-    }
-    kept
-}
-
-#[derive(Debug, PartialEq)]
-enum Unsaved {
-    Empty,
-    Failed { reason: String, kept: bool },
-}
-
-/// Separates a take with no frames, whose files are removed, from a failed one, whose files stay.
-fn recorded_or_unsaved<E: std::fmt::Display>(
-    result: Result<Result<WgcRecordingResult, String>, E>,
-    video: &Path,
-    pcm: &Path,
-) -> Result<WgcRecordingResult, Unsaved> {
-    let reason = match result {
-        Ok(Ok(r)) if !r.drawn_at.is_empty() && r.video_path.is_file() => return Ok(r),
-        // Only a clean writer with no input can report zero frames. Never treat
-        // an unreadable or partially written file as evidence of an empty take.
-        Ok(Ok(r)) if r.drawn_at.is_empty() && match std::fs::metadata(video) {
-            Ok(meta) => meta.is_file() && meta.len() == 0,
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-        } => {
-            let _ = std::fs::remove_file(video);
-            let _ = std::fs::remove_file(pcm);
-            return Err(Unsaved::Empty);
-        }
-        Ok(Ok(_)) => "frame times and video file do not match".to_string(),
-        Ok(Err(err)) => err,
-        Err(err) => format!("recording task failed: {err}"),
-    };
-    Err(Unsaved::Failed { reason, kept: keep_raw_files([video, pcm]) })
-}
-
-fn notify_raw_files_kept(app: &AppHandle, lang: Lang, dir: &Path) {
-    let msg = match lang {
-        Lang::Ja => "録画を保存できませんでした。録画素材は次のフォルダーに残しています。自動では復旧されません。",
-        Lang::En => "The recording could not be saved. Its files remain in this folder and will not be recovered automatically.",
-    };
-    crate::system::window::emit_or_queue_notice(app, "error", &format!("{msg}\n{}", dir.display()), true);
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn abort_recording_workers(
     stop_flag: &Arc<AtomicBool>,
     collector_stop: &Arc<AtomicBool>,
@@ -146,46 +85,18 @@ async fn abort_recording_workers(
     wasapi_handle: WasapiHandle,
     temp_video: PathBuf,
     temp_pcm: PathBuf,
-    raw: RawFiles,
 ) {
     stop_flag.store(true, Ordering::SeqCst);
     collector_stop.store(true, Ordering::Relaxed);
     collector_task.abort();
-    let audio = tauri::async_runtime::spawn_blocking(move || wasapi_handle.finish()).await;
-    if matches!(raw, RawFiles::Discard) {
-        let _ = std::fs::remove_file(&temp_pcm);
-    } else if let Ok(audio) = audio {
-        log_raw_audio_format(audio.as_ref());
-    }
-    let settle = move || match raw {
-        RawFiles::Discard => {
-            let _ = std::fs::remove_file(&temp_video);
-        }
-        RawFiles::Keep(notify) => {
-            if keep_raw_files([&temp_video, &temp_pcm]) {
-                notify();
-            }
-        }
-    };
-    if tokio::time::timeout(Duration::from_secs(2), &mut wgc_handle)
-        .await
-        .is_ok()
-    {
-        settle()
-    } else {
-        // On Windows, removing `temp_video` while FFmpeg still holds it fails. Wait in the
-        // background for WGC/FFmpeg to finish so discarded recordings do not pile up.
+    let _ = tauri::async_runtime::spawn_blocking(move || wasapi_handle.finish()).await;
+    let cleanup = recording_cleanup(&temp_video, temp_pcm);
+    if tokio::time::timeout(Duration::from_secs(2), &mut wgc_handle).await.is_err() {
+        // The encoder can still hold the file open on Windows.
         tauri::async_runtime::spawn(async move {
             let _ = wgc_handle.await;
-            settle();
+            drop(cleanup);
         });
-    }
-}
-
-// The PCM has no header, so a kept file is unusable without this line.
-fn log_raw_audio_format(audio: Option<&crate::win32::wasapi::WasapiRecordingResult>) {
-    if let Some(a) = audio.filter(|a| a.total_bytes > 0) {
-        log_warn(&format!("[clip] unsaved audio format: f32le {}Hz {}ch", a.sample_rate, a.channels));
     }
 }
 
@@ -797,7 +708,6 @@ impl VideoRecorder {
                     wasapi_handle,
                     temp_video,
                     temp_pcm,
-                    RawFiles::Discard,
                 )
                 .await;
                 return;
@@ -813,7 +723,6 @@ impl VideoRecorder {
                     wasapi_handle,
                     temp_video,
                     temp_pcm,
-                    RawFiles::Discard,
                 )
                 .await;
                 bridge.send_watching_notice(
@@ -857,7 +766,6 @@ impl VideoRecorder {
                     wasapi_handle,
                     temp_video,
                     temp_pcm,
-                    RawFiles::Discard,
                 )
                 .await;
                 return;
@@ -890,7 +798,6 @@ impl VideoRecorder {
                 wasapi_handle,
                 temp_video,
                 temp_pcm,
-                RawFiles::Discard,
             )
             .await;
             return;
@@ -968,7 +875,6 @@ impl VideoRecorder {
                 max_timer.abort();
                 audio_warn_task.abort();
                 cleanup.release_ui_and_tray();
-                let notify_app = app.clone();
                 abort_recording_workers(
                     &stop_flag,
                     &frames_collector_stop,
@@ -977,7 +883,6 @@ impl VideoRecorder {
                     wasapi_handle,
                     temp_video,
                     temp_pcm,
-                    RawFiles::Keep(Box::new(move || notify_raw_files_kept(&notify_app, lang, &temp_dir))),
                 )
                 .await;
                 bridge.send_watching_notice(
@@ -1014,27 +919,9 @@ impl VideoRecorder {
             arming_unconfirmed: arming_unconfirmed_flag.load(Ordering::Relaxed),
         };
 
-        let recorded = recorded_or_unsaved(wgc_res, &temp_video, &temp_pcm);
-        let mut wgc = match recorded {
-            Ok(r) => r,
-            Err(Unsaved::Failed { reason, kept }) => {
-                log_error(&format!("[clip] WGC recording error: {reason}"));
-                if kept {
-                    log_raw_audio_format(audio_res.as_ref());
-                    notify_raw_files_kept(&app, lang, &temp_dir);
-                }
-                bridge.send_watching_notice(
-                    &app,
-                    "error",
-                    match lang {
-                        Lang::Ja => "録画の保存に失敗しました",
-                        Lang::En => "Could not save the recording",
-                    },
-                    false,
-                );
-                return;
-            }
-            Err(Unsaved::Empty) => {
+        let cleanup_files = recording_cleanup(&temp_video, temp_pcm);
+        let mut wgc = match finalize_outcome(wgc_res) {
+            Ok(r) if r.drawn_at.is_empty() => {
                 bridge.send_watching_notice(
                     &app,
                     "warning",
@@ -1044,6 +931,16 @@ impl VideoRecorder {
                     },
                     true,
                 );
+                return;
+            }
+            Ok(r) if r.video_path.is_file() => r,
+            failure => {
+                let reason = failure.err().unwrap_or_else(|| "recording file missing".into());
+                log_error(&format!("[clip] WGC recording error: {reason}"));
+                bridge.send_watching_notice(&app, "error", match lang {
+                    Lang::Ja => "録画の保存に失敗しました",
+                    Lang::En => "Could not save the recording",
+                }, false);
                 return;
             }
         };
@@ -1075,14 +972,10 @@ impl VideoRecorder {
         }
 
         let registration_app = app.clone();
-        // Without a journal, startup will not retry the raw files a crash leaves behind.
-        let journaled = Arc::new(AtomicBool::new(false));
-        let journaled_arg = journaled.clone();
-        let (raw_dir, raw_video) = (temp_dir.clone(), temp_video.clone());
-        let raw_audio = audio_res.clone();
         let audio_failed_for_finalize = audio_init_failed.clone();
         let audio_warned_for_finalize = audio_warned.clone();
         let finalize_res = tauri::async_runtime::spawn_blocking(move || -> Result<FinalizedClip, String> {
+            let _cleanup = cleanup_files;
             let held = temp_video.with_extension("hold.mkv");
             // A stationary window can stop delivering WGC frames. Only extend a
             // confirmed pause; an interrupted capture must not look complete.
@@ -1157,7 +1050,7 @@ impl VideoRecorder {
                 Some(tc.title.as_str())
             };
 
-            let pending = crate::capture::recovery::Pending {
+            let mut pending = crate::capture::recovery::Pending {
                 file: final_path.clone(),
                 captured_at: now_ms,
                 title: title_opt.map(str::to_owned),
@@ -1175,21 +1068,8 @@ impl VideoRecorder {
                         .map(|a| (a.sample_rate, a.channels)),
                 }),
             };
-            let journal = pending.journal(&db_save);
-            journaled_arg.store(journal.is_ok(), Ordering::SeqCst);
             let mux_start = std::time::Instant::now();
-            let muxed = pending.publish(&db_save, &ff_save, false).map_err(|err| {
-                if journal.is_err() { log_raw_audio_format(audio_res.as_ref()); }
-                let msg = match (lang, journal.is_ok()) {
-                    (Lang::Ja, true) => "録画素材を保管しました。次回起動時に保存を再試行します。",
-                    (Lang::En, true) => "Recording files retained. Shiori will retry saving at next startup.",
-                    (Lang::Ja, false) => "自動復旧の記録を作れませんでした。次の録画素材を保管してください。",
-                    (Lang::En, false) => "Could not schedule recovery. Keep these recording files.",
-                };
-                crate::system::window::emit_or_queue_notice(&registration_app, "error",
-                    &format!("{msg}\n{}", temp_dir.display()), true);
-                err
-            })?;
+            let (muxed, journal) = pending.publish_for_registration(&db_save, &ff_save)?;
             let mux_done = std::time::Instant::now();
             match audio_warning(
                 muxed,
@@ -1256,10 +1136,6 @@ impl VideoRecorder {
         })
         .await;
 
-        if finalize_res.is_err() && !journaled.load(Ordering::SeqCst) && keep_raw_files([&raw_video, &temp_pcm]) {
-            log_raw_audio_format(raw_audio.as_ref());
-            notify_raw_files_kept(&app, lang, &raw_dir);
-        }
         match finalize_outcome(finalize_res) {
             Ok(clip) => {
                 let _ = app.emit(
@@ -1962,128 +1838,49 @@ mod tests {
         (dir, video, pcm)
     }
 
-    fn wgc_result(video: &Path, drawn_at: Vec<f64>) -> WgcRecordingResult {
-        WgcRecordingResult {
-            stopped_ms: 0.,
-            video_path: video.into(),
-            signatures: vec![Vec::new(); drawn_at.len()],
-            drawn_at,
-            width: 128,
-            height: 72,
+    #[test]
+    fn failed_recording_discards_only_its_own_scratch_files() {
+        let (_dir, video, pcm) = raw_files();
+        let held = video.with_extension("hold.mkv");
+        let other = video.with_file_name("previous.mkv");
+        for file in [&held, &other] {
+            std::fs::write(file, b"video").unwrap();
         }
+        let fail = || -> Result<(), String> {
+            let _cleanup = recording_cleanup(&video, pcm.clone());
+            Err("disk full".into())
+        };
+        assert!(fail().is_err());
+        assert!(!video.exists() && !pcm.exists() && !held.exists());
+        assert_eq!(std::fs::read(other).unwrap(), b"video");
     }
 
     #[test]
-    fn failed_save_keeps_raw_video_and_audio() {
-        for crash in [false, true] {
-            let (_dir, video, pcm) = raw_files();
-            let result = if crash { Err("panicked") } else { Ok(Err("No space left on device".into())) };
-            let unsaved = recorded_or_unsaved(result, &video, &pcm).unwrap_err();
-            assert!(matches!(unsaved, Unsaved::Failed { kept: true, .. }), "{unsaved:?}");
-            assert_eq!(std::fs::read(&video).unwrap(), b"video");
-            assert_eq!(std::fs::read(&pcm).unwrap(), b"audio");
-        }
-        // The encoder may never have created its file; the audio still has to survive.
+    fn timeout_waits_for_the_writer_before_deleting_scratch_files() {
         let (_dir, video, pcm) = raw_files();
-        std::fs::remove_file(&video).unwrap();
-        let result = Ok::<_, String>(Ok(wgc_result(&video, vec![0.])));
-        let unsaved = recorded_or_unsaved(result, &video, &pcm).unwrap_err();
-        assert!(matches!(unsaved, Unsaved::Failed { kept: true, .. }));
-        assert!(pcm.exists());
-    }
-
-    #[test]
-    fn failed_save_without_any_data_leaves_no_files() {
-        let (_dir, video, pcm) = raw_files();
-        std::fs::write(&video, b"").unwrap();
-        std::fs::write(&pcm, b"").unwrap();
-        let result = Ok::<_, String>(Err("encoder failed".into()));
-        let unsaved = recorded_or_unsaved(result, &video, &pcm).unwrap_err();
-        assert_eq!(unsaved, Unsaved::Failed { reason: "encoder failed".into(), kept: false });
-        assert!(!video.exists() && !pcm.exists());
-    }
-
-    #[test]
-    fn finished_and_empty_recordings_keep_their_existing_cleanup() {
-        let (_dir, video, pcm) = raw_files();
-        let result = Ok::<_, String>(Ok(wgc_result(&video, vec![0., 16.])));
-        assert_eq!(recorded_or_unsaved(result, &video, &pcm).unwrap().drawn_at.len(), 2);
-        assert!(video.exists() && pcm.exists());
-        let result = Ok::<_, String>(Ok(wgc_result(&video, Vec::new())));
-        assert!(matches!(recorded_or_unsaved(result, &video, &pcm), Err(Unsaved::Failed { kept: true, .. })));
-        assert!(video.exists() && pcm.exists());
-        std::fs::write(&video, b"").unwrap();
-        let result = Ok::<_, String>(Ok(wgc_result(&video, Vec::new())));
-        assert_eq!(recorded_or_unsaved(result, &video, &pcm).unwrap_err(), Unsaved::Empty);
-        assert!(!video.exists() && !pcm.exists());
-    }
-
-    #[test]
-    fn lost_frame_times_do_not_make_a_real_cut_off_video_look_empty() {
-        let ff = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/resources/ffmpeg.exe");
-        if !ff.is_file() {
-            return;
-        }
-        let (_dir, video, pcm) = raw_files();
-        assert!(crate::video::ffmpeg::ffmpeg_command(&ff)
-            .args(["-loglevel", "error", "-y", "-f", "lavfi", "-i"])
-            .args(["testsrc2=size=128x72:rate=24:duration=12", "-c:v", "libopenh264"])
-            .arg(&video)
-            .status()
-            .unwrap()
-            .success());
-        let whole = std::fs::read(&video).unwrap();
-        std::fs::write(&video, &whole[..whole.len() * 3 / 4]).unwrap();
-        let result = Ok::<_, String>(Ok(wgc_result(&video, Vec::new())));
-        let unsaved = recorded_or_unsaved(result, &video, &pcm).unwrap_err();
-        assert!(matches!(unsaved, Unsaved::Failed { kept: true, .. }));
-        assert!(video.exists() && pcm.exists());
-    }
-
-    // Preparation cancel discards; the watchdog keeps, also while the encoder is still closing.
-    #[test]
-    fn aborting_discards_on_cancel_and_keeps_on_timeout() {
-        for (keep, slow, empty) in [(false, false, false), (true, false, false), (true, true, false), (true, false, true)] {
-            let (_dir, video, pcm) = raw_files();
-            if empty {
-                std::fs::write(&video, b"").unwrap();
-                std::fs::write(&pcm, b"").unwrap();
-            }
-            let (notify, notice) = std::sync::mpsc::channel();
-            let raw = if keep {
-                RawFiles::Keep(Box::new(move || notify.send(()).unwrap()))
-            } else {
-                drop(notify);
-                RawFiles::Discard
-            };
-            let stop = Arc::new(AtomicBool::new(false));
-            // No browser process: this returns without opening an audio device.
-            let audio = start_wasapi_loopback(
-                pcm.clone(), None, Arc::default(), stop.clone(), Arc::default(),
-            );
-            let (release, released) = std::sync::mpsc::channel::<()>();
-            tauri::async_runtime::block_on(async {
-                let worker = tauri::async_runtime::spawn_blocking(move || {
-                    if slow {
-                        let _ = released.recv_timeout(Duration::from_secs(20));
-                    }
-                    Err("stopped".to_string())
-                });
-                let collector = tauri::async_runtime::spawn(async {});
-                abort_recording_workers(
-                    &stop, &Arc::default(), collector, worker, audio, video.clone(), pcm.clone(), raw,
-                )
-                .await
+        let stop = Arc::new(AtomicBool::new(false));
+        let audio = start_wasapi_loopback(
+            pcm.clone(), None, Arc::default(), stop.clone(), Arc::default(),
+        );
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        tauri::async_runtime::block_on(async {
+            let worker = tauri::async_runtime::spawn(async move {
+                let _ = released.await;
+                Err("stopped".to_string())
             });
+            let collector = tauri::async_runtime::spawn(async {});
+            abort_recording_workers(
+                &stop, &Arc::default(), collector, worker, audio, video.clone(), pcm.clone(),
+            ).await;
             assert!(stop.load(Ordering::SeqCst));
-            if slow {
-                assert!(matches!(notice.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
-            }
-            let _ = release.send(());
-            let kept = keep && !empty;
-            assert_eq!(notice.recv_timeout(Duration::from_secs(2)).is_ok(), kept);
-            assert_eq!((video.exists(), pcm.exists()), (kept, kept));
-        }
+            assert!(video.exists());
+            release.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while video.exists() || pcm.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+        });
     }
 
     #[test]
