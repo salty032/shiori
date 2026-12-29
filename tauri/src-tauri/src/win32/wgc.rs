@@ -252,6 +252,7 @@ pub struct WgcGateState {
     pub armed: bool,
     pub clean_after_ms: Option<f64>,
     pub clean_deadline_ms: Option<f64>,
+    pub capture_stopped: Option<tokio::sync::oneshot::Sender<Instant>>,
 }
 
 /// Minimal streaming Matroska writer carrying raw top-down 32bpp BGRA frames with exact 1ms
@@ -1194,17 +1195,33 @@ pub fn run_wgc_recording(
         std::thread::sleep(Duration::from_millis(15));
     }
 
+    stop_flag.store(true, Ordering::SeqCst);
+    let drain_start = Instant::now();
     // Measure before draining the encoder: its shutdown time is not part of the clip.
     let stopped_ms = SystemTime::now().duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64() * 1000.).unwrap_or_default();
     // Drop any unclaimed sender so the writer thread sees EOF even if zero frames arrived.
     let _ = frame_tx_slot.lock().map(|mut g| g.take());
     let stop_res = control.stop();
+    let capture_done = Instant::now();
+    // No more screen reads. The player may restore its controls while queued frames drain.
+    if let Ok(mut state) = gate.lock() {
+        if let Some(tx) = state.capture_stopped.take() {
+            let _ = tx.send(drain_start);
+        }
+    }
     let (drawn_at, signatures) = writer_handle.join().unwrap_or_default();
+    let writer_done = Instant::now();
     let wait_res = wait_ffmpeg_child(child);
+    let encoder_done = Instant::now();
     let stderr_text = stderr_tail
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
+    log_info(&format!(
+        "[wgc] stop: capture_ms={} writer_wait_ms={} encoder_wait_ms={} stderr_wait_ms={}",
+        (capture_done - drain_start).as_millis(), (writer_done - capture_done).as_millis(),
+        (encoder_done - writer_done).as_millis(), encoder_done.elapsed().as_millis(),
+    ));
     if drawn_at.is_empty() {
         // Short/empty recordings emit zero frames; return empty `drawn_at` so caller shows the
         // empty-recording warning rather than an encoder failure error.

@@ -144,6 +144,27 @@ impl Default for VideoRecorder {
     }
 }
 
+// An early worker error can bypass the WGC stop signal. Release exactly once in
+// either case, and keep the original watchdog running across both phases.
+async fn wait_for_recording<T>(
+    stopped: tokio::sync::oneshot::Receiver<std::time::Instant>,
+    worker: impl std::future::Future<Output = T>,
+    release: impl FnOnce(std::time::Instant),
+) -> T {
+    tokio::pin!(worker);
+    tokio::select! {
+        biased;
+        signal = stopped => {
+            release(signal.unwrap_or_else(|_| std::time::Instant::now()));
+            worker.await
+        }
+        result = &mut worker => {
+            release(std::time::Instant::now());
+            result
+        }
+    }
+}
+
 impl VideoRecorder {
     pub fn is_in_progress(&self) -> bool {
         self.state
@@ -566,7 +587,11 @@ impl VideoRecorder {
         let arming_unconfirmed_flag = Arc::new(AtomicBool::new(false));
         let audio_init_failed = Arc::new(AtomicBool::new(false));
         let audio_warned = Arc::new(AtomicBool::new(false));
-        let wgc_gate = Arc::new(Mutex::new(WgcGateState::default()));
+        let (capture_stopped, stopped) = tokio::sync::oneshot::channel();
+        let wgc_gate = Arc::new(Mutex::new(WgcGateState {
+            capture_stopped: Some(capture_stopped),
+            ..Default::default()
+        }));
 
         let encoder = detect_recording_encoder(&ffmpeg_path);
         let run_id = uuid::Uuid::new_v4();
@@ -803,7 +828,22 @@ impl VideoRecorder {
 
         let watchdog_timeout = Duration::from_secs(max_seconds + WATCHDOG_MARGIN_SEC);
         let mut wgc_handle = wgc_handle;
-        let wgc_res = match tokio::time::timeout(watchdog_timeout, &mut wgc_handle).await {
+        let mut busy_guard = None;
+        let mut paused_at_stop = false;
+        let finish = wait_for_recording(stopped, &mut wgc_handle, |started| {
+            max_timer.abort();
+            audio_warn_task.abort();
+            stop_flag.store(true, Ordering::SeqCst);
+            frames_collector_stop.store(true, Ordering::Relaxed);
+            paused_at_stop = paused.load(Ordering::Acquire);
+            self.set_state(RecordingState::Finalizing);
+            busy_guard = app
+                .try_state::<AppState>()
+                .map(|s| s.busy.begin(BusyTaskKind::ClipSave));
+            cleanup.release_ui_and_tray();
+            log_info(&format!("[clip] stop to UI release_ms={}", started.elapsed().as_millis()));
+        });
+        let wgc_res = match tokio::time::timeout(watchdog_timeout, finish).await {
             Ok(res) => res,
             Err(_) => {
                 log_error("[clip] watchdog: recording exceeded maxSeconds + 30s, forcing reset");
@@ -833,16 +873,8 @@ impl VideoRecorder {
             }
         };
 
-        // 7. Transition to Finalizing & immediately restore player UI + tray icon
-        max_timer.abort();
-        audio_warn_task.abort();
-        stop_flag.store(true, Ordering::SeqCst);
-        frames_collector_stop.store(true, Ordering::Relaxed);
-        self.set_state(RecordingState::Finalizing);
-        let _busy_guard = app
-            .try_state::<AppState>()
-            .map(|s| s.busy.begin(BusyTaskKind::ClipSave));
-        cleanup.release_ui_and_tray();
+        let _busy_guard = busy_guard;
+        let save_start = std::time::Instant::now();
         let _ = tokio::time::timeout(Duration::from_millis(200), collector_task).await;
 
         let audio_res = tauri::async_runtime::spawn_blocking(move || wasapi_handle.finish())
@@ -906,7 +938,7 @@ impl VideoRecorder {
         let ff_save = ffmpeg_path.clone();
         let temp_pcm_cleanup = temp_pcm.clone();
         let temp_video_cleanup = temp_video.clone();
-        let paused_at_stop = paused.load(Ordering::Acquire);
+        let audio_done = std::time::Instant::now();
         let notify_clip = settings.clip_notify;
         let last_supply_slot = self.last_supply_fps.clone();
 
@@ -965,6 +997,7 @@ impl VideoRecorder {
                 encoder.final_ext()
             ));
 
+            let mux_start = std::time::Instant::now();
             let muxed = match audio_res {
                 Some(ref a) if a.total_bytes > 0 && a.pcm_path.is_file() => {
                     match mux_video_and_pcm_audio(
@@ -994,6 +1027,7 @@ impl VideoRecorder {
                         .map_err(|e| format!("Failed to save clip file: {e}"))?;
                 }
             }
+            let mux_done = std::time::Instant::now();
             match audio_warning(
                 muxed,
                 audio_res.as_ref(),
@@ -1062,11 +1096,18 @@ impl VideoRecorder {
                 Some(tc.title.as_str())
             };
 
+            let db_start = std::time::Instant::now();
             let (id, verification) = db_save.register_verifying_clip(|| crate::capture::recovery::register(&registration_app, lang, &db_save,
                 &final_path, now_ms, title_opt, recorded_start_time.or(tc.current_time), tc.url.as_deref(),
                 wgc.width as i32, wgc.height as i32, Some(duration_sec), source_fps,
                 thumb_str.as_deref(), matched.as_deref()))?;
 
+            log_info(&format!(
+                "[clip] save {id}: feed_audio_ms={} prepare_ms={} mux_ms={} thumb_match_ms={} db_ms={}",
+                (audio_done - save_start).as_millis(), (mux_start - audio_done).as_millis(),
+                (mux_done - mux_start).as_millis(), (db_start - mux_done).as_millis(),
+                db_start.elapsed().as_millis(),
+            ));
             let (table, initial_missed) = if let Some(table) = matched {
                 let counts = count_frame_table(&table);
                 (table, counts.uncaptured)
@@ -1699,6 +1740,28 @@ pub fn resolve_video_output_size(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn restores_controls_before_encoder_finishes_without_discarding_the_tail() {
+        let (tx, stopped) = tokio::sync::oneshot::channel();
+        let (released, ui) = tokio::sync::oneshot::channel();
+        let worker = async {
+            tx.send(std::time::Instant::now()).unwrap();
+            ui.await.unwrap();
+            "last frame"
+        };
+        let finish = wait_for_recording(stopped, worker, |_| released.send(()).unwrap());
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), finish).await.unwrap(), "last frame");
+    }
+
+    #[tokio::test]
+    async fn worker_error_without_stop_signal_still_restores_controls() {
+        let (_tx, stopped) = tokio::sync::oneshot::channel();
+        let mut restored = false;
+        let result = wait_for_recording(stopped, async { Err::<(), _>("failed") }, |_| restored = true).await;
+        assert!(restored);
+        assert_eq!(result, Err("failed"));
+    }
 
     #[test]
     fn crashed_finalize_is_reported_as_a_failed_save() {
