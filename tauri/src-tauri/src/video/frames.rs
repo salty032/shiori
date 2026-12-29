@@ -64,6 +64,7 @@ pub struct StoredFrame {
 pub const RECHECK_VERSION: i32 = 5;
 
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(serde::Deserialize), serde(rename_all = "camelCase"))]
 pub struct SourceFrame {
     pub media_time: f64,
     pub display_at: f64,

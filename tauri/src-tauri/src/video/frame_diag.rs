@@ -1,19 +1,22 @@
-//! Dev builds only: keeps the clocks of every recording so a wrong frame can be traced back
+//! Dev builds only: keeps the clocks and matching inputs so a wrong frame can be traced back
 //! afterwards. Same file format and environment variable as the Electron version
 //! (`app/src/main/video/frame-correspondence-diag.ts`), so `app/scripts/frame-test.cjs` reads both.
 //! Evidence only: nothing here touches the frame table, the DB or the UI.
+use base64::{engine::general_purpose::STANDARD, Engine};
 use std::path::{Path, PathBuf};
 
 use super::frames::{SourceFrame, StoredFrame};
 
 const DIR_ENV: &str = "SHIORI_FRAME_DIAGNOSTICS_DIR";
-/// A file is a few hundred KB, so the default folder must not grow without limit.
+/// A file can be several MB, so the default folder must not grow without limit.
 const MAX_KEPT: usize = 40;
 
 pub(super) struct Recording<'a> {
     pub image_id: i64,
     pub drawn_at: &'a [f64],
     pub pts: &'a [f64],
+    pub signatures: &'a [Vec<u8>],
+    pub signature_mode: &'a str,
     /// The table as saved right after recording, before pictures are used to correct it.
     pub table: &'a [StoredFrame],
     pub source: &'a [SourceFrame],
@@ -49,6 +52,10 @@ fn write_to(dir: &Path, r: &Recording) -> std::io::Result<PathBuf> {
         "context": { "appVersion": env!("CARGO_PKG_VERSION") },
         "drawnAt": r.drawn_at,
         "pts": r.pts,
+        // Preserve the exact rematch input, including a possible count mismatch
+        // with drawnAt. Re-decoding the movie can change the chosen picture.
+        "signatureMode": r.signature_mode,
+        "signatures": r.signatures.iter().map(|image| STANDARD.encode(image)).collect::<Vec<_>>(),
         "table": r.table.iter().map(|f| serde_json::json!({
             "mediaTime": f.media_time,
             "frameIndex": f.frame_index,
@@ -132,6 +139,8 @@ mod tests {
             image_id: 12,
             drawn_at: &[1003.0, 1045.0],
             pts: &[0.0, 0.042],
+            signatures: &[vec![1; 1024], vec![2; 1024]],
+            signature_mode: "fast",
             table: &[],
             source: &source,
             video_path: Path::new("C:/clips/a.mp4"),
@@ -154,6 +163,30 @@ mod tests {
         assert!(saved["source"][1]["calledAt"].is_null());
         assert!(saved["source"][1]["thumb"].is_null());
         assert_eq!(saved["videoPath"], "C:/clips/a.mp4");
+    }
+
+    #[test]
+    fn preserves_matching_images_in_file_order_even_when_capture_counts_differ() {
+        let dir = tempfile::tempdir().unwrap();
+        let signatures = [vec![0; 1024], (0..1024).map(|i| i as u8).collect()];
+        for mode in ["fast", "decode"] {
+            let drawn = [1003.0, 1045.0, 1087.0];
+            let file = write_to(dir.path(), &Recording {
+                image_id: 12,
+                drawn_at: if mode == "fast" { &drawn[..2] } else { &drawn },
+                pts: &[0.0, 0.042],
+                signatures: &signatures,
+                signature_mode: mode,
+                table: &[],
+                source: &[],
+                video_path: Path::new("clip.mp4"),
+            }).unwrap();
+            let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+            assert_eq!(saved["signatureMode"], mode);
+            let images: Vec<_> = saved["signatures"].as_array().unwrap().iter()
+                .map(|s| STANDARD.decode(s.as_str().unwrap()).unwrap()).collect();
+            assert_eq!(images, signatures);
+        }
     }
 
     #[test]

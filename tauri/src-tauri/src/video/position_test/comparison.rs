@@ -1,5 +1,6 @@
 //! Compare two builds on identical, private, numbered recordings.
 use super::{score_rows, SourceFrame};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, env, fs, path::PathBuf};
@@ -9,6 +10,71 @@ use std::{collections::BTreeMap, env, fs, path::PathBuf};
 type Key = (Option<i64>, u32);
 type Rows = BTreeMap<Key, Option<u32>>;
 type Report = (f64, f64, Option<u64>, Option<i64>, Option<String>);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Trace {
+    Legacy(Vec<Report>, Vec<f64>, Vec<Vec<u8>>),
+    Diagnostic {
+        source: Vec<SourceFrame>,
+        #[serde(rename = "drawnAt")]
+        drawn: Vec<f64>,
+        signatures: Vec<String>,
+        #[serde(rename = "signatureMode")]
+        mode: String,
+    },
+}
+
+struct Inputs {
+    source: Vec<SourceFrame>,
+    drawn: Vec<f64>,
+    images: Vec<Vec<u8>>,
+}
+
+fn read_inputs(bytes: &[u8]) -> Result<Inputs, &'static str> {
+    match serde_json::from_slice(bytes).map_err(|_| "invalid trace or missing recording signatures")? {
+        Trace::Legacy(reports, drawn, images) => {
+            let source = reports.into_iter().map(
+                |(media_time, display_at, seek_id, presented_frames, thumb)| SourceFrame {
+                    media_time, display_at, presented_at: None, called_at: None,
+                    seek_id, presented_frames, thumb,
+                },
+            ).collect();
+            Ok(Inputs { source, drawn, images })
+        }
+        Trace::Diagnostic { source, drawn, signatures, mode } => {
+            if !matches!(mode.as_str(), "fast" | "decode") {
+                return Err("unknown signature mode");
+            }
+            let images = signatures.into_iter().map(|s| {
+                STANDARD.decode(s).map_err(|_| "invalid signature encoding")
+            }).collect::<Result<_, _>>()?;
+            Ok(Inputs { source, drawn, images })
+        }
+    }
+}
+
+#[test]
+fn diagnostic_and_legacy_traces_supply_the_same_matching_inputs() {
+    let picture = vec![124u8; 1024];
+    let mut diag = serde_json::json!({
+        "source": [{"mediaTime": 1.25, "displayAt": 82.5, "seekId": 3, "presentedFrames": 8, "thumb": "AA=="}],
+        "drawnAt": [90.5], "signatureMode": "fast", "signatures": [STANDARD.encode(&picture)]
+    });
+    let legacy = serde_json::json!([[[1.25, 82.5, 3, 8, "AA=="]], [90.5], [picture]]);
+    let load = |v: &serde_json::Value| read_inputs(&serde_json::to_vec(v).unwrap());
+    let old = load(&legacy).unwrap();
+    let new = load(&diag).unwrap();
+    assert_eq!(new.drawn, old.drawn);
+    assert_eq!(new.images, old.images);
+    assert_eq!(new.source[0].presented_frames, Some(8));
+    assert_eq!(new.source[0].seek_id, Some(3));
+    assert_eq!(new.source[0].thumb, old.source[0].thumb);
+    diag["signatures"][0] = serde_json::json!("!");
+    assert!(load(&diag).is_err());
+    diag.as_object_mut().unwrap().remove("signatures");
+    assert!(load(&diag).is_err());
+}
 
 #[derive(Serialize, Deserialize)]
 struct Snapshot {
@@ -85,22 +151,8 @@ fn compare_position_traces() {
     for path in env::split_paths(&paths) {
         let bytes = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let hash = format!("{:x}", Sha256::digest(&bytes));
-        let (reports, drawn, images): (Vec<Report>, Vec<f64>, Vec<Vec<u8>>) =
-            serde_json::from_slice(&bytes).expect("invalid trace");
-        let source: Vec<_> = reports
-            .into_iter()
-            .map(
-                |(media_time, display_at, seek_id, presented_frames, thumb)| SourceFrame {
-                    media_time,
-                    display_at,
-                    presented_at: None,
-                    called_at: None,
-                    seek_id,
-                    presented_frames,
-                    thumb,
-                },
-            )
-            .collect();
+        let Inputs { source, drawn, images } = read_inputs(&bytes)
+            .unwrap_or_else(|reason| panic!("{}: {reason}", path.display()));
         let mut rows = Rows::new();
         let summary = score_rows(&source, &drawn, &images, |counter, expected, actual| {
             assert!(

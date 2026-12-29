@@ -1300,6 +1300,8 @@ pub fn verify_clip_frames(
             image_id,
             drawn_at: da,
             pts: &decoded.pts,
+            signatures: &decoded.signatures,
+            signature_mode: mode_label,
             table,
             source: source_frames,
             video_path,
