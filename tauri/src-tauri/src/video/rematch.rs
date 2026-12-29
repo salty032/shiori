@@ -335,7 +335,24 @@ impl CaptureTiming<'_> {
                 // noise tolerance must not displace a strong picture match
                 // already assigned to this same notification by the clock.
                 let prior = row.frame_index;
-                let i = if row.after_seek && row.captured && prior != i
+                // A skipped notification can put the preceding picture just
+                // inside this window. Keep the existing picture match only
+                // if it wins both against the clock pick and nearby reports.
+                let skipped = !row.after_seek && q > 0 && q + 1 < own.len()
+                    && j > 0 && self.source[j - 1].seek_id == self.source[j].seek_id
+                    && self.source[j - 1].presented_frames.zip(self.source[j].presented_frames)
+                        .is_some_and(|(prev, now)| now.checked_sub(prev).is_some_and(|n| n > 1));
+                let keep_change = skipped && row.captured && prior == i + 1
+                    && matches!(owners.get(prior), Some(Some((owner, _))) if *owner == j)
+                    && recorded[prior].as_deref().is_some_and(|candidate| {
+                        let score = cosine_sim(reference, candidate);
+                        score >= CLOCK_SIMILARITY
+                            && recorded[i].as_deref().is_some_and(|image|
+                                score - cosine_sim(reference, image) >= DECIDE_MARGIN)
+                            && [q - 1, q + 1].iter().all(|&n| own[n].as_deref()
+                                .is_some_and(|other| score - cosine_sim(other, candidate) >= DECIDE_MARGIN))
+                    });
+                let i = if keep_change || row.after_seek && row.captured && prior != i
                     && missed_predecessor(j)
                     && matches!(owners.get(prior), Some(Some((owner, _))) if *owner == j)
                     && (NOISY_SIMILARITY..ROW_SIMILARITY)
@@ -1398,6 +1415,35 @@ mod tests {
         let row = result.matches.iter().find(|r| r.after_seek).unwrap();
         assert!(row.captured);
         row.frame_index
+    }
+
+    #[test]
+    fn missing_report_before_a_change_can_leave_two_candidates_in_the_same_window() {
+        // Every other source position was reported. At the change, the
+        // unreported picture is nearer the measured delay than the right one.
+        let pictures: Vec<_> = (0..48).map(make_pattern).collect();
+        let source: Vec<_> = pictures.iter().enumerate().map(|(k, picture)| SourceFrame {
+            media_time: k as f64 / 30.0,
+            display_at: k as f64 * 1000.0 / 30.0,
+            presented_at: None,
+            called_at: None,
+            presented_frames: Some(k as i64 * 2 + 1),
+            seek_id: Some(0),
+            thumb: Some(b64(picture)),
+        }).collect();
+        let mut drawn: Vec<_> = source.iter().map(|s| s.display_at + 12.0).collect();
+        drawn[16] += 8.0;
+        drawn.insert(16, source[16].display_at + 6.0);
+        let mut extra = pictures[16].clone();
+        for pixel in &mut extra[..90] {
+            *pixel = 255 - *pixel;
+        }
+        let mut recorded = pictures.clone();
+        recorded.insert(16, extra);
+        let result = rematch_from_pictures(&source, &drawn, &recorded, true).unwrap();
+        let row = result.matches.iter().find(|r| r.presented_frames == Some(33)).unwrap();
+        assert!(row.captured);
+        assert_eq!(row.frame_index, 17);
     }
 
     #[test]

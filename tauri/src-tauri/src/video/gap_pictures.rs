@@ -12,6 +12,9 @@ pub fn recover_unreported_frames(rows: &mut Vec<StoredFrame>, signatures: &[Vec<
     if !(period > 0.0) {
         return 0;
     }
+    // Sparse reports may make four source ticks look like two. A finer
+    // timeline can veto a midpoint, never authorize a new one on its own.
+    let source_period = super::frames::table_period_ms(&times, rows).map(|ms| ms / 1000.0);
     let mut found = Vec::new();
     for (k, pair) in rows.windows(2).enumerate() {
         let (a, b) = (&pair[0], &pair[1]);
@@ -27,6 +30,7 @@ pub fn recover_unreported_frames(rows: &mut Vec<StoredFrame>, signatures: &[Vec<
         let gap = b.media_time - a.media_time;
         if to - from != 2 || (gap / period).round() != 2.0
             || (gap / 2.0 - period).abs() > 0.001 + 1e-9
+            || source_period.is_some_and(|tick| (gap / tick).round() > 2.0)
         {
             continue;
         }
@@ -187,6 +191,25 @@ mod tests {
         let mut different = table;
         restore_held_positions(&mut different, &pictures(&[1, 2, 3, 4, 5, 6, 7, 8]), &owners);
         assert_eq!(different[3].frame_index, 3);
+    }
+
+    #[test]
+    fn four_ticks_between_reports_do_not_identify_a_single_picture() {
+        let mut table = rows(|n| n);
+        // Four 60fps positions apart, but the presentation counter advanced
+        // by only two. The spare picture can be any of three positions.
+        for (k, tick) in [0, 1, 3, 7, 9, 11, 12].iter().enumerate() {
+            table[k].media_time = *tick as f64 / 60.0;
+        }
+        for k in 7..40 {
+            let mut row = table.last().unwrap().clone();
+            row.media_time += if k % 3 == 0 { 1.0 / 60.0 } else { 2.0 / 60.0 };
+            row.frame_index += 1;
+            row.presented_frames = Some(101 + k);
+            table.push(row);
+        }
+        let images: Vec<_> = (0..41).map(picture).collect();
+        assert_eq!(recover_unreported_frames(&mut table, &images), 0);
     }
 
     #[test]

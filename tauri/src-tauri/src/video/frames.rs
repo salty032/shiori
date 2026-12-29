@@ -645,6 +645,10 @@ pub fn fit_source_period_ms(frames: &[SourceFrame]) -> Option<f64> {
     report_period_ms(frames, PeriodUse::Metadata)
 }
 
+pub(super) fn table_period_ms(times: &[f64], rows: &[StoredFrame]) -> Option<f64> {
+    fit_grid_period_ms(times, |i| rows[i].after_seek, PeriodUse::Metadata)
+}
+
 fn report_period_ms(frames: &[SourceFrame], usage: PeriodUse) -> Option<f64> {
     let times: Vec<_> = frames.iter().map(|f| f.media_time).collect();
     fit_grid_period_ms(&times, |i| starts_segment(&frames[i - 1], &frames[i]), usage)
