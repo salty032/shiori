@@ -150,7 +150,7 @@ async function checkFrameStepping(evaluate, until, click, mouseClick) {
     pts: ${JSON.stringify(rows)}.map(f => f / 24),
     dur: ${JSON.stringify(rows)}.map(() => 1 / 24),
     sourceBased: true,
-    quality: ${JSON.stringify(rows)}.map(() => 0),
+    quality: ${JSON.stringify(rows)}.map((_, i) => i === 6 ? 1 : 0),
     gaps: [{ afterIndex: 10, missing: 2, measured: true, animeMissing: 2 }],
   }))`)
   // 読むのはいちばん大きい動画（開いたビューア・トリミング画面。詳細パネルにも同じクリップの小さい動画がある）。
@@ -345,7 +345,15 @@ async function checkFrameStepping(evaluate, until, click, mouseClick) {
   await until(`!${video}.seeking`)
   await new Promise((resolve) => setTimeout(resolve, 100))
   // ビューア：撮り逃しの行では同じ絵のまま 1 つ進み、9 枚目の後ろの抜けでは 2 回止まる。
-  expectFrames('viewer .', await pressVisible(key('window', '.'), 13, levels), [1, 2, 3, 4, 5, 5, 6, 7, 8, 9, 9, 9, 12])
+  async function expectStillBlocked(reason) {
+    await evaluate(`void (window.stillRequest = null, document.querySelector('button[aria-label="このコマを静止画として保存"]').click())`)
+    if (await evaluate('window.stillRequest !== null')) throw new Error('Saved wrong still at ' + reason)
+  }
+  expectFrames('viewer reused', await pressVisible(key('window', '.'), 6, levels), [1, 2, 3, 4, 5, 5])
+  await expectStillBlocked('reused frame')
+  expectFrames('viewer gap', await pressVisible(key('window', '.'), 5, levels), [6, 7, 8, 9, 9])
+  await expectStillBlocked('gap')
+  expectFrames('viewer after gap', await pressVisible(key('window', '.'), 2, levels), [9, 12])
   await evaluate(`document.querySelector('button[aria-label="このコマを静止画として保存"]').click()`)
   expectFrames('save displayed picture after stepping', await evaluate('window.stillRequest'), [1, 12, 11])
   await expectSettled('viewer . settled', 12)

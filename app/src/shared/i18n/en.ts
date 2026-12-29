@@ -291,9 +291,9 @@ export const en: Record<keyof typeof ja, string> = {
   'viewer.frameIndexFile': 'File frame {cur} / {total}',
   'viewer.frameNeedsReview': 'missed',
   'viewer.frameUnreliable': 'unreliable',
-  'viewer.frameNoPicture': 'no picture',
+  'viewer.frameNoPicture': 'picture not identified',
   'viewer.frameUnguaranteed': 'accuracy not guaranteed',
-  'viewer.statusUnguaranteed': 'Missing or uncaptured frames are not shown for videos above 30fps.',
+  'viewer.statusUnguaranteed': 'Frame accuracy is not guaranteed above 30fps. For gaps and missed frames, Shiori displays the preceding picture.',
   'viewer.statusUnconfirmed': 'The match between these pictures and the source video’s frames has not been confirmed.',
   'viewer.statusLabelGap': 'gap',
   'viewer.statusMisaligned': 'Out of step with the original video from frame {from} on ({count} in all).',
@@ -306,7 +306,7 @@ export const en: Record<keyof typeof ja, string> = {
   'viewer.statusClean': 'No missed frames, gaps or misalignment were found.',
   'viewer.frameGapAfterEstimated': '~{count} frames missing',
   'viewer.frameGapUnknown': 'gap - frame count unknown',
-  'viewer.frameInGapEstimated': 'estimated gap - no picture',
+  'viewer.frameInGapEstimated': 'estimated gap - picture not identified',
   'viewer.frameLoading': 'Loading frame table',
   'viewer.frameEstimated': 'Frame positions unknown ({fps}fps estimate)',
 
@@ -411,6 +411,7 @@ export const en: Record<keyof typeof ja, string> = {
 
   // ── Video editing (cut range, audio) ──
   'video.saveStill': 'Save this frame as an image',
+  'video.stillUnidentified': 'Shiori cannot identify the picture for this frame. Choose another frame to save.',
   'video.stillWait': 'Wait for the frame to appear, then try again',
   'video.stillSaved': 'Image saved',
   'video.stillNoTime': 'Image saved without the original playback time',

@@ -8,9 +8,9 @@ Click the frame number to see a list of where each problem is in that recording.
 
 ## missed
 
-**The picture for this frame was not captured, so the picture of the frame before is shown.**
+**Shiori could not identify the picture for this frame and shows the preceding picture.**
 
-The frame number is still correct. Stepping through, you do stop on this frame.
+Frame stepping still stops at this position.
 But the picture shown belongs to the previous frame, so **if a new drawing starts on this frame, you cannot see it on screen.**
 If you are using "the picture does not change" to judge timing, do not judge on a missed frame.
 
@@ -20,7 +20,7 @@ Shiori omits the missed frame count for 60fps recordings ([About frame accuracy]
 
 **Some frames from the original video are missing from the frame table.** You may see a picture during playback, but Shiori cannot tell which source frame it belongs to.
 When the source timestamps show a regular frame duration, Shiori counts missing frames from the time between them.
-When the gap length is known or estimated, `.` steps forward and `,` steps back one frame at a time through the gap. While “no picture” is shown, the picture from before the gap stays on screen.
+When the gap length is known or estimated, `.` steps forward and `,` steps back one frame at a time through the gap. The picture from before the gap stays on screen. At 60fps, “picture not identified” appears both in gaps and on missed frames.
 Where the number is unknown, `.` jumps over the gap.
 The mark appears on the frame just before the gap.
 
@@ -46,5 +46,5 @@ That means Shiori could not wait long enough for the picture to settle when the 
 
 ## How this affects the timesheet
 
-Missed frames and missing frames have no picture, so they are grayed out in the timesheet and you cannot enter anything there ([Timesheet](../using/timesheet.md)).
+Shiori cannot identify the pictures for missed or missing frames, so these positions are grayed out in the timesheet and you cannot enter anything there ([Timesheet](../using/timesheet.md)).
 The timesheet cannot be opened for an unreliable recording.

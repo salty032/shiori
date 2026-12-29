@@ -1,5 +1,6 @@
 import { useState, useEffect, useLayoutEffect, useRef, useImperativeHandle, forwardRef, memo } from 'react'
 import { mediaUrl } from '../utils'
+import { usesFallbackPicture } from './frameReadout'
 import { clipCaution, ClipStatusPanel, frameReadoutStyle } from './clipCaution'
 import { usePreviewVolume } from './previewVolume'
 import { useT } from '../i18n'
@@ -466,13 +467,18 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
     // The visible canvas can be several steps ahead of the video during rapid stepping.
     const overlay = overlayRowRef.current
     const frames = framesRef.current
+    const pos = position.currentPos()
+    if (frames?.sourceBased && usesFallbackPicture(frames, pos.idx, pos.gap)) {
+      showToast?.(t('video.stillUnidentified'))
+      return
+    }
     const seconds = overlay === null ? v.currentTime : frames?.pts[overlay]
     if (seconds === undefined || pendingMissSeekRef.current !== null ||
         (overlay === null && (v.seeking || v.readyState < 2))) {
       showToast?.(t('video.stillWait'))
       return
     }
-    const row = frames?.sourceBased ? (overlay ?? currentFrameIdx()) : null
+    const row = frames?.sourceBased ? (overlay ?? pos.idx) : null
     setSavingStill(true)
     try {
       const timed = await window.api.saveClipStill(id, seconds, row)

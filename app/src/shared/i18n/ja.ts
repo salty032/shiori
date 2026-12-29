@@ -338,9 +338,9 @@ export const ja = {
   // 続き、抜けは前後の関係が壊れるので、そのコマだけの問題ではない。1 つでもあれば
   // そのクリップのコマ送り自体が当てにならないので、番号ごと赤で通す。
   'viewer.frameUnreliable': '要注意',
-  'viewer.frameNoPicture': '絵なし',
+  'viewer.frameNoPicture': '絵を特定できません',
   'viewer.frameUnguaranteed': '精度保証外',
-  'viewer.statusUnguaranteed': '30fps を超える動画では、コマの抜けや撮り逃しを表示していません。',
+  'viewer.statusUnguaranteed': '30fps を超える動画では、コマの精度を保証していません。抜けや撮り逃しの位置では、代わりに手前の絵を表示します。',
   'viewer.statusUnconfirmed': '絵と元の動画のコマの対応を確認できていません。',
   // 抜けが少ないクリップで、穴の直前のコマまで来たときだけ出る。**場所を指す注記。**
   // 壊れているのはこの境目だけで、残りの境目は無傷なので、クリップ全体は赤くしない。
@@ -353,7 +353,7 @@ export const ja = {
   // 旧版の拡張で撮ったクリップは全部こちらになる。
   'viewer.frameGapAfterEstimated': '推定 {count} コマ抜け',
   'viewer.frameGapUnknown': '抜け・コマ数未確認',
-  'viewer.frameInGapEstimated': '推定の抜け・絵なし',
+  'viewer.frameInGapEstimated': '推定の抜け・絵を特定できません',
   // 1 コマ分の静止した画は「絵」で通す（動いているもの全体は「映像」）。注記一覧と
   // タイムシートは元から「絵」で、ここだけ「映像」だった。
   'viewer.frameLoading': 'コマ表を読み込み中',
@@ -470,6 +470,7 @@ export const ja = {
 
   // ── 動画の編集（範囲の切り出し・音声） ──
   'video.saveStill': 'このコマを静止画として保存',
+  'video.stillUnidentified': 'このコマの絵を特定できないため保存できません。別のコマを選んでください',
   'video.stillWait': '映像が切り替わってから、もう一度押してください',
   'video.stillSaved': '静止画を保存しました',
   'video.stillNoTime': '静止画を保存しました（元の再生位置は不明です）',

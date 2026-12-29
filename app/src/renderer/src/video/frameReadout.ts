@@ -35,6 +35,11 @@ export const FRAME_COLOR = {
   alert: '#ff9aa2',
 }
 
+// 抜けは直前の行を指すため、行の取得状態だけでは保存できるか判断できない。
+export function usesFallbackPicture(frames: ClipFrames, idx: number, gap: number): boolean {
+  return gap > 0 || frames.quality[idx] === FRAME_QUALITY.reused
+}
+
 // コマごとの確からしさに添える注記。null（撮れているコマ）のときは番号だけを出す——
 // **問題が無いときに何も足さない**のが要点で、常に何か表示していると注記が背景になる。
 export const FRAME_NOTE: Record<number, { label: MessageKey; color: string } | null> = {
@@ -287,17 +292,16 @@ export function frameReadout(input: FrameReadoutInput, tr: Translate['t']): Fram
     }
   }
 
-  // 精度を保証しない素材（30fps 超）と、対応を確認できていない録画では、要注意・撮り逃し・抜けの
-  // 前の絵を表示する抜けの中だけ、番号に対応する絵がないことも伝える。
+  // 精度保証外でも、別の位置の絵を表示しているときは区別する。
   if (!guaranteed || frames.unconfirmed) {
-    const note = gap > 0 ? ` · ${tr('viewer.frameNoPicture')}` : ''
+    const note = usesFallbackPicture(frames, cur, gap) ? ` · ${tr('viewer.frameNoPicture')}` : ''
     return { cur, text: `${tr('viewer.frameIndex', params)} · ${tr('viewer.frameUnguaranteed')}${note}`, color: FRAME_COLOR.muted }
   }
 
   // このコマの次に抜けている枚数（小さい抜けのときだけ使う）。
   const gapNext = index.gaps.get(cur)
 
-  // 推定した抜けの中。対応する録画画像は無いので、映像は手前の実測行のままにする。
+  // 推定した抜けの中。対応する録画画像を特定できないので、映像は手前の実測行のままにする。
   // 番号だけ進めることを黙らせず、精度の無い仮想位置だと常に表示する。
   if (gap > 0) {
     return {

@@ -182,16 +182,14 @@ describe('frameReadout - 何を出すか', () => {
     expect(out?.text).toBe('viewer.frameIndex(cur=2,total=6) · viewer.frameGapAfterEstimated(count=2)')
   })
 
-  // 注記は重ねない。**重いものが 1 つだけ出る**（並べると判断が変わらないのに読む量だけ増える）。
-  // 30fps を超える素材は精度を保証しない。要注意・撮り逃し・抜けのどれより先に「精度保証外」だけを出す。
-  it('精度を保証しない素材では、要注意や撮り逃しの代わりに「精度保証外」とだけ出す', () => {
+  it('精度保証外でも撮り逃しの位置には絵を特定できないと添える', () => {
     const f = frames({ quality: [FRAME_QUALITY.captured, FRAME_QUALITY.reused, FRAME_QUALITY.captured, FRAME_QUALITY.captured] })
     const out = frameReadout({ ...base, kind: 'source', frames: f, index: buildGapIndex(f), idx: 1, unreliable: true, guaranteed: false }, tr)
-    expect(out?.text).toBe('viewer.frameIndex(cur=2,total=4) · viewer.frameUnguaranteed')
+    expect(out?.text).toBe('viewer.frameIndex(cur=2,total=4) · viewer.frameUnguaranteed · viewer.frameNoPicture')
     expect(out?.color).toBe(FRAME_COLOR.muted)
   })
 
-  it('60fpsでも抜けを1コマずつ往復し、抜けの中だけ絵がないと示す', () => {
+  it('60fpsでも抜けを1コマずつ往復し、抜けの中で絵を特定できないと示す', () => {
     const f = frames({ gaps: [gap(1, 2, 2)] })
     const index = buildGapIndex(f)
     let pos = { idx: 1, gap: 0 }
@@ -297,11 +295,11 @@ describe('clipStatus - 精度を保証しない素材', () => {
 })
 
 describe('絵とコマの対応を確認できていない録画', () => {
-  it('30fps 以下でも「精度保証外」とだけ出し、理由は fps ではなく対応の方を出す', () => {
+  it('30fps 以下で対応未確認の録画でも撮り逃しの位置を示す', () => {
     const f = frames({ unconfirmed: true, quality: [FRAME_QUALITY.captured, FRAME_QUALITY.reused, FRAME_QUALITY.captured, FRAME_QUALITY.captured] })
     const index = buildGapIndex(f)
     const out = frameReadout({ gap: 0, estimatedFps: 24, kind: 'source', frames: f, index, idx: 1, unreliable: false, guaranteed: true }, tr)
-    expect(out?.text).toBe('viewer.frameIndex(cur=2,total=4) · viewer.frameUnguaranteed')
+    expect(out?.text).toBe('viewer.frameIndex(cur=2,total=4) · viewer.frameUnguaranteed · viewer.frameNoPicture')
     expect(clipStatus(f, index, tr, true).map((l) => l.text)).toEqual(['viewer.statusUnconfirmed'])
   })
 })

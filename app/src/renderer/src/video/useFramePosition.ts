@@ -392,6 +392,7 @@ export function useFramePosition({
     frameLabelRef,
     framesRef,
     gapIndexRef,
+    currentPos,
     currentFrameIdx,
     markSelfSeek,
     syncFrameIdx,

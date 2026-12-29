@@ -30,6 +30,8 @@ If a mark appears next to the frame number, see [What "missed", "frames missing"
 
 Pause the video and step to the picture you want. Click the camera button on the playback bar to add a PNG to your library at the video's resolution. Zoom and player controls do not affect the image.
 
+In a gap or on a missed frame, Shiori skips saving to avoid saving the preceding picture by mistake. Step to a nearby frame and choose the picture you want.
+
 The image inherits the video's title and URL when available. If Shiori cannot determine the original playback time from the frame table, it saves the image without a timestamp and lets you know.
 
 ## Frame-by-frame playback
