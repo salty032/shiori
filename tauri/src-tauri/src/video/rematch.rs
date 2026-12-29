@@ -109,6 +109,7 @@ pub struct ClockReport {
     // Browser counter nearest to each capture under the measured delay.
     pub(super) capture_owners: Vec<Option<i64>>,
     edge_delays: [f64; 2],
+    subtle: bool,
 }
 
 // Diagnostic hint only. A sparse section can have a pair of matching
@@ -154,24 +155,53 @@ impl CaptureTiming<'_> {
         own: &[Option<Vec<f64>>],
         recorded: &[Option<Vec<f64>>],
     ) -> Option<ClockReport> {
+        self.transition_delay(own, recorded, false)
+    }
+
+    fn transition_delay(
+        &self,
+        own: &[Option<Vec<f64>>],
+        recorded: &[Option<Vec<f64>>],
+        subtle: bool,
+    ) -> Option<ClockReport> {
         let mut delays = Vec::new();
         let mut sections: [Vec<f64>; 5] = Default::default();
         for (k, pair) in own.windows(2).enumerate() {
             let (Some(a), Some(b)) = (&pair[0], &pair[1]) else { continue };
-            if cosine_sim(a, b) >= SAME_PICTURE {
-                continue;
-            }
+            let change = if subtle {
+                let separation = squared_distance(a, b);
+                if separation == 0.0 {
+                    continue;
+                }
+                separation
+            } else {
+                if cosine_sim(a, b) >= SAME_PICTURE {
+                    continue;
+                }
+                0.0
+            };
             let display = self.source[self.indices[k + 1]].display_at;
             let lo = self.drawn.partition_point(|&t| t < display - 100.0).max(1);
             let hi = self.drawn.partition_point(|&t| t <= display + 200.0);
             let mut found = None;
             for i in lo..hi {
                 let (Some(x), Some(y)) = (&recorded[i - 1], &recorded[i]) else { continue };
-                let score = cosine_sim(a, x).min(cosine_sim(b, y));
-                if score < CLOCK_SIMILARITY || cosine_sim(x, y) >= SAME_PICTURE
-                    || score - cosine_sim(a, y).max(cosine_sim(b, x)) < DECIDE_MARGIN
-                {
-                    continue;
+                if subtle {
+                    // Even a small change can identify a transition if both
+                    // errors are below half its size and the match is unique.
+                    if 4.0 * squared_distance(a, x) >= change
+                        || 4.0 * squared_distance(b, y) >= change
+                        || cosine_sim(a, x).min(cosine_sim(b, y)) < CLOCK_SIMILARITY
+                    {
+                        continue;
+                    }
+                } else {
+                    let score = cosine_sim(a, x).min(cosine_sim(b, y));
+                    if score < CLOCK_SIMILARITY || cosine_sim(x, y) >= SAME_PICTURE
+                        || score - cosine_sim(a, y).max(cosine_sim(b, x)) < DECIDE_MARGIN
+                    {
+                        continue;
+                    }
                 }
                 if found.is_some() {
                     found = None;
@@ -183,13 +213,16 @@ impl CaptureTiming<'_> {
                 let delay = self.drawn[i] - display;
                 delays.push(delay);
                 // Five equal spans of elapsed time, not five groups of pictures.
-                // These are diagnostics only and never alter candidate selection.
+                // For subtle changes we also require evidence across the clip.
                 let duration = self.drawn[self.drawn.len() - 1] - self.drawn[0];
                 if duration > 0.0 {
                     let part = ((self.drawn[i] - self.drawn[0]) * 5.0 / duration) as usize;
                     sections[part.min(4)].push(delay);
                 }
             }
+        }
+        if !subtle && delays.is_empty() {
+            return self.transition_delay(own, recorded, true);
         }
         if delays.len() < 3 {
             return None;
@@ -203,6 +236,13 @@ impl CaptureTiming<'_> {
         let median = *delays.select_nth_unstable_by(mid, f64::total_cmp).1;
         // A dispersed set of transitions cannot establish a single clock.
         let close = delays.iter().filter(|&&d| (d - median).abs() < self.period / 2.0).count();
+        // A few similar pictures in one scene cannot set the clock for the whole clip.
+        if subtle && sections.iter().any(|part| {
+            let near = part.iter().filter(|&&d| (d - median).abs() < self.period / 2.0).count();
+            near < 3 || near * 2 <= part.len()
+        }) {
+            return None;
+        }
         (close >= 3 && close * 2 > delays.len()).then(|| ClockReport {
             delay_ms: median,
             samples: delays.len(),
@@ -215,6 +255,7 @@ impl CaptureTiming<'_> {
             recovered: 0,
             capture_owners: Vec::new(),
             edge_delays,
+            subtle,
         })
     }
 
@@ -401,6 +442,22 @@ impl CaptureTiming<'_> {
             }
             let Some(image) = recorded[i].as_deref() else { continue };
             let score = cosine_sim(image, own[q].as_deref()?);
+            // The initial match can already have the right picture when a
+            // capture is late. A clock based on subtle changes may retain it
+            // only in order, between two timed picks, within one period and
+            // with no closer neighbouring reference.
+            if report.subtle && score >= CLOCK_SIMILARITY && next < recorded.len()
+                && prior.last().is_some_and(|&prev| prev < i)
+                && !row.after_seek && !rows.get(k + 1).is_some_and(|r| r.after_seek)
+                && (self.drawn[i] - self.source[self.indices[q]].display_at - delay).abs() < self.period
+                && [q - 1, q + 1].iter().all(|&n| {
+                    own[n].as_deref().is_some_and(|other| score >= cosine_sim(image, other))
+                })
+            {
+                chosen[k] = Some(i);
+                next = i;
+                continue;
+            }
             if score >= ROW_SIMILARITY
                 && agrees(q, image, score)
                 && [q - 1, q + 1].iter().any(|&neighbor| {
@@ -455,14 +512,20 @@ impl CaptureTiming<'_> {
                 // expected time. Require all three picture errors to be
                 // smaller than half the distance between the two alternatives.
                 let separation = squared_distance(reference, own[q + 1].as_deref()?);
-                if lateness >= half && self.drawn[i] < self.source[j + 1].display_at + delay
-                    && [(q - 1, left), (q, i), (q + 2, right)].iter().all(|&(r, c)| {
-                        own[r].as_deref().zip(recorded[c].as_deref()).is_some_and(|(a, b)| {
-                            cosine_sim(a, b) >= CLOCK_SIMILARITY
-                                && 4.0 * squared_distance(a, b) < separation
-                        })
+                if lateness < half || self.drawn[i] >= self.source[j + 1].display_at + delay {
+                    continue;
+                }
+                // A weak clock must not transfer an existing, exclusive
+                // assignment between indistinguishable source positions.
+                let retain = report.subtle && separation == 0.0
+                    && rows[k].captured && rows[k].frame_index == i
+                    && !(rows[k + 1].captured && rows[k + 1].frame_index == i);
+                if [(q - 1, left), (q, i), (q + 2, right)].iter().all(|&(r, c)| {
+                    own[r].as_deref().zip(recorded[c].as_deref()).is_some_and(|(a, b)| {
+                        cosine_sim(a, b) >= CLOCK_SIMILARITY
+                            && (retain || 4.0 * squared_distance(a, b) < separation)
                     })
-                {
+                }) {
                     chosen[k] = Some(i);
                     chosen[k + 1] = None;
                 }
@@ -1468,6 +1531,41 @@ mod tests {
         let rows = rematch_from_pictures(&source, &drawn, &pictures, true).unwrap().matches;
         assert!(rows.iter().all(|r| r.captured
             && r.frame_index as i64 + 1 == r.presented_frames.unwrap()));
+    }
+
+    #[test]
+    fn small_transitions_can_establish_delay_but_periodic_ones_cannot() {
+        for (periodic, partial) in [(false, false), (true, false), (false, true)] {
+            let pictures: Vec<_> = (0..60).map(|k| {
+                let mut picture = make_pattern(0);
+                let start = if periodic { k % 2 } else if partial { k.min(30) } else { k };
+                picture[start] = 255 - picture[start];
+                picture[100 + start] = 255 - picture[100 + start];
+                picture
+            }).collect();
+            let source: Vec<_> = pictures.iter().enumerate().map(|(k, image)| SourceFrame {
+                media_time: k as f64 / 60.0,
+                display_at: k as f64 * 1000.0 / 60.0,
+                presented_at: None,
+                called_at: None,
+                presented_frames: Some(k as i64 + 1),
+                seek_id: None,
+                thumb: Some(b64(image)),
+            }).collect();
+            let drawn: Vec<_> = source.iter().map(|s| s.display_at + 12.0).collect();
+            let result = rematch_from_pictures(&source, &drawn, &pictures, true).unwrap();
+            let Some(RematchRefinement::Thumbnails { clock, .. }) = result.refined else { panic!() };
+            if periodic || partial {
+                assert!(clock.is_none());
+            } else {
+                assert!((clock.unwrap().delay_ms - 12.0).abs() < 0.01);
+                assert_eq!(result.matches.len(), pictures.len());
+                for (i, row) in result.matches.iter().enumerate() {
+                    assert!(row.captured);
+                    assert_eq!(row.frame_index, i);
+                }
+            }
+        }
     }
 
     #[test]
