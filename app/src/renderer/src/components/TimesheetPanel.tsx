@@ -141,7 +141,7 @@ export default function TimesheetPanel({ sheet, fps }: Props) {
         <div style={{ display: 'flex', flexDirection: 'column', gap: space.x2, minWidth: 0 }}>
           <span style={{ fontWeight: 800, fontSize: font.sm }}>{t('timesheet.title')}</span>
           <span style={{ color: c.counterInk, fontSize: font.xs }}>
-            {t('timesheet.count', { marks: String(marks.length), total: String(total) })}
+            {t('timesheet.count', { marks: String(marks.length), total: String(rows.length) })}
           </span>
           {/* 対応が未確認なら撮り逃しの件数も確定できない。編集中も注意を残す。 */}
           {sheet.unconfirmed ? (

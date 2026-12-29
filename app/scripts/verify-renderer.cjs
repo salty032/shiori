@@ -229,6 +229,9 @@ async function checkFrameStepping(evaluate, until, click, mouseClick) {
     await new Promise((resolve) => setTimeout(resolve, 200))
     await evaluate(`${toggle}.click()`)
     await until(`Boolean(document.querySelector('[data-timesheet]'))`)
+    // 実測は23行。抜けの空欄を含む24コマが見出しにも出る。
+    const count = await evaluate(`[...document.querySelectorAll('[data-timesheet] span')].find(e => e.textContent.includes(' 枚 / '))?.textContent`)
+    if (count !== '2 枚 / 24 コマ') throw new Error(`timesheet count including gap: ${count}`)
     // 記入のあるコマの Enter は進むだけ。押しっぱなしでも打たない。
     await send('Enter')
     for (let i = 0; i < 3; i++) await send('Enter', 'repeat: true,')
