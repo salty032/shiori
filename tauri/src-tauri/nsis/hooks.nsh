@@ -4,6 +4,13 @@ LangString SHIORI_REQUIRES_11 1041 "Shiori 2.0 には Windows 11 以降が必要
 LangString SHIORI_UNSAFE_UPDATE 1033 "Shiori could not safely check or remove the previous installation. Close Shiori and check folder access. Do not delete your library."
 LangString SHIORI_UNSAFE_UPDATE 1041 "以前のインストール先の安全確認または旧版の終了処理ができませんでした。ライブラリは削除せず、Shiori を終了してフォルダのアクセス権を確認してください。"
 
+LangString SHIORI_BUSY 1033 "Shiori files are in use. Quit Shiori from the system tray, then run the same installer again."
+LangString SHIORI_BUSY 1041 "Shiori のファイルが使用中です。タスクトレイから Shiori を終了し、同じインストーラーをもう一度実行してください。"
+LangString SHIORI_SHARED 1033 "This installation is shared by all users. Automatic migration is unavailable. Keep using your existing version. Do not uninstall it, as that may delete personal files."
+LangString SHIORI_SHARED 1041 "すべてのユーザー用の Shiori はこの方法では更新できません。今の版を引き続きお使いください。旧版のアンインストールは個人のファイルも削除するおそれがあります。"
+LangString SHIORI_UNKNOWN 1033 "The old installation does not match a supported release. Keep using your existing version. Do not uninstall it, as that may delete personal files."
+LangString SHIORI_UNKNOWN 1041 "旧版のファイルが移行対象の配布物と一致しません。今の版を引き続きお使いください。旧版のアンインストールは個人のファイルも削除するおそれがあります。"
+
 !ifndef BUILD_UNINSTALLER
 !include "FileFunc.nsh"
 ; electron-builder stores InstallLocation here, not under the Uninstall key.
@@ -61,10 +68,26 @@ FunctionEnd
   Pop $R8
 !macroend
 
+; The template declares CmdLineInstallDir after including this file.
+!macro NSIS_HOOK_PREFINISHPAGE
 Function shioriPreReinstallCheck
   !insertmacro shioriCheckOS
+  Call shioriSelectDefault
   Abort
 FunctionEnd
+
+Function shioriSelectDefault
+  ; Default to the current user's old directory. Respect /D and an existing v2.
+  StrCmp $CmdLineInstallDir "" 0 shioriDefaultDone
+  IfFileExists "$INSTDIR\uninstall.exe" shioriDefaultDone
+  Call shioriResolveLegacyDir
+  StrCmp $shioriLegacyDir "" shioriDefaultDone
+  StrCmp $shioriLegacyAllUsers "1" shioriDefaultDone
+  StrCpy $INSTDIR $shioriLegacyDir
+shioriDefaultDone:
+  ClearErrors
+FunctionEnd
+!macroend
 
 !macro shioriDecideFolder requestedDir
   StrCpy $shioriReuseFolder "0"
@@ -108,11 +131,14 @@ shioriFolderApplied:
   Call shioriResolveLegacyDir
   StrCmp $shioriLegacyDir "" shioriReady
   ; A per-user setup must never remove an installation shared by other users.
-  StrCmp $shioriLegacyAllUsers "1" shioriUnsafe
+  StrCmp $shioriLegacyAllUsers "1" shioriShared
   !insertmacro shioriDecideFolder $CmdLineInstallDir
   !insertmacro shioriApplyFolder
   !insertmacro shioriHelper
   SetOutPath "$PLUGINSDIR\payload"
+  ClearErrors
+  WriteUninstaller "$PLUGINSDIR\payload\uninstall.exe"
+  IfErrors shioriUnsafe
   File "${MAINBINARYSRCPATH}"
   File "${TAURIDIR}\redist\*.dll"
   File "${TAURIDIR}\redist\THIRD-PARTY-LICENSES.txt"
@@ -128,14 +154,26 @@ shioriFolderApplied:
   ClearErrors
   ExecWait '"$PLUGINSDIR\shiori-maintenance.exe" prepare "$shioriLegacyDir" "$INSTDIR"' $R8
   IfErrors shioriUnsafe
+  StrCmp $R8 3 shioriUnsupported
+  StrCmp $R8 4 shioriBusy
   StrCmp $R8 0 0 shioriUnsafe
   StrCpy $NoShortcutMode 1
   ; Files have already been placed with no-clobber semantics. Redirect the
   ; template's relative File commands to our staging folder, not the library.
   SetOutPath "$PLUGINSDIR\payload"
   Goto shioriReady
+shioriBusy:
+  MessageBox MB_OK|MB_ICONSTOP|MB_TOPMOST "$(SHIORI_BUSY)"
+  Goto shioriStop
+shioriShared:
+  MessageBox MB_OK|MB_ICONSTOP|MB_TOPMOST "$(SHIORI_SHARED)"
+  Goto shioriStop
+shioriUnsupported:
+  MessageBox MB_OK|MB_ICONSTOP|MB_TOPMOST "$(SHIORI_UNKNOWN)"
+  Goto shioriStop
 shioriUnsafe:
   MessageBox MB_OK|MB_ICONSTOP|MB_TOPMOST "$(SHIORI_UNSAFE_UPDATE)"
+shioriStop:
   SetErrorLevel 1
   Quit
 shioriReady:

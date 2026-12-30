@@ -8,7 +8,12 @@ fn main() {
     {
         if let Err(e) = shiori_lib::system::maintenance::run() {
             eprintln!("{e}");
-            std::process::exit(if e == "cancelled" { 2 } else { 1 });
+            std::process::exit(match e.as_str() {
+                "cancelled" => 2,
+                "unsupported legacy version" => 3,
+                _ if e.starts_with("in use:") => 4,
+                _ => 1,
+            });
         }
         return;
     }

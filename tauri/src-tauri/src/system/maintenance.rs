@@ -21,6 +21,43 @@ fn legacy_files() -> BTreeMap<String, String> {
         .collect()
 }
 
+// Consecutive differences, newest to oldest, starting at 1.9.3. The old uninstaller
+// remains available through finalization even after Shiori.exe is replaced.
+// Select exactly one inventory, never the union of all historical files.
+// Version, digest of the complete lower-case path map, changes (null = removed).
+type Deltas = Vec<(String, String, BTreeMap<String, Option<String>>)>;
+
+fn inventory_for_digest(digest: &str) -> Result<BTreeMap<String, String>> {
+    let mut files = legacy_files();
+    if files["uninstall shiori.exe"] == digest {
+        return Ok(files);
+    }
+    let deltas: Deltas =
+        serde_json::from_str(include_str!("../../nsis/files-1.x.json")).map_err(err)?;
+    for (_, _, delta) in deltas {
+        for (name, value) in delta {
+            if let Some(sha) = value {
+                files.insert(name, sha);
+            } else {
+                files.remove(&name);
+            }
+        }
+        if files["uninstall shiori.exe"] == digest {
+            return Ok(files);
+        }
+    }
+    Err("unsupported legacy version".into())
+}
+
+fn inventory(old: &Path) -> Result<BTreeMap<String, String>> {
+    let path = old.join("Uninstall Shiori.exe");
+    if !plain(&path)? {
+        return Err("missing legacy uninstaller".into());
+    }
+    let digest = super::updater::file_sha256(&path).ok_or("cannot read legacy uninstaller")?;
+    inventory_for_digest(&digest)
+}
+
 pub(super) fn plain(path: &Path) -> Result<bool> {
     if !path.is_absolute()
         || path
@@ -68,8 +105,39 @@ fn payload_files(root: &Path) -> Result<Vec<String>> {
     if !names.iter().any(|s| s.eq_ignore_ascii_case("shiori.exe")) {
         return Err("missing application".into());
     }
-    names.push("uninstall.exe".into());
+    if !names.iter().any(|s| s == "uninstall.exe") {
+        return Err("missing new uninstaller".into());
+    }
     Ok(names)
+}
+
+// A running image can be renamed on Windows. Probe write access without
+// truncating it, plus delete sharing for every file that will be retired.
+fn check_available(path: &Path) -> Result<()> {
+    let executable = path
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("shiori.exe"));
+    probe_access(path, executable)
+}
+fn probe_access(path: &Path, executable: bool) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut access = 0x0001_0000; // DELETE
+        if executable {
+            access |= 0x4000_0000; // GENERIC_WRITE
+        }
+        fs::OpenOptions::new()
+            .access_mode(access)
+            .share_mode(0)
+            .open(path)
+            .map_err(|e| format!("in use: {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn matches_payload(payload: &Path, name: &str, file: &Path) -> bool {
+    super::updater::file_sha256(&payload.join(name)).is_some_and(|h| verify_file_sha256(file, &h))
 }
 
 fn preflight(
@@ -82,23 +150,45 @@ fn preflight(
         return Err("invalid installation directory".into());
     }
     let same = normalized_path_key(old) == normalized_path_key(dest);
-    for key in ["shiori.exe", "uninstall shiori.exe"] {
-        let p = old.join(key);
-        if !plain(&p)?
-            || !known
-                .get(key)
-                .is_some_and(|sha| verify_file_sha256(&p, sha))
+    let uninstaller = old.join("uninstall shiori.exe");
+    if !plain(&uninstaller)? || !verify_file_sha256(&uninstaller, &known["uninstall shiori.exe"]) {
+        return Err("unsupported legacy version".into());
+    }
+    let exe = old.join("shiori.exe");
+    let new_exe = dest.join("shiori.exe");
+    // Only resume the exact same installer. Neither the existence of an exe
+    // nor its filename is enough to trust other files at the destination.
+    let resuming = plain(&new_exe)? && matches_payload(payload, "shiori.exe", &new_exe);
+    if plain(&exe)? {
+        check_available(&exe)?;
+        if !(same && resuming) && !verify_file_sha256(&exe, &known["shiori.exe"]) {
+            return Err("unsupported legacy version".into());
+        }
+    } else if !resuming {
+        return Err("missing legacy executable".into());
+    }
+    for (name, sha) in known {
+        let p = old.join(name);
+        if plain(&p)?
+            && p.is_file()
+            && super::updater::file_sha256(&p).ok_or("cannot read legacy file")? == *sha
         {
-            return Err(format!("unrecognized legacy file: {key}"));
+            check_available(&p)?;
         }
     }
     for name in payload_files(payload)? {
         let p = dest.join(&name);
-        if plain(&p)?
-            && !(same
-                && known
-                    .get(&name.to_ascii_lowercase())
-                    .is_some_and(|sha| verify_file_sha256(&p, sha)))
+        if !plain(&p)? {
+            continue;
+        }
+        if resuming && matches_payload(payload, &name, &p) {
+            check_available(&p)?;
+            continue;
+        }
+        if !same
+            || !known
+                .get(&name.to_ascii_lowercase())
+                .is_some_and(|sha| verify_file_sha256(&p, sha))
         {
             return Err(format!("destination already in use: {name}"));
         }
@@ -134,6 +224,9 @@ fn install_legacy(
             let path = dest.join(name);
             fs::create_dir_all(path.parent().unwrap()).map_err(err)?;
             if plain(&path)? {
+                if matches_payload(payload, name, &path) {
+                    continue;
+                }
                 let Some(hash) = known.get(&name.to_ascii_lowercase()) else {
                     return Err("collision".into());
                 };
@@ -154,10 +247,12 @@ fn install_legacy(
     };
     let mut apply = apply;
     if let Err(e) = apply() {
+        // Staging and destination are hard links to the same bytes. Check
+        // against the independent installer payload before rolling back.
         for path in placed.iter().rev() {
             if plain(path) == Ok(true)
                 && path.strip_prefix(dest).is_ok_and(|rel| {
-                    super::updater::file_sha256(&stage.join("new").join(rel))
+                    super::updater::file_sha256(&payload.join(rel))
                         .is_some_and(|sha| verify_file_sha256(path, &sha))
                 })
             {
@@ -181,32 +276,78 @@ fn install_legacy(
 fn cleanup_legacy(old: &Path, dest: &Path, payload: &Path) -> Result<()> {
     let same = normalized_path_key(old) == normalized_path_key(dest);
     let names = payload_files(payload)?;
-    let known = legacy_files();
+    let known = inventory(old)?;
     let uninstaller = old.join("Uninstall Shiori.exe");
     if !plain(&uninstaller)? || !verify_file_sha256(&uninstaller, &known["uninstall shiori.exe"]) {
         return Err("legacy uninstaller changed".into());
     }
-    let installed = dest.join("shiori.exe");
-    if !plain(&installed)?
-        || super::updater::file_sha256(&payload.join("shiori.exe"))
-            .is_none_or(|sha| !verify_file_sha256(&installed, &sha))
-    {
-        return Err("installation incomplete".into());
-    }
-    for (name, sha) in known {
-        if same && names.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
-            continue;
-        }
-        let path = old.join(name);
-        if plain(&path)? && verify_file_sha256(&path, &sha) {
-            fs::remove_file(path).map_err(err)?;
+    for name in &names {
+        let path = dest.join(name);
+        if !plain(&path)? || !matches_payload(payload, name, &path) {
+            return Err(format!("installation incomplete: {name}"));
         }
     }
-    #[cfg(windows)]
-    if !same {
-        super::startup::relocate_startup(&old.join("Shiori.exe"), &dest.join("shiori.exe"))?;
+    retire_legacy(
+        old,
+        &known,
+        |name| same && names.iter().any(|n| n.eq_ignore_ascii_case(name)),
+        || {
+            #[cfg(windows)]
+            if !same {
+                super::startup::relocate_startup(
+                    &old.join("Shiori.exe"),
+                    &dest.join("shiori.exe"),
+                )?;
+            }
+            Ok(())
+        },
+    )
+}
+
+// A late lock after preflight must not leave a half-deleted installation.
+fn retire_legacy(
+    old: &Path,
+    known: &BTreeMap<String, String>,
+    skip: impl Fn(&str) -> bool,
+    finish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let staging = tempfile::Builder::new()
+        .prefix(".shiori-old-")
+        .tempdir_in(old)
+        .map_err(err)?;
+    let mut saved = Vec::new();
+    let mut files: Vec<_> = known.iter().filter(|(name, _)| !skip(name)).collect();
+    files.sort_by_key(|(name, _)| name.as_str() == "uninstall shiori.exe");
+    let result = (|| {
+        for (name, sha) in files {
+            let path = old.join(name);
+            if !plain(&path)? || path.is_dir() {
+                continue;
+            }
+            if super::updater::file_sha256(&path).ok_or("cannot read legacy file")? != *sha {
+                continue;
+            }
+            let copy = staging.path().join(saved.len().to_string());
+            fs::rename(&path, &copy).map_err(err)?;
+            saved.push((copy.clone(), path));
+            if !verify_file_sha256(&copy, sha) {
+                return Err("changed file".into());
+            }
+        }
+        finish()
+    })();
+    if result.is_err() {
+        let mut failed = false;
+        for (copy, path) in saved.iter().rev() {
+            if fs::hard_link(copy, path).is_err() {
+                failed = true
+            }
+        }
+        if failed {
+            let _ = staging.keep();
+        }
     }
-    Ok(())
+    result
 }
 
 pub fn run() -> Result<()> {
@@ -223,7 +364,7 @@ pub fn run() -> Result<()> {
         let old = Path::new(&a[2]);
         let dest = Path::new(&a[3]);
         if a[1] == "prepare" {
-            return install_legacy(old, dest, &root.join("payload"), &legacy_files());
+            return install_legacy(old, dest, &root.join("payload"), &inventory(old)?);
         }
         if a[1] == "finish" {
             return cleanup_legacy(old, dest, &root.join("payload"));
@@ -236,6 +377,35 @@ pub fn run() -> Result<()> {
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+    #[test]
+    fn inventories_are_unique_and_limited_to_relative_files() {
+        let deltas: Deltas =
+            serde_json::from_str(include_str!("../../nsis/files-1.x.json")).unwrap();
+        assert_eq!(deltas.len(), 23);
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(legacy_files()["uninstall shiori.exe"].clone());
+        for (version, expected, delta) in &deltas {
+            let digest = delta["uninstall shiori.exe"].as_ref().unwrap();
+            assert!(seen.insert(digest.clone()));
+            let files = inventory_for_digest(digest).unwrap();
+            assert!(files.contains_key("shiori.exe"));
+            let full = serde_json::to_vec(&files).unwrap();
+            assert_eq!(
+                &format!("{:x}", Sha256::digest(full)),
+                expected,
+                "{version}"
+            );
+            for (name, sha) in files {
+                assert!(Path::new(&name)
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_))));
+                assert_eq!(sha.len(), 64);
+                assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()));
+            }
+        }
+        assert!(inventory_for_digest(&"0".repeat(64)).is_err());
+    }
+
     #[test]
     fn migrate_only_matching_files_and_refuse_collisions() {
         let tmp = tempfile::tempdir().unwrap();
@@ -253,7 +423,11 @@ mod tests {
             fs::write(old.join(name), b"old").unwrap();
             known.insert(name.into(), format!("{:x}", Sha256::digest(b"old")));
         }
-        for name in ["shiori.exe", "resources/extension/icon16.png"] {
+        for name in [
+            "shiori.exe",
+            "uninstall.exe",
+            "resources/extension/icon16.png",
+        ] {
             fs::write(payload.join(name), b"new").unwrap();
         }
         let custom = old.join("resources/extension/icon16.png");
@@ -267,5 +441,68 @@ mod tests {
         assert_eq!(fs::read(old.join("shiori.exe")).unwrap(), b"new");
         assert_eq!(fs::read(old.join("work.psd")).unwrap(), b"mine");
         assert_eq!(legacy_files().len(), 86);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn running_image_is_not_replaceable() {
+        // Exercise the real Windows image mapping, not just an open data handle.
+        let current = std::env::current_exe().unwrap();
+        assert!(probe_access(&current, true).is_err());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn locked_legacy_file_blocks_before_install_and_late_failure_is_retryable() {
+        use std::os::windows::fs::OpenOptionsExt;
+        for moved in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let old = tmp.path().join("old");
+            let dest = if moved {
+                tmp.path().join("dest")
+            } else {
+                old.clone()
+            };
+            let payload = tmp.path().join("payload");
+            for d in [&old, &dest, &payload] {
+                fs::create_dir_all(d.join("resources/extension")).unwrap();
+            }
+            let mut known = BTreeMap::new();
+            for name in ["a.pak", "ffmpeg.dll", "shiori.exe", "uninstall shiori.exe"] {
+                fs::write(old.join(name), b"old").unwrap();
+                known.insert(name.into(), format!("{:x}", Sha256::digest(b"old")));
+            }
+            for name in ["shiori.exe", "uninstall.exe", "ffmpeg.exe"] {
+                fs::write(payload.join(name), b"new").unwrap();
+            }
+            let lock = || {
+                fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(1)
+                    .open(old.join("ffmpeg.dll"))
+                    .unwrap()
+            };
+            let held = lock();
+            assert!(install_legacy(&old, &dest, &payload, &known).is_err());
+            assert_eq!(fs::read(old.join("shiori.exe")).unwrap(), b"old");
+            assert!(!dest.join("ffmpeg.exe").exists());
+            drop(held);
+            install_legacy(&old, &dest, &payload, &known).unwrap();
+            fs::copy(payload.join("uninstall.exe"), dest.join("uninstall.exe")).unwrap();
+            let retire = || retire_legacy(&old, &known, |n| !moved && n == "shiori.exe", || Ok(()));
+            let held = lock();
+            assert!(retire().is_err());
+            assert_eq!(fs::read(old.join("a.pak")).unwrap(), b"old");
+            assert!(old.join("uninstall shiori.exe").exists());
+            drop(held);
+            fs::write(dest.join("ffmpeg.exe"), b"changed").unwrap();
+            assert!(install_legacy(&old, &dest, &payload, &known).is_err());
+            assert_eq!(fs::read(dest.join("ffmpeg.exe")).unwrap(), b"changed");
+            fs::write(dest.join("ffmpeg.exe"), b"new").unwrap();
+            install_legacy(&old, &dest, &payload, &known).unwrap();
+            retire().unwrap();
+            assert_eq!(fs::read(dest.join("shiori.exe")).unwrap(), b"new");
+            assert!(!old.join("uninstall shiori.exe").exists());
+        }
     }
 }

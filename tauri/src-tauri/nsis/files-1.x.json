@@ -1,0 +1,442 @@
+[
+  [
+    "1.9.2",
+    "b8a143d4fb2961f2138743b779a2ac4a853913a832820d37601a8ea23c0d2328",
+    {
+      "resources/app.asar": "f3d640eb341f1969cdcb2b84980f57f80470880283bfd4d489d7b35bc7dbb399",
+      "resources/extension/manifest.json": "5eee5dd9626a4c6a8067b0f0f14cabac1073cb5b7e925ecd61c3a406e32e4c29",
+      "shiori.exe": "1a952c5214a162ec35cf0d8b15de399d474ca981c89abb851fac51e3b925dabe",
+      "uninstall shiori.exe": "771a183688da3f175dfd925a1622d250268f1920d628a90a5b7c92ff8ba850f7"
+    }
+  ],
+  [
+    "1.9.1",
+    "e6d5e8057331ea47f170afbf1c1e1357a287b0989426d50ad9fa0f7b070dfa29",
+    {
+      "resources/app.asar": "ccd8e49670f6b28d47a00df496f55454bb01c2d367e221fae04308cbff7c8a2a",
+      "resources/extension/manifest.json": "a38fec24d0365204c0a98f9365f89f1fe91ae181d342bcd01f7159f8b3f1f734",
+      "shiori.exe": "c5cd36637db368e44d73ee3487108d419c06746faca7785f66d42ad21bca0ee6",
+      "uninstall shiori.exe": "2508c5ab41d5c941166d7aebbb363a76bb7e0f0d2cac4025af187a38a4ab708e"
+    }
+  ],
+  [
+    "1.9.0",
+    "0bb0f83c88a749bd2a576ae379d45e1a5d25a56c90beed6c8dfba26136af17bd",
+    {
+      "resources/app.asar": "399c370bdb07f3836a85f3c6e3bc8af7972419becb79229c9ebc343abccf4ca1",
+      "resources/extension/manifest.json": "7f2f2b117a801249ddd8a82953885b13afa2a96fae701b9fb04f0a5d6b4e0255",
+      "shiori.exe": "10728a9dd0ade7616934c4814697e4e41e24dd68955270cfe13a4d2739a7f9d6",
+      "uninstall shiori.exe": "bb1bffc7ebacd9485a1b8314b3d3da621f4a1c40dbc01848996a64dc2e9e23a4"
+    }
+  ],
+  [
+    "1.8.0",
+    "be8497534f2152db31d8fa738fa0f5bb9b9af3970a9432cfc0a8ad8b4b5b3c8d",
+    {
+      "resources/app.asar": "45aa9cfa2b076ca38ee48538fec44038a2b6f56f3fb0251aea308a27045bef15",
+      "resources/extension/background.js": "825affe57a265507f1e9a4a7c83b63237b116741b4579bc6639f6004a61da9ad",
+      "resources/extension/content-frames.js": "f87da029c46b85d159e3ba30310afb6413fb8958ecf2c6908a3874ad4e181025",
+      "resources/extension/content-step.js": "4387488ba39ab886835b7c8c9f94efc408f34f554b509670526610e9782dc099",
+      "resources/extension/content.js": "ff174a32d20d81d20a5cae23ea2ad1d9f3af6489bddef2a0a0fade39af677ec9",
+      "resources/extension/manifest.json": "2f46a9a92b7dbda486456d5a2d267e24ae9bfe28326b8868152adcfc4605abfb",
+      "shiori.exe": "02c2601e1b328f2b6bde32caf60c22534a4822b09286d1d733fc061523179b69",
+      "uninstall shiori.exe": "08f7e3ba2060ea97f3d5045f42f353aff0f1245ed2e44b93a463d7c303688eb0"
+    }
+  ],
+  [
+    "1.7.0",
+    "f19ad8c70e4322c58049a15cf644b0651026f28dfe56b90f6fb286b0d15ad004",
+    {
+      "resources/app.asar": "c92609894bb9298a9ef578f0d79c0a0e1d3cbc93a0c1a932fc2de3d0e83459de",
+      "resources/extension/background.js": "17e1bee44644137d63f56c99e3a5398ac0c6001e685ae41078c9c8abe52daf04",
+      "resources/extension/content-capture.js": null,
+      "resources/extension/content-frames.js": null,
+      "resources/extension/content-notice.js": null,
+      "resources/extension/content-step.js": null,
+      "resources/extension/content-title.js": null,
+      "resources/extension/content.js": "33c108c60ba810e14b0aec892e3fb5860a27218fa4dae9d912874415fd93035f",
+      "resources/extension/key-guard.js": "c2343a9935d6d0719399f5aed2ebe50f10f6fd0bec3467e7336408403985019d",
+      "resources/extension/manifest.json": "ce18f7b3d136dd593a0c1f8cb8358b33e43d4f5c95638b341458ea4ed8a68458",
+      "shiori.exe": "22c8f71e72d57f78e1469107617fc32ee91e190587251db51de30f6ffce26eca",
+      "uninstall shiori.exe": "206039f1a0e2909c3ddb0027c62f441aee71cdc3efc9008587adf230141a149e"
+    }
+  ],
+  [
+    "1.6.3",
+    "4af110d7c91f5448609793ca568c771294749c6043d01b8031e72e54df94bcd1",
+    {
+      "dxcompiler.dll": "42661c340fbe0c08c9b3ace01756775c80e28f372993cc6ffdc779273ccb7ffb",
+      "ffmpeg.dll": "9f287f1ce0944b0c8477dda83b6eaa6764ea0cd778f719275e51ada47110c8f4",
+      "libegl.dll": "99fba8142975f4f3d27087f241dbf42baac94da038a1a479432b5b0a73363db9",
+      "libglesv2.dll": "b26958a9e2c4f94989dfcdd579ec59b79df8576569b5d5998558f3b82cb9bbbe",
+      "licenses.chromium.html": "e3c8a6093358521d4512d68945e16338755e687619196e63948d46c9267537b6",
+      "resources.pak": "5585dc0e39e6efe9ee79979c8d50938633bf72e329848ca79ca07998d4d8c949",
+      "resources/app.asar": "49e0291b8704ab3446a521933bfa83b4c0c1682681791ca412586b1bcafe2c23",
+      "resources/app.asar.unpacked/node_modules/onnxruntime-node/bin/napi-v6/win32/x64/directml.dll": "6bb833e700b220e4ef84e6702ef001a292b5604136655a164d2f5ea89f28c668",
+      "resources/app.asar.unpacked/node_modules/onnxruntime-node/bin/napi-v6/win32/x64/dxcompiler.dll": "fba915d2bb327122f79fe5e12cf098636538898dbc8ced7a5ee62d74423d9eb9",
+      "resources/app.asar.unpacked/node_modules/onnxruntime-node/bin/napi-v6/win32/x64/dxil.dll": "a880b98ffbf85ba9cf373c63a7df0822d2297dbaef793b439c09e323e9532cd6",
+      "resources/app.asar.unpacked/node_modules/onnxruntime-node/bin/napi-v6/win32/x64/onnxruntime.dll": "c444a0d4b08d4d0b0fa78300ae9c8ae9ff3f59276a81dd5a823eb8bc19d962d6",
+      "resources/app.asar.unpacked/node_modules/onnxruntime-node/bin/napi-v6/win32/x64/onnxruntime_binding.node": "3da59f246adc5666577f967c7bfbaba26a7ee273d7a86fcc3f03ad9be57a2bf0",
+      "resources/app.asar.unpacked/node_modules/onnxruntime-node/dist/backend.js": "2fb40405c5dad7aa88dcf1071ea4b8a0e49a3ad59def0a3f23b5dda8ff273d3e",
+      "resources/app.asar.unpacked/node_modules/onnxruntime-node/dist/version.js": "d219f4d86222a3be69524bcd5ba28ca3ed52386456e4ac14cc339eced5b0c2fc",
+      "resources/app.asar.unpacked/node_modules/onnxruntime-node/lib/backend.js": null,
+      "resources/app.asar.unpacked/node_modules/onnxruntime-node/lib/backend.ts": "ac430354766cee945f611d29efab7473f6c0ac8d20d46c0c09651a40b796cfbe",
+      "resources/app.asar.unpacked/node_modules/onnxruntime-node/lib/binding.js": null,
+      "resources/app.asar.unpacked/node_modules/onnxruntime-node/lib/binding.ts": "c8d33944a84a7b3ffc52cc1d94be455e1c1495ae947da69f0addc25f0c1be14e",
+      "resources/app.asar.unpacked/node_modules/onnxruntime-node/lib/version.ts": "f2248549af163b6822afcdd8937914ce5cf76d9e8dac973b9b47326c5fe1d633",
+      "resources/app.asar.unpacked/node_modules/onnxruntime-node/package.json": "979e409711f82b94c8d695c93bffecb33954db3dde14c527884f8d6cfc363fd9",
+      "resources/app.asar.unpacked/node_modules/onnxruntime-node/script/build.js": "72b38dfb3da5a091db3ac33cdfa67cb9872d7fcf293fb10cae6c287d5727341a",
+      "resources/app.asar.unpacked/node_modules/onnxruntime-node/script/install-metadata-versions.js": "aead7dd360b3558abf6be339ead60e2d7d6de07269f1c5894dd90d4c44fc3625",
+      "resources/app.asar.unpacked/node_modules/onnxruntime-node/script/prepack.js": "ffe3017a9df3bf21f45d70e7610aae7b9423b2b86889acff6afbee50d5c07295",
+      "resources/extension/background.js": "d49be41030d3b6f1ed94c4ea5f45d4b0e023939d077a1a6b5668ba52972f91a0",
+      "resources/extension/content.js": "d4c575fb2665a0513c841202311cbf6f13053cfabe98a1a85d1e83896e350a6c",
+      "resources/extension/manifest.json": "1d51b844d96ccf3b3c69d454deefdf5e79a013540745f5770f2d76b7e3de0b27",
+      "resources/license.txt": "e6916616ef57f9048f208771173a66ad7e23c31e0143a1458fb8bc01a8b08e1d",
+      "resources/third-party-licenses.txt": "932bc085cad25dea9a1f671c8f2bc1c1afc158442ea6e914e692a639b36be304",
+      "shiori.exe": "3dc1d3b76a0f9b8722c43d8214b2db599fb8b11ef6508864458b70d265ae26c8",
+      "snapshot_blob.bin": "1320c8871e2cb7ec86461c41a9a91aa55eaed73e6e4c7c30c7825147e465128f",
+      "uninstall shiori.exe": "347bb22a63b67ce7319c36c79af901f27a553af37755078b9c90fb08d0c5d3c3",
+      "v8_context_snapshot.bin": "8dabdf8d4de742014304df4c67f63dff3efd3470895fc6af1db6ce782c13240e",
+      "vk_swiftshader.dll": "c1a23152c6f6ba2acfdf18d1abb9ac9d4ed386db7324a4adf7d78ee532e11de0",
+      "vulkan-1.dll": "3adef87fbec27706c1da5eed0393a607f60bf7ca949a47b848ab3e2f4c26440a"
+    }
+  ],
+  [
+    "1.6.2",
+    "8830cf06db641e529b9e839f650c2f010af69d887ca1157a9a32a15e96c00acd",
+    {
+      "resources/app.asar": "74d9d5f0359015950abd3bb7c1e90dd3cf75047eccc0e58dccdb4dc74565f92e",
+      "resources/extension/content.js": "4200fcbb2e6ec734d95505e60d7fc38ddfc9fd6073d6802715bdd3fc0769b847",
+      "resources/extension/manifest.json": "ec2bd7953571cff9e57e8294ac38b0c9d7facb524678ced99c17c5bbaf541eda",
+      "shiori.exe": "e1ab0ac16007adeac69ec59873d714778435dc01e2d051d856fe30f4f57ed987",
+      "uninstall shiori.exe": "9bbbd745b18ade9b08521b7ce131a6290d1142ee4ff730183888de26fe0082b2"
+    }
+  ],
+  [
+    "1.6.1",
+    "804102da157395e238825d70fd73cf768d8e002f1aea2d89f4d76244c0cb4966",
+    {
+      "resources/app.asar": "9bdc8593c9cdce9818c423de0de19a0b8c24dac53b0464e69b67bfad05b6f7cc",
+      "resources/extension/background.js": "d0db3ebe956ade2545365e3f379473c2c048b824e9cbadf8f7cfbbb4870ef395",
+      "resources/extension/content.js": "25aa7b96ebf60259030988913a8f43f003896dcdf31c4d67d36881c79cf77772",
+      "resources/extension/manifest.json": "03bf51b7eb933b5eefc7469606800e0d1a5cf1ba26d74461c526cad5df597bea",
+      "shiori.exe": "3cb69c386fe14d33f81be18752a3dd4db76e19f9e7fe93fa0ea1dcf922114496",
+      "uninstall shiori.exe": "997d421298455579edc5ccbe35f41b362e14f7a705f8d405e75958d488dcc3ea"
+    }
+  ],
+  [
+    "1.6.0",
+    "12966f11b8dcfcc998aa33b5df483fd8aa1154067998ae0adf56f93422a8091c",
+    {
+      "resources/app.asar": "c7c9d11c8f7a4c28eed6d11f6a8f40a30f6999adb8758402f4f8202175d7d5cd",
+      "resources/extension/manifest.json": "eb609fc9e1608b23129405c9c8e65d7ed1077115af67c600419da92e0eecb6bc",
+      "shiori.exe": "23db08cc298554bea321e9fb81ffc2199748427686dbbfe98a0e22a6adc9ee48",
+      "uninstall shiori.exe": "c2c1e13c5a218cc05b06a0bd4789ed5894fae14345b2c301b14fffc2c6c01745"
+    }
+  ],
+  [
+    "1.5.1",
+    "21b7b9f7c07281065f6f88cb4f65f4d5a0dfb774fcf742e088723a297c65cc26",
+    {
+      "resources/app.asar": "499106533dd14acaf9d92cd76bfa32100614b4e369b11be5afcaa557eea98c2e",
+      "resources/extension/background.js": "8904811f49f48e2f0f025fe4d48d4d16e18f5abecbbe63c8c31fc2a5df73e9dc",
+      "resources/extension/content.js": "a576de495bcabbb6e3c251b4aa163600819df7f2acce5e74b11a1116ee5c21cb",
+      "resources/extension/manifest.json": "27023f3b20bce74f77603b0d0a70761b949464a8a04cc361e1c58cee03045ed0",
+      "shiori.exe": "1525d56df5ab4a1ca2d97d7f7578916f3dffeee0cb736d528892cad5b488a9f0",
+      "uninstall shiori.exe": "689b87beb9994d76be4314b72df01fc36007fbab84d832145941e3d49784e217"
+    }
+  ],
+  [
+    "1.5.0",
+    "9622b417448ac2e77416ae0895df66eea5760edb232893e404afe1348bbd3575",
+    {
+      "resources/app.asar": "86bcaa6c7671d29d94e78fc3452fa717d1e4be563e5880f813a6a2aef340d6dc",
+      "resources/app.asar.unpacked/node_modules/@koromix/koffi-win32-x64/index.js": null,
+      "resources/app.asar.unpacked/node_modules/@koromix/koffi-win32-x64/package.json": null,
+      "resources/app.asar.unpacked/node_modules/@koromix/koffi-win32-x64/win32_x64/koffi.lib": null,
+      "resources/app.asar.unpacked/node_modules/@koromix/koffi-win32-x64/win32_x64/koffi.node": null,
+      "resources/extension/background.js": "9730de3286c910b2815e98b78900d73aa2584ea69f59cb683a1de64c3040be16",
+      "resources/extension/content.js": "a0055c64c3c7162d920fc49a32c1f5b32929ead857412d3ca73ea4118c2bc78a",
+      "resources/extension/manifest.json": "bfa8a5ee06827379ae62aaf7a42bf41f6c42f9334a1dc03b5b3ca1a0511f0f18",
+      "resources/third-party-licenses.txt": "13955e89c9a7fd274c18f9e8e65d8c5aa1a8adddcb7e14f0919c66d2e0fccd52",
+      "shiori.exe": "428c074d881904c3b181a6af39349d6eaa093b05893b4309e8fc32f980f4b3d2",
+      "uninstall shiori.exe": "dd407cd78fc7d715f26ddea73b89634004528808a63ecdd3a554a2fd76af2287"
+    }
+  ],
+  [
+    "1.4.0",
+    "df08fb84851fb69d56c1b963d74972cf058e3f2537840620688cce55587a183e",
+    {
+      "resources/app.asar": "c31b096848814b096527782732a169e0b7fbae765f3d31da6399082d07bff1ed",
+      "resources/extension/background.js": "00b0120d7c8b015277329e74733cd64e7ac5bcc7c73096d02e5c2dfc160b16b4",
+      "resources/extension/content.js": "fd24e6266bd3b10b2cd9d0820d40685f39f5e324be5edb7ddd68fc8edc4d1ca9",
+      "resources/extension/manifest.json": "6b877fa4c02ce20f639d3681c97a10bb3e956c10748fb0b239268df23d608a41",
+      "shiori.exe": "e75361e27d832bde673716e619c9ffb37cc5e4cfbb5b09bcdde43edbd8982ccd",
+      "uninstall shiori.exe": "e463f1b98c73ed98a76cbcdf64f44b522d609f8316bc2db007c2322bf05bb2ad"
+    }
+  ],
+  [
+    "1.3.1",
+    "800b2191a637f3a2b24c4bf70461be9cddd734d2a241b0030d2da1b4c3ed71c2",
+    {
+      "resources/app.asar": "d2c917fe2504c9692b3dc2682e1daaf998d36f3559dbe1bcfeb08f40de27b583",
+      "resources/extension/content.js": "d02efeccef2fb7d882afb73f2eb8c3cba3119ef0825d0db3e8ef7e9f4c00fca7",
+      "resources/extension/manifest.json": "2ea21c84b8ee258b023bfdf2ae2fd1dfd6576dacdb32bb1c9874162bdd72229d",
+      "resources/notice.md": "723c3ee938f293fd7056265767c149e9f722fd1bfa6263a6ea144baa0f3f1797",
+      "shiori.exe": "c692532d86bb8928899e5f3eea5023fa15d9f766adcfec2714a60fdd95e68aa6",
+      "uninstall shiori.exe": "ba2961acc31df75029a395e610eb210cbb3d7fd1c589c19e3e07f6dec9e17cf3"
+    }
+  ],
+  [
+    "1.3.0",
+    "62e489e2d0a29144b917b402b2c89404e1d8b7f48d64c48ecb96f01d8bc03cfa",
+    {
+      "resources/app.asar": "984aaa1994e27bbd9ed0eadba0aa403282d98b60522b52fd69a19a823e0dfad5",
+      "resources/extension/manifest.json": "1a22e38dc715ee652721a71c06f7e79d50a7756ef1ca6e6d0223f47a1f0ba003",
+      "shiori.exe": "d91a31b818a851eba9bf0b3d2efedfbda6bfe83f6988062e9df7bb58017aa425",
+      "uninstall shiori.exe": "440d8a515378a3e7c3ab39b53cd2f794b9c20fb614eeef439754e4cb78379d42"
+    }
+  ],
+  [
+    "1.2.0",
+    "6f8c17a40a33d54a37d3194b51d85be2000280db3790e76905e6cb1fe4bb1dbd",
+    {
+      "resources/app.asar": "099c6769bdfc224e0f3b6b8eaeea18426756b1e1ef715b4fa8b725237cb99a74",
+      "resources/extension/background.js": "acca1ed5badff01e9ebe63c773a38f0f829a8abdf0a65a229fb23ce7549e5cfe",
+      "resources/extension/content.js": "498e2fa9c188b9226c89a68eb8aeee95a8e5b065f77d6cab11caca8f97d1f2b5",
+      "resources/extension/manifest.json": "0ed5ff38fab1ae1a412a164435da48abb5e70749a573cd89c226dc8ffc986e43",
+      "shiori.exe": "bf561395de3862eb7d458b06f465503e05dfbfa02f4c4cae2c3f6b5f14c879df",
+      "uninstall shiori.exe": "2a09d0623b5c3be0def9d8991ff5b6ea2ae714fc9404fe56e8dd1123e8309120"
+    }
+  ],
+  [
+    "1.1.3",
+    "ac8a4fb53e779f54f36c5b0b8ad9d4c9d45ba74808b3889990d989fe418f61cb",
+    {
+      "resources/app.asar": "f5fdb920e5757aaad1e56e74b7182752598f2eec1302d791c631de4ef7c763ad",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/better_sqlite3.vcxproj": "813c993bf5cccf9ac6f395423c751c22f0676fd710063672f4f9d34d82693f8f",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/better_sqlite3.vcxproj.filters": "2ae75943a0b5c3b9831f04ab95e30babbbe60ca8e7ca08a0a06e366177780e65",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/deps/locate_sqlite3.vcxproj": "b2fef77bccbbe59b1dd7f9d92e280b5fd3616aaa3d5b17ca0472efbf7e93f8b5",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/deps/locate_sqlite3.vcxproj.filters": "340aa76029e66a8093515f9797eaf534b6d11e9015aa5c50217e25b96fb93c67",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/deps/release/obj/locate_sqlite3/locate_sqlite3.recipe": "093bbcdcf8cd808c830f2702cc1bbf25b4af9c219085048fc8b78fec39352c49",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/deps/release/obj/locate_sqlite3/locate_sqlite3.tlog/cl.items.tlog": "9bbb17f9991b7ba4000dcb83aca6bacb55316482ae2d7fe46f396ce619011685",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/deps/release/obj/locate_sqlite3/locate_sqlite3.tlog/custombuild.command.1.tlog": "54ea3d444f477e875fec524737932b35cfc1336652adbee7cdf26abdce49f4d0",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/deps/release/obj/locate_sqlite3/locate_sqlite3.tlog/custombuild.read.1.tlog": "9549f63e4bd8cbbff3d08d1b9bb811cfa875b806617157983bb7a8a9f630a8b2",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/deps/release/obj/locate_sqlite3/locate_sqlite3.tlog/custombuild.write.1.tlog": "6ac5e8b6a7c1120f4f0cba967c19934f0657d6ac8dea16faf5ccf1f4f67d9058",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/deps/release/obj/locate_sqlite3/locate_sqlite3.tlog/locate_sqlite3.lastbuildstate": "2c4e2ff351889feb8a9daffc9d592be7bd26b2db3bdeb1e9d2fdf18097b84823",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/deps/release/obj/sqlite3/sqlite3.lib.recipe": "093bbcdcf8cd808c830f2702cc1bbf25b4af9c219085048fc8b78fec39352c49",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/deps/release/obj/sqlite3/sqlite3.tlog/cl.command.1.tlog": "a5a0442c720f35fb3c93c1a577ef9e757c73b4a992c695772069447a8e01eb2a",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/deps/release/obj/sqlite3/sqlite3.tlog/cl.items.tlog": "6b55aa30762d26cd214025bf2800f77e1593bb586c3a047cfb3707b01ecb4d2c",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/deps/release/obj/sqlite3/sqlite3.tlog/cl.read.1.tlog": "d6d9d350a90d5a368186a55519a935038f21cdab00b9ae4420a3f1bb5071b6de",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/deps/release/obj/sqlite3/sqlite3.tlog/cl.write.1.tlog": "a6496fcc3b3cabd0f728e516ab72150bbba6e981bc0a9dac984cd2aebb18bee0",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/deps/release/obj/sqlite3/sqlite3.tlog/lib-link.read.1.tlog": "ffe4702f8e18943bf0b3808334bdcb4ff5d6f5b342c030c57b4591dac2926c94",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/deps/release/obj/sqlite3/sqlite3.tlog/lib-link.write.1.tlog": "b02f4eaf8e62a4326ea342af48352b74004ddcd190e4386baeb79a1c118cb934",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/deps/release/obj/sqlite3/sqlite3.tlog/lib.command.1.tlog": "96fa65325c41b3fb5336164b5f6bc7e21ca6349fb183d6eacb1ffa3c5a463041",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/deps/release/obj/sqlite3/sqlite3.tlog/sqlite3.lastbuildstate": "2c4e2ff351889feb8a9daffc9d592be7bd26b2db3bdeb1e9d2fdf18097b84823",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/deps/sqlite3.vcxproj": "ec7c89e7ffe89f1593006ce3b526db94f8e645e8a2406b81c94bd3d314517357",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/deps/sqlite3.vcxproj.filters": "401d945b1a3c177380d7ba1cd6e2e51d2f8cc8459c758e7f55f599d8502034f0",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/better_sqlite3.exp": "691f71b94d6558ce881f77e05d3adf1b0e235e52cbcf4e6a5e494fd8784e7382",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/better_sqlite3.iobj": "650eff9e87f0c1df365d009f4713677986d3693e776120400dfb685c62319fd7",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/better_sqlite3.ipdb": "4b422a36222e1ed08f77e5cf98cc41f422257cd501ea0c75d821b85b20832c12",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/better_sqlite3.lib": "4db23632d5378f93b7b06cbbff7aa6ca9c71fb7e6276d1504fe5067032fc0d61",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/obj/better_sqlite3/better_sqlite3.node.recipe": "1b32d7eeab5a278d0d2bf3be2b20fd39d953eeb1b3086cebba74539e4510b148",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/obj/better_sqlite3/better_sqlite3.tlog/better_sqlite3.lastbuildstate": "2c4e2ff351889feb8a9daffc9d592be7bd26b2db3bdeb1e9d2fdf18097b84823",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/obj/better_sqlite3/better_sqlite3.tlog/cl.command.1.tlog": "769c57ba30c1ebc47fe0c1117b683a210588d1a511035024084da492ccd549a2",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/obj/better_sqlite3/better_sqlite3.tlog/cl.items.tlog": "f6f9094e1135bc91584268d528a37ac707cb2d708537a0b0d413dbeae1eb8cfd",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/obj/better_sqlite3/better_sqlite3.tlog/cl.read.1.tlog": "aa7d8b72e765376c68b8ba3b237029f94451bace335c94cc7e9ada0cb88e94b1",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/obj/better_sqlite3/better_sqlite3.tlog/cl.write.1.tlog": "050a218704169680de09c4205230e8587fac5013059ea26d95c91476e042b7dd",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/obj/better_sqlite3/better_sqlite3.tlog/link.command.1.tlog": "c115b66c646b463445bfe8ae146bfa921091bb8535aa2e083998a816e2c343d0",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/obj/better_sqlite3/better_sqlite3.tlog/link.read.1.tlog": "441e57b94de223a1b5d65a3ab7c52bb44d942df9aba608af0d66fe781a01de3f",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/obj/better_sqlite3/better_sqlite3.tlog/link.secondary.1.tlog": "25ccf0068c662ac487163c7f588fdba08efca7bfce8a32dd3c132302736396e9",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/obj/better_sqlite3/better_sqlite3.tlog/link.write.1.tlog": "237f10c5682c8964b7def9f4b15c2df205b4767e93cc267b661c10034e14d753",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/obj/global_intermediate/sqlite3/sqlite3.c": "60d2f39a3726cd6b9021da6f4e868608d66fbb6528a9f513dc8ffcc640493422",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/obj/global_intermediate/sqlite3/sqlite3.h": "9e69a1353a4288450b0d5239ede11fc7f1f4c8e5eb07491fc8317eacb5b7de7e",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/obj/global_intermediate/sqlite3/sqlite3ext.h": "ac9645e5c9ff0cf176efdd6e75cb5e98f46295d38e02db5c4d208826a39ab4be",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/obj/test_extension/test_extension.node.recipe": "093f7cb52843e2d1d9acd947ce003aa05b4eb9dfe24834e9dddc58d63ac88da1",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/obj/test_extension/test_extension.tlog/cl.command.1.tlog": "beefdfd7a9288455ea73293c6bc47ac9bdc539c39480fa627c37499c04afd899",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/obj/test_extension/test_extension.tlog/cl.items.tlog": "d245a4ef26208c4f444224cdb5968c4d68603edf8081e5b4d6817349a6bf026e",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/obj/test_extension/test_extension.tlog/cl.read.1.tlog": "4c08d4a075e7556b1024780bb031a00adcaa5ae08b5a8d972c8fd5b41eb07587",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/obj/test_extension/test_extension.tlog/cl.write.1.tlog": "b7e8e6f2276b77d4ea592f7b1456d694bb5c093793731d2bb34f00d5414cc9fd",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/obj/test_extension/test_extension.tlog/link.command.1.tlog": "4ef0b298e692c7a5648944af61d41ceea3174037af16b8c94d5fa11c3bb98ace",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/obj/test_extension/test_extension.tlog/link.read.1.tlog": "d31cd2ee108f2733911f9facdb3e8fe1deae441b6cd61df7b33349121c757b97",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/obj/test_extension/test_extension.tlog/link.secondary.1.tlog": "e11692afc45b01857a87e472738a1768a182abf5a8ff7844a66638c9aa6cd803",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/obj/test_extension/test_extension.tlog/link.write.1.tlog": "2e3498e043a0d36e39e44167fa806f38704613905697303341b54238a54bedb9",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/obj/test_extension/test_extension.tlog/test_extension.lastbuildstate": "2c4e2ff351889feb8a9daffc9d592be7bd26b2db3bdeb1e9d2fdf18097b84823",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/sqlite3.lib": "a6b0ed56cca9a7991f7bbfbac505795e9c6d211ce251566638f3b021497915a2",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/test_extension.exp": "1322c5a3d72e149699c21d7a4ea049891f52d7729024d69c80e7fc0b8827d0fd",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/test_extension.iobj": "07fd42a7a6318670ef169fcf174942fb23774c073610cdaabb535e69da3210c5",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/test_extension.ipdb": "7a33f7aac221709c7d1a9105cef0b320d1d0ddb3c3ea8d6dd0591ff6fb85b122",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/test_extension.lib": "3207538971e3012fd2862fc4871ef543d283e09eb6436828f7c766834eb7ca49",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/test_extension.node": "9704e5073e8cae290a5ccbacb2362287074fc39219512f9b2c75066c29e7568b",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/test_extension.vcxproj": "7c30c881f05f37a0d6d2953da118846bf81d4a21b15077e94156a5dca1053afa",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/test_extension.vcxproj.filters": "c44348595a2977ce055905271bf63647ac66ed19264836e1b2f007dd2a968819",
+      "resources/extension/.amo-upload-uuid": "cf88cfb00d06b362a6ca62a8257cc22c3455a35bd651120a3a8c794dd7bc0719",
+      "resources/extension/background.js": "1af750b0a72bcce5cc135012ef22edff7895e0eb82664731321da6c7eea141d2",
+      "resources/extension/content.js": "c43442e3404bdb48f536c997c169d384aa5dfbfe2a6e5e5c0dff9615e607046d",
+      "resources/extension/icon128.png": "d0ab55f60fc2bb04784429ff8a128286b1853e362432dd4f0b75d524a8d14ca4",
+      "resources/extension/icon16.png": "82756d4f974e4d760a9984b84647af96076f9b7999b44d5740fc1effb089e47e",
+      "resources/extension/icon32.png": "4148ba3ebb9d90c74ab4c2843e6652d3ae4e4f903707e815dd39ab026b6d14dd",
+      "resources/extension/icon48.png": "c496569c86aa0b236fbd7e5453ea18f248081b5e692404d4867cb30d31611f0c",
+      "resources/extension/key-guard.js": null,
+      "resources/extension/manifest.json": "df0af22fbba0dd49a9440919d84428c064b1766b44d2b3f98e747ca012c71e15",
+      "resources/ffmpeg-license.txt": null,
+      "resources/ffmpeg.exe": null,
+      "resources/license.txt": "b884475d680bfc2d682700bcc469c1cfae68408caf22c04f05950dfab0820ab3",
+      "resources/notice.md": "b76917675dcdd4ecb2d2a5931312a1ff63ec925b72c2c5473d69be52d23ec1f0",
+      "resources/third-party-licenses.txt": null,
+      "shiori.exe": "87853f73bb74fac6634140f7d0270b949fe0451b8a5ded212ee4cbb42d5c2a8c",
+      "uninstall shiori.exe": "b59c4f9424c92db6e5609886cea54413d740f482782c0918861dacc9696967ec"
+    }
+  ],
+  [
+    "1.1.2",
+    "8a2492eed5464c893f587e06b67c6b6d3109bee3b74a8e3ddf5aa2c941b3b8dc",
+    {
+      "resources/app.asar": "fccb39c1a27890fdf21eafb0bac6455b7210054301d77576363d70dd928c0bef",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/better_sqlite3.iobj": "267720fa459935f01ed1946bb65338ed7bee6d4b7981805562a201ecc8c5f4d8",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/better_sqlite3.ipdb": "3626c909b3c4e61a9d7ead78f28b79c9690466336de8e30537de0c6777525da0",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/sqlite3.lib": "32cedd819d08c3ccbcb9505d262f15751568fb732674900d703b5893f61adab2",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/test_extension.iobj": "30ee7f63faa89f46c11b157b5588085378c324338b0b2e4bf3da476a7dd7e150",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/test_extension.ipdb": "76b79f59f3ce5b5664453791c666f9eb43d83f18dbe72a7f3c7c318ca0a1f56a",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/test_extension.node": "3c375c8d1724351fcc3fb7768c8daaff0361f5ad4daf56e2b29219fded79a2c1",
+      "shiori.exe": "73470db63aefb9b085677e4ef01278f476e7e2a892ef9c4058c812511aa68270",
+      "uninstall shiori.exe": "76c090f77af548d13c47b66c410159c60f23cb9792f6b174c3aedf00f25af9f1"
+    }
+  ],
+  [
+    "1.1.1",
+    "e9acb6d9f85e48d9d060fb28f4c8b4beed49314dddbbedbc618b1df608eacb49",
+    {
+      "resources/app.asar": "f427bb17775fb209dfe05782f308a07d72a5659fe41723739c64bb8748c1f125",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/better_sqlite3.iobj": "4117c871fafd284f56859102c435cc4708880b05a8e07d0147ef617e0d6662f6",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/better_sqlite3.ipdb": "decbaf096d62914603399edd03f8c23159a38e443ea6ecb7d99cc554013f781b",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/sqlite3.lib": "52001a6c8ec99c0f7f72cd5aa2f1dbc50a000d6320aaef985a0ea90e800afe9e",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/test_extension.iobj": "8dcb62dbdbe213ec87302833a600ddc2a8037ac6696f8f2967627f9994103698",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/test_extension.ipdb": "12cea8d76abde18ee551aeaea68791a59a0d35fd4788b2cd6079d82ba9cbf21e",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/test_extension.node": "bfc9ecf8cbbc0934f2e735d67609780e3186a4d4b960eed53f0b23cf3b6348ff",
+      "resources/extension/background.js": "28f811db58cfa9b7ccff18982f6a5d5f8bbdf25640f7a71afc1ca466173a46c7",
+      "resources/extension/content.js": "20eadad6d5d11e986da483b61f71ebc2575d5ea32456d5f96a7a79beac4605cf",
+      "resources/extension/manifest.json": "644453f794e84ea7f21c2ddd0c291d1fa5c228f0125dce1888de722024e2b94e",
+      "shiori.exe": "f60f2fc22724430cdd070a78cfbe6af6defc71ac85e3a3ea55e269312bac9003",
+      "uninstall shiori.exe": "b733afec49fc9bde1334880253edff1d9a8488a89930880f481e5833e9b9f680"
+    }
+  ],
+  [
+    "1.1.0",
+    "02d8b57573c16493d93e636f1a4f7e235852787fe1a84a802bb23dff9cb76ebf",
+    {
+      "resources/app.asar": "8eaa0a55ae6ea075169abec7204d730ba735ec3d4e770441d024be70024b3833",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/better_sqlite3.iobj": "0759713ff4c5f2e7138412b6e5d319550cbbc6bc684283eee0a5cf7b919cba7b",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/better_sqlite3.ipdb": "56da9eb88259a227e4c6cf6dffafad4b893a5b21e5c418d9a8ea8b46831f2ecb",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/sqlite3.lib": "59e16e6fddecb1d72129e279daf3d9e29e07d40e551b87b94998898578c2bca7",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/test_extension.iobj": "fc38f66bf2f5f82faf5243bff0fb9529f667529cf428d974ea88cc6d98b4ef1a",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/test_extension.ipdb": "d4362120c50f18eb9e2751788d6b641ea82ba64c4ea913375468ad37f5e5238f",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/test_extension.node": "e649d5a90468194a9cbd9b2cf6c5af49236854ae5dad75d453e8c24eae6c02b1",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/deps/common.gypi": "e71a565cd7733e05efc3a2792b54e260126f03f490325aa2a201202acbbdb315",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/deps/copy.js": "05a2bd41dbd96e33e2fc6cf4bcbc722b4bc8c529813b882f92113d7dbbbece67",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/deps/defines.gypi": "029426d3d6528d56ea75682a67a49e48747ccb7439faa75107601d4e2cafabc3",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/deps/download.sh": "cc2c1539a4c906bd0ec38104264f9bc1d45120e79de8cc595c29a2319d5c4628",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/deps/patches/1208.patch": "5d1f22d69fee3551b70a7b7b9b14be43fcfd04dbc8683233667abfa75905011a",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/deps/sqlite3.gyp": "a009b8f80cf0a944eacaf71a84e590504f353fbd8f8b341138d0c3094e372d18",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/deps/sqlite3/sqlite3.c": "60d2f39a3726cd6b9021da6f4e868608d66fbb6528a9f513dc8ffcc640493422",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/deps/sqlite3/sqlite3.h": "9e69a1353a4288450b0d5239ede11fc7f1f4c8e5eb07491fc8317eacb5b7de7e",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/deps/sqlite3/sqlite3ext.h": "ac9645e5c9ff0cf176efdd6e75cb5e98f46295d38e02db5c4d208826a39ab4be",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/deps/test_extension.c": "948af88dbf356835f5496c1a3d047fdbcc58f3717aa9bc94d0943d7de2b7cf5b",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/src/addon.cpp": "20f19f480ce060900521cf9510922e5ca1c8e76936f07ac2916f316e549a0190",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/src/better_sqlite3.cpp": "01b2333517538a24919cc0b916c5a436561d7f712bac7befb6850e9f4b042dc5",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/src/objects/backup.cpp": "16a67102c49c9312eb1deecd08c27064325840df51d6957fe134b871f5d8798c",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/src/objects/backup.hpp": "02d57e03a1a03b3f8bb2fc503fc1704d4143b76d939fe37230fbb3b44177c44a",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/src/objects/database.cpp": "081c514fb0a472a0e0962f0619149c187b6cf424e09baa7f39cc5246c17f75aa",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/src/objects/database.hpp": "f47ab5d6bb775cadd0b2b73c4fcb6faf5cb2ae783a049ff4691fafc5d29a0bca",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/src/objects/statement-iterator.cpp": "6ac791fbb786fc498450e843f2a043eddeb03093eb6b31012a04ae7b84a8d7ab",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/src/objects/statement-iterator.hpp": "c064f10ad6bca99154d4f5325e187978d4c6d6cc6fedaa047a4d2f3b4b4f9655",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/src/objects/statement.cpp": "4875a4d1942b89b1dc715b50f3f01e0899530a0772d0fef6f26c358d7e3d12a3",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/src/objects/statement.hpp": "3dca186418c62d81f4b9170904fdc02e624c3d76a0c0c61e6aa95486799808e9",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/src/util/bind-map.cpp": "7026e107a7f662b6460fbd05e91d9594f5114ffa69de7a8ddb082911f6e90876",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/src/util/binder.cpp": "64e2ebe910f2efc1d7a847672565745da2c4f5656d951033d99567e7593409d8",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/src/util/constants.cpp": "bbf4a3f983631f01f723627ee0e897f92b12cd6ca3e8b8b965318931bba0f2b4",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/src/util/custom-aggregate.cpp": "742d03187a7b8483c9f42bb7b77ed29d0f6877450584fba2662164d2b8dd11b6",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/src/util/custom-function.cpp": "6a1f826df2cc2c402d8a3dd747a57dbcedb52fe9220a2bbda6a5e01f038b13d1",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/src/util/custom-table.cpp": "7549b38f24b7e69e78d407534a5cde8814a8a08628a421b122644a43940e0aaf",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/src/util/data-converter.cpp": "3cb73d0911e92893abf840752e9cfd6baded604d49b39ec4000599eec7c8c594",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/src/util/data.cpp": "74de42f9a0fa68277d8ea9cbaf8ee5f455bbd99cc41297696546c0ec8408c882",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/src/util/helpers.cpp": "7b763d2caa40f70bf6726c0f70ea50c1db69c7fa453b3bc2ec19577e99800984",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/src/util/macros.cpp": "09d5605bb65c8d43c0e235f878cbbffc98d79b1e35ee05b7c33766ce114a13a4",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/src/util/query-macros.cpp": "0dcf68c3ff527398ebe0a6b874b38aa23b3fb87f285b9701636c3b19282dde8c",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/src/util/row-builder.cpp": "d5b352ac4959a07db22a825019286e085910310d6363c61fbdf037e3f32d56fc",
+      "resources/app.asar.unpacked/node_modules/onnxruntime-node/dist/backend.js.map": "ed21a5312efe55340666b32abad08e7e71e518d8abefa4eb08479f976aca03d0",
+      "resources/app.asar.unpacked/node_modules/onnxruntime-node/dist/binding.js.map": "6bfc05b1a2beb51f28106dc9b64121e647834ff8ab524e57336ff7dac1455f5d",
+      "resources/app.asar.unpacked/node_modules/onnxruntime-node/dist/index.js.map": "73f55f1aa74f8179fa8891e532eb543b556726c3c90a4c2a3abb0b50af9919f0",
+      "resources/app.asar.unpacked/node_modules/onnxruntime-node/dist/version.js.map": "dc33a306cd858dd8d4b11566d33c13db607eaa2587ed6f7c06809513f3dab50e",
+      "resources/extension/.amo-upload-uuid": null,
+      "resources/extension/background.js": "b0636b234403b07f8ef4535374db1aef9659898f9b1db241861c95e033eb44ed",
+      "resources/extension/content.js": "8b6f55e4a7c6525f563c6248d590a25f4d296a67bd9e0d40695454c31ff74f5d",
+      "resources/extension/manifest.json": "e420d38d5e0b46eb28575364a3046e0baecc36ab4f87302f8562864ec75aaae1",
+      "resources/notice.md": "1f39f2ba6fcab4ee878f8501832053838b11c6f04d15211b9bf0eeb7a5bce6bb",
+      "shiori.exe": "134a1852ab8712da07e1601272efb69c0d73f33ac977cec6afce1ddc9f20f99f",
+      "uninstall shiori.exe": "31d4d872a09e81f07e6363d702eb180138ffc811fbff5681fb24c019dee2548e"
+    }
+  ],
+  [
+    "1.0.3",
+    "a63ff7c30dac359d940437bd4ee9cbb1935dfc9df2aacc1a82979b42e7c16fdb",
+    {
+      "resources/app.asar": "fead55191438ebda49b6ae85c6d402859211f396039b1320071bc40e80bb4ba3",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/better_sqlite3.iobj": "7924c27111dc88739be2aeee802f5bb7cb60208900e49f8c93c4fe2ba9dbb02a",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/better_sqlite3.ipdb": "650a556627090e964bf1ab77116e7154f3a3659db490eae8ff352f83490a0b7f",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/sqlite3.lib": "969c3d48d41f25d6522d7c53b077a69b6511b9edb6bdff910238b1e73e52e334",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/test_extension.iobj": "6885a10998a31b5429aca532aed5b516b320f78f49b7808efb55cd782c17cf95",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/test_extension.ipdb": "57dd8a0f77ff6a3f988f8d2c85b05136bcd5e7b639e041472b184cbde1bde5aa",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/test_extension.node": "e223cd88b773e8fd9922ba124fed92f951583cdf746b5992881c7744ab3c5374",
+      "resources/extension/content.js": "7db8d651f6b4a1071351e7a0239116a44d0e0bab1ad0c79d022c53c729ac4e5b",
+      "resources/extension/manifest.json": "12c4c52ff3e3a42a90f358795616685057abca4b7ee1beddcb062882d4c619c1",
+      "shiori.exe": "77d8d7d9a44589683faa0cdbec338e8661953451fc9f9f607eb3f81d32235241",
+      "uninstall shiori.exe": "a52350af198525be93805170c4955fae2865e2448a28ed63a02360de1f99834e"
+    }
+  ],
+  [
+    "1.0.2",
+    "a31d5b33b021acb9281e83e1215383ef73e0d504f8cf7ac9de8b6839de552ab5",
+    {
+      "resources/app.asar": "adaf5ece20af4be8eba790b388724ae7700650b3383f0129e55e422fa3a1520a",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/better_sqlite3.iobj": "06dd9f821878e6c87653793f40009ed43c7afa33986a4e9b810d6263fc16749b",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/better_sqlite3.ipdb": "b6c0d77a097eddbf3b39fe5631c9cc10d3119efffe6e2fcfcdca4cc1b71f41df",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/sqlite3.lib": "4139133367533aad222d1f4344d3317388e85a56629da3d7ba1f7b5ab40190d6",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/test_extension.iobj": "72ff597f5ce43fe3fb254aaf9d761ed2d960b422def6cbce461f6d6bc7806f12",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/test_extension.ipdb": "b58fa103f05f5ebd11b01e70daef26709e1ddaddc4fad117f33188467cbc74ae",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/test_extension.node": "41f48bcd9957620b6dc0632d94a5669e7964e7154ca4a8180f3c2ae48388200f",
+      "shiori.exe": "34615f8284e3e55c8629701e17229495cb1afe6335b7b2bb56212c10e4aa59c6",
+      "uninstall shiori.exe": "e533821a04283fd6cec6cde2b7fb38340eff561f857939ed1775876d190b855d"
+    }
+  ],
+  [
+    "1.0.1",
+    "2af7df61be9c13a5fe67ce3bd5d43f4b6bb2c263490e1d21da5f57f5e58af00a",
+    {
+      "resources/app.asar": "f4805a7a03e0110d62b0930f8277c6e31aa442e2a97becfe8ff0fe67558d0868",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/better_sqlite3.iobj": "50ddca781ef80700fb80c77f453bea7c0a66f026423e06d606fbe700fc438699",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/better_sqlite3.ipdb": "6f8ebb6de8c02ccc3e15421a31a709eb87c7a5f397ca35960c8646748f312b8d",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/sqlite3.lib": "05a1a0ce3c50dde154ad497a364506f6c66253e8c3a8b0ee96c231cbbdd38af3",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/test_extension.iobj": "21997cc10cf00c3f40308d3638ae7fc4d4f8edff829e8f6b3aebf8ecdd46708c",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/test_extension.ipdb": "00b0e07340e3530f963bf6b8ede766fee3757d8574e529bf631eb2d7b88ba552",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/test_extension.node": "31316e0d80188bfbccabf22d83e3f4d071bf9f2e187a842ee807c80ff0bb254d",
+      "shiori.exe": "fa10b351deac2b2c3a244725218e5322ef159babbf5eb37babf66be1691793a2",
+      "uninstall shiori.exe": "87e1329215dffa39b2852d338969e996775b44e7ad39a7276b726c3a9b8cfc1b"
+    }
+  ],
+  [
+    "1.0.0",
+    "02598f9dfcc931179784e6b445c34ef46db54c4fd69f3e4cf3c436ce6473c40d",
+    {
+      "resources/app.asar": "494a00710fd317a1f002a0c450565512f28dd68b2a39b1c9c2170ea263af5212",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/better_sqlite3.iobj": "c61b8bca10bcc85d89eaf9c0bc6a16a4f2b9a5555178f609cb9a3f19cf9ecfcc",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/better_sqlite3.ipdb": "18881e9b1dd0c013bfd6086d7606f5791105983e706025111119d9b175d8ae9c",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/sqlite3.lib": "c92a65906f61f52a7444b01cca6f9a55f7a23c4a82b59adc8272b409a3a92eaa",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/test_extension.iobj": "d9bb26cae9bb852638a2545445e2f918868487ff88037c4dc602aebd8e3e09f6",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/test_extension.ipdb": "da1600dabc1a9b6bbbc51b056ac9e61c88704850000ba0356c959d1e24d0e8e4",
+      "resources/app.asar.unpacked/node_modules/better-sqlite3/build/release/test_extension.node": "17eb5aed236060964268b293d16e4ab9699a6d28156a137e2d896f8e3d9b920f",
+      "shiori.exe": "0c36ce963dcf383443bdf6948a7a3b58aef2118dcd1ff65213cab4307dbba4d8",
+      "uninstall shiori.exe": "6374126142fdd2779ff888d02d67216955c993f21f04a07f709a8e721ed13114"
+    }
+  ]
+]

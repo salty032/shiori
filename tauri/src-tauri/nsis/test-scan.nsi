@@ -9,6 +9,8 @@ OutFile "..\target\scan-test.exe"
 !define SHIORI_LEGACY_MACHINE_KEY "Software\Shiori-scan-test-all"
 !define SHIORI_ELEVATE_VERB "open" ; no permission prompt in the test
 !include "hooks.nsh"
+Var CmdLineInstallDir
+!insertmacro NSIS_HOOK_PREFINISHPAGE
 
 Function keepFolder
   !insertmacro shioriDecideFolder $4
@@ -35,6 +37,27 @@ Section
   WriteRegStr HKCU "${SHIORI_LEGACY_INSTALL_KEY}" "InstallLocation" "$2"
   Call shioriResolveLegacyDir
   StrCpy $3 $shioriLegacyDir
+  StrCpy $INSTDIR "$PLUGINSDIR\default"
+  StrCpy $CmdLineInstallDir ""
+  Call shioriSelectDefault
+  StrCmp $INSTDIR $2 +3
+  SetErrorLevel 33
+  Quit
+  StrCpy $INSTDIR "$PLUGINSDIR\requested"
+  StrCpy $CmdLineInstallDir $INSTDIR
+  Call shioriSelectDefault
+  StrCmp $INSTDIR "$PLUGINSDIR\requested" +3
+  SetErrorLevel 34
+  Quit
+  StrCpy $CmdLineInstallDir ""
+  StrCpy $INSTDIR "$PLUGINSDIR\v2"
+  CreateDirectory $INSTDIR
+  FileOpen $1 "$INSTDIR\uninstall.exe" w
+  FileClose $1
+  Call shioriSelectDefault
+  StrCmp $INSTDIR "$PLUGINSDIR\v2" +3
+  SetErrorLevel 35
+  Quit
   ; A record for a folder without the old uninstaller must be ignored.
   WriteRegStr HKCU "${SHIORI_LEGACY_INSTALL_KEY}" "InstallLocation" "$PLUGINSDIR\missing"
   Call shioriResolveLegacyDir
