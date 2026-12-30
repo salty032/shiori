@@ -1,0 +1,324 @@
+//! Inventory before confirmation. Never recursively delete an installation or a capture root.
+use super::{
+    maintenance::plain,
+    paths::{is_supported_media_ext, normalized_path_key},
+    updater::verify_file_sha256,
+};
+use rusqlite::{Connection, OpenFlags};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
+
+type Result<T> = std::result::Result<T, String>;
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+#[derive(Default)]
+struct Plan {
+    files: BTreeMap<PathBuf, (u64, Option<String>)>,
+    kept: usize,
+}
+
+fn capture(path: &Path) -> bool {
+    let Some(stem) = path
+        .file_stem()
+        .and_then(|x| x.to_str())
+        .and_then(|x| x.strip_prefix("cap_"))
+    else {
+        return false;
+    };
+    let Some((time, id)) = stem.split_once('_') else {
+        return false;
+    };
+    time.parse::<u64>().is_ok() && uuid::Uuid::parse_str(id).is_ok() && is_supported_media_ext(path)
+}
+
+impl Plan {
+    fn add(&mut self, path: PathBuf) -> Result<()> {
+        if plain(&path)? && path.is_file() {
+            self.files
+                .insert(path.clone(), (fs::metadata(path).map_err(err)?.len(), None));
+        }
+        Ok(())
+    }
+    fn library(&mut self, root: &Path) -> Result<()> {
+        let settings = root.join("settings.json");
+        let mut roots = vec![root.join("captures")];
+        if plain(&settings)? {
+            let bytes = fs::read(&settings).map_err(err)?;
+            let settings = super::settings::normalize_settings_value(
+                &serde_json::from_slice(&bytes).map_err(err)?,
+            );
+            roots.extend(
+                settings
+                    .capture_root
+                    .into_iter()
+                    .chain(settings.previous_capture_roots)
+                    .map(PathBuf::from),
+            );
+        }
+        let db = root.join("Shiori.db");
+        if plain(&db)? {
+            for suffix in ["-wal", "-shm", "-journal"] {
+                plain(&root.join(format!("Shiori.db{suffix}")))?;
+            }
+            let conn =
+                Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(err)?;
+            let stamp = conn.prepare("SELECT managed_sha256 FROM images").is_ok();
+            let sql = if stamp {
+                "SELECT filepath,thumb_path,managed_sha256 FROM images"
+            } else {
+                "SELECT filepath,thumb_path,NULL FROM images"
+            };
+            let mut stmt = conn.prepare(sql).map_err(err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        PathBuf::from(row.get::<_, String>(0)?),
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .map_err(err)?;
+            for row in rows {
+                let (path, thumb, digest) = row.map_err(err)?;
+                if let Some(p) = thumb.map(PathBuf::from) {
+                    if p.parent() == Some(root.join("thumbnails").as_path())
+                        && p.file_stem()
+                            .is_some_and(|s| s.to_string_lossy().ends_with("_t"))
+                        && super::paths::is_image_ext(&p)
+                    {
+                        self.add(p)?;
+                    }
+                }
+                let owned = roots.iter().filter(|r| r.is_absolute()).any(|r| {
+                    normalized_path_key(&path).starts_with(&(normalized_path_key(r) + "\\"))
+                });
+                if !owned
+                    || !capture(&path)
+                    || plain(&path) != Ok(true)
+                    || !digest
+                        .as_ref()
+                        .is_some_and(|d| verify_file_sha256(&path, d))
+                {
+                    self.kept += 1;
+                    continue;
+                }
+                self.files.insert(
+                    path.clone(),
+                    (fs::metadata(path).map_err(err)?.len(), digest),
+                );
+            }
+        }
+        for name in [
+            "Shiori.db",
+            "Shiori.db-wal",
+            "Shiori.db-shm",
+            "settings.json",
+            "models/wd-vit-tagger-v3/model.onnx",
+            "models/wd-vit-tagger-v3/selected_tags.csv",
+        ] {
+            self.add(root.join(name))?;
+        }
+        let backups = root.join("backups");
+        if plain(&backups)? {
+            for entry in fs::read_dir(backups).map_err(err)? {
+                let p = entry.map_err(err)?.path();
+                let name = p.file_name().unwrap().to_string_lossy();
+                if name
+                    .strip_prefix("Shiori-")
+                    .and_then(|x| x.strip_suffix(".db"))
+                    .is_some_and(|s| {
+                        s.len() >= 15 && s.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+                    })
+                {
+                    self.add(p)?;
+                } else if ["pre-v2", "latest", "kept"]
+                    .iter()
+                    .any(|s| name == *s || name.starts_with(&format!("{s}-")))
+                    && plain(&p)?
+                    && p.join("Shiori.db").is_file()
+                {
+                    for name in ["Shiori.db", "settings.json", "changes.db"] {
+                        self.add(p.join(name))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn collect(root: &Path, local: &Path, full: bool) -> Result<Self> {
+        let mut plan = Self::default();
+        for name in ["logs/main.log", "logs/main.old.log"] {
+            plan.add(root.join(name))?;
+        }
+        if full {
+            plan.library(root)?;
+        }
+        // Chromium's dedicated cache and local storage files only, not the whole profile.
+        for profile in [
+            root.to_owned(),
+            local.join("com.shiori.app/EBWebView/Default"),
+        ] {
+            for dir in [
+                "Cache/Cache_Data",
+                "Code Cache/js",
+                "Code Cache/wasm",
+                "GPUCache",
+                "Local Storage/leveldb",
+            ] {
+                let storage = dir.starts_with("Local Storage");
+                if storage && !full {
+                    continue;
+                }
+                let d = profile.join(dir);
+                if !plain(&d)? {
+                    continue;
+                }
+                for e in fs::read_dir(d).map_err(err)? {
+                    let p = e.map_err(err)?.path();
+                    let name = p.file_name().unwrap().to_string_lossy();
+                    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+                    let managed = if storage {
+                        matches!(&*name, "CURRENT" | "LOCK" | "LOG" | "LOG.old")
+                            || name.strip_prefix("MANIFEST-").is_some_and(numeric)
+                            || name.rsplit_once('.').is_some_and(|(s, ext)| {
+                                numeric(s) && matches!(ext, "ldb" | "log" | "sst")
+                            })
+                    } else {
+                        name == "index"
+                            || name.strip_prefix("data_").is_some_and(numeric)
+                            || name.split_once('_').is_some_and(|(s, n)| {
+                                s.len() == 16
+                                    && s.bytes().all(|b| b.is_ascii_hexdigit())
+                                    && numeric(n)
+                            })
+                    };
+                    if managed {
+                        plan.add(p)?;
+                    }
+                }
+            }
+        }
+        Ok(plan)
+    }
+    fn apply(self, db: &Path) -> Result<()> {
+        let mut files: Vec<_> = self.files.into_iter().collect();
+        files.sort_by_key(|(p, (_, hash))| (hash.is_none(), p == db));
+        for (p, (len, hash)) in files {
+            if !plain(&p)? {
+                continue;
+            }
+            if fs::metadata(&p).map_err(err)?.len() != len
+                || hash.is_some_and(|h| !verify_file_sha256(&p, &h))
+            {
+                return Err("file changed".into());
+            }
+            fs::remove_file(p).map_err(err)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn run(full: bool, ja: bool) -> Result<()> {
+    let folder = |name| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .ok_or("missing path")
+    };
+    let root = folder("APPDATA")?.join("Shiori");
+    let plan = Plan::collect(&root, &folder("LOCALAPPDATA")?, full)?;
+    if full {
+        let bytes = plan.files.values().map(|v| v.0).sum::<u64>();
+        let size = bytes as f64 / 1048576.;
+        let kept = plan.kept;
+        let body = if ja {
+            format!("画像・動画、メモ、設定、バックアップなど約 {size:.1} MiB を完全に削除します。元に戻せません。\n確認できない素材 {kept} 件は削除対象外です。\n削除しますか？")
+        } else {
+            format!("Permanently delete captures, notes, settings and backups ({size:.1} MiB)? This cannot be undone.\nUnverified media excluded: {kept}.")
+        };
+        if !super::busy::show_confirm_dialog_default_no("Shiori", &body) {
+            return Err("cancelled".into());
+        }
+    }
+    plan.apply(&root.join("Shiori.db"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn full_removal_preserves_original_exports_replacements_and_unsigned_media() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Shiori");
+        let previous = tmp.path().join("old");
+        let current = root.join("captures");
+        for dir in [&previous, &current, &root.join("logs")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let log = root.join("logs/main.log");
+        fs::write(&log, b"log").unwrap();
+        fs::write(
+            root.join("settings.json"),
+            serde_json::json!({"previousCaptureRoots":[previous]}).to_string(),
+        )
+        .unwrap();
+        let db = root.join("Shiori.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE images(filepath TEXT,thumb_path TEXT,managed_sha256 TEXT)",
+        )
+        .unwrap();
+        let mut paths = vec![];
+        for (i, dir) in [&previous, &current, &current, &current, tmp.path()]
+            .into_iter()
+            .enumerate()
+        {
+            let p = dir.join(super::super::paths::capture_file_name(1234, ".png"));
+            fs::write(&p, b"copy").unwrap();
+            let hash = if i == 3 {
+                None
+            } else {
+                super::super::updater::file_sha256(&p)
+            };
+            conn.execute(
+                "INSERT INTO images VALUES (?,NULL,?)",
+                rusqlite::params![p.to_str().unwrap(), hash],
+            )
+            .unwrap();
+            paths.push(p);
+        }
+        drop(conn);
+        fs::write(&paths[2], b"mine").unwrap();
+        let original = current.join("original.png");
+        fs::write(&original, b"copy").unwrap();
+        Plan::collect(&root, tmp.path(), false)
+            .unwrap()
+            .apply(&db)
+            .unwrap();
+        assert!(!log.exists() && db.exists() && paths.iter().all(|p| p.exists()));
+        let plan = Plan::collect(&root, tmp.path(), true).unwrap();
+        assert_eq!(plan.kept, 3);
+        plan.apply(&db).unwrap();
+        assert!(!db.exists() && !paths[0].exists() && !paths[1].exists());
+        assert!(original.exists() && paths[2..].iter().all(|p| p.exists()));
+    }
+    #[test]
+    fn changed_after_confirmation_keeps_library() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("Shiori.db");
+        let p = tmp.path().join("clip.mp4");
+        fs::write(&db, b"library").unwrap();
+        fs::write(&p, b"old").unwrap();
+        let mut plan = Plan::default();
+        plan.add(db.clone()).unwrap();
+        plan.files
+            .insert(p.clone(), (3, super::super::updater::file_sha256(&p)));
+        fs::write(&p, b"new").unwrap();
+        assert!(plan.apply(&db).is_err());
+        assert!(db.exists() && p.exists());
+    }
+}

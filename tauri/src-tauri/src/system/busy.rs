@@ -92,6 +92,24 @@ impl BusyTasks {
             .unwrap_or(false)
     }
 
+    pub fn shutdown_tasks(&self, lang: Lang) -> (Vec<&'static str>, Vec<&'static str>) {
+        let mut cancel = Vec::new();
+        let mut wait = Vec::new();
+        if let Ok(map) = self.counts.lock() {
+            for &kind in map.keys() {
+                match kind {
+                    BusyTaskKind::ClipSave | BusyTaskKind::ReplaySave => continue,
+                    BusyTaskKind::Trim | BusyTaskKind::ThumbRepair => wait.push(kind.label(lang)),
+                    _ => cancel.push(kind.label(lang)),
+                }
+            }
+        }
+        cancel.sort_unstable();
+        wait.sort_unstable();
+        (cancel, wait)
+    }
+
+    #[cfg(test)]
     pub fn active_labels(&self, lang: Lang, recording_active: bool) -> Vec<&'static str> {
         let mut labels: Vec<&'static str> = Vec::new();
         if recording_active {
@@ -385,6 +403,12 @@ mod tests {
     fn replay_save_blocks_silent_quit_until_guard_drops() {
         let busy = BusyTasks::default();
         let guard = busy.begin(BusyTaskKind::ReplaySave);
+        assert_eq!(busy.shutdown_tasks(Lang::Ja), (vec![],vec![]));
+        {
+            let _trim = busy.begin(BusyTaskKind::Trim);
+            let _export = busy.begin(BusyTaskKind::Export);
+            assert_eq!(busy.shutdown_tasks(Lang::Ja), (vec![BusyTaskKind::Export.label(Lang::Ja)],vec![BusyTaskKind::Trim.label(Lang::Ja)]));
+        }
         assert_eq!(busy.active_labels(Lang::Ja, false), vec!["リプレイの保存"]);
         assert_eq!(busy.active_labels(Lang::En, false), vec!["Saving replay"]);
         drop(guard);

@@ -1,5 +1,3 @@
-; Tauri's own texts with one change: deleteAppData. The checkbox removes only the WebView data
-; (com.shiori.app); captures, the library and settings stay in %APPDATA%\Shiori.
 ; When Tauri is updated, add any texts it gained: this file replaces the bundled one as a whole.
 LangString addOrReinstall ${LANG_ENGLISH} "Add/Reinstall components"
 LangString alreadyInstalled ${LANG_ENGLISH} "Already Installed"
@@ -28,4 +26,4 @@ LangString webview2DownloadSuccess ${LANG_ENGLISH} "WebView2 bootstrapper downlo
 LangString webview2Downloading ${LANG_ENGLISH} "Downloading WebView2 bootstrapper..."
 LangString webview2InstallError ${LANG_ENGLISH} "Error: Installing WebView2 failed with exit code $Webview2InstallExitCode"
 LangString webview2InstallSuccess ${LANG_ENGLISH} "WebView2 installed successfully"
-LangString deleteAppData ${LANG_ENGLISH} "Delete search history and view settings (captures are kept)"
+LangString deleteAppData ${LANG_ENGLISH} "Remove library and settings too (confirm size next)"

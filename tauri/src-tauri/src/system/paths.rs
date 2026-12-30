@@ -623,24 +623,12 @@ mod tests {
     }
 
     #[test]
-    fn nsis_hooks_checks_same_media_extensions_as_paths() {
-        let nsh = include_str!("../../nsis/hooks.nsh");
-        let mut checked: Vec<String> = nsh
-            .lines()
-            .filter_map(|line| {
-                let trimmed = line.trim();
-                let rest = trimmed.strip_prefix("StrCmp $R4 \"")?;
-                let ext = rest.strip_suffix("\" found")?;
-                Some(ext.to_string())
-            })
-            .collect();
-        checked.sort();
-        let expected = vec![
-            ".gif", ".jpeg", ".jpg", ".mp4", ".png", ".webm", ".webp",
-        ];
-        assert_eq!(checked, expected);
-        for ext in &expected {
-            assert!(is_supported_media_ext(Path::new(&format!("sample{ext}"))));
-        }
+    fn legacy_setup_uses_the_verified_inventory_instead_of_recursive_removal() {
+        let hooks = include_str!("../../nsis/hooks.nsh");
+        assert!(!hooks.contains("shioriWaitForLegacy"));
+        assert!(!hooks.lines().any(|line| line.trim_start().to_lowercase().starts_with("rmdir /r")));
+        let install = hooks.split("!macro NSIS_HOOK_PREINSTALL").nth(1).unwrap();
+        assert!(install.find("shioriCheckOS").unwrap() < install.find("shioriApplyFolder").unwrap());
+        assert!(install.contains("shiori-maintenance.exe\" prepare"));
     }
 }

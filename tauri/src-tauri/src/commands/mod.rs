@@ -923,7 +923,17 @@ pub fn get_downloaded_update(state: State<'_, AppState>) -> Option<String> {
 
 #[tauri::command]
 pub async fn updater_quit_and_install(app: AppHandle) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || request_update_install(&app))
+    let handle = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || request_update_install(&handle))
         .await
-        .map_err(|e| format!("Update install task failed: {e}"))?
+        .unwrap_or_else(|e| Err(e.to_string()));
+    if let Err(e) = result {
+        crate::system::diag_log::log_warn(&format!("[update] {e}"));
+        let text = match app.state::<AppState>().settings.get().language {
+            crate::types::Lang::Ja => "更新プログラムを起動できませんでした。Shioriは終了していません。",
+            crate::types::Lang::En => "Could not start the installer. Shiori is still running.",
+        };
+        crate::system::busy::show_error_dialog("Shiori", text);
+    }
+    Ok(())
 }

@@ -465,7 +465,13 @@ fn run_probe(req: ProbeRequest) -> Result<Value, String> {
                     .map_err(|e| e.to_string())?;
                 for table in ["images", "tags", "image_tags", "timesheets", "video_frames", "app_meta"] {
                     for (a, b) in [("old", "main"), ("main", "old")] {
-                        let sql = format!("SELECT EXISTS(SELECT * FROM {a}.{table} EXCEPT SELECT * FROM {b}.{table})");
+                        // Existing media must never acquire a deletion digest on upgrade.
+                        // Compare every original column and require NULL in the added one.
+                        let select = |schema: &str| {
+                            let extra = if schema == "old" && table == "images" { ", NULL" } else { "" };
+                            format!("SELECT *{extra} FROM {schema}.{table}")
+                        };
+                        let sql = format!("SELECT EXISTS({} EXCEPT {})", select(a), select(b));
                         let changed: bool = conn.query_row(&sql, [], |r| r.get(0)).map_err(|e| e.to_string())?;
                         if changed {
                             return Err(format!("{table} changed on launch {pass}"));

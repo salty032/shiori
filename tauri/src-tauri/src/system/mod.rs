@@ -13,3 +13,5 @@ pub mod tray;
 pub mod updater;
 pub mod version_notice;
 pub mod window;
+pub mod maintenance;
+mod uninstall;

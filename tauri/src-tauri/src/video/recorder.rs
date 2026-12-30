@@ -97,7 +97,7 @@ pub struct FramesVerifiedEvent {
 enum RecordingState {
     Idle,
     Starting { cancel_requested: bool },
-    Recording { stop_flag: Arc<AtomicBool> },
+    Recording { stop_flag: Arc<AtomicBool>, discard: bool },
     Finalizing,
 }
 
@@ -169,8 +169,12 @@ impl VideoRecorder {
 
     // Call on a worker thread, before tearing down the bridge or launching an installer.
     pub(crate) fn finish_for_exit(&self) {
+        self.finish_on_shutdown(true);
+    }
+
+    pub(crate) fn finish_on_shutdown(&self, discard_active: bool) {
         self.jobs.close(true);
-        self.stop_if_active();
+        self.request_stop(discard_active);
         self.jobs.wait();
         while self.is_in_progress() {
             std::thread::sleep(Duration::from_millis(50));
@@ -186,13 +190,29 @@ impl VideoRecorder {
     }
 
     pub fn stop_if_active(&self) {
+        self.request_stop(false);
+    }
+
+    fn request_stop(&self, discard_active: bool) {
         if let Ok(mut guard) = self.state.lock() {
             match &mut *guard {
                 RecordingState::Starting { cancel_requested } => *cancel_requested = true,
-                RecordingState::Recording { stop_flag } => stop_flag.store(true, Ordering::SeqCst),
+                RecordingState::Recording { stop_flag, discard } => {
+                    // A previous stop key or the duration timer already committed this save.
+                    if !stop_flag.swap(true, Ordering::SeqCst) {
+                        *discard = discard_active;
+                    }
+                }
                 RecordingState::Idle | RecordingState::Finalizing => {}
             }
         }
+    }
+
+    fn begin_finalizing(&self) -> bool {
+        let Ok(mut state) = self.state.lock() else { return false };
+        let discard = matches!(*state, RecordingState::Recording { discard: true, .. });
+        *state = RecordingState::Finalizing;
+        discard
     }
 
     pub fn toggle_recording(
@@ -225,7 +245,7 @@ impl VideoRecorder {
                     *cancel_requested = true;
                     return;
                 }
-                RecordingState::Recording { stop_flag } => {
+                RecordingState::Recording { stop_flag, .. } => {
                     stop_flag.store(true, Ordering::SeqCst);
                     return;
                 }
@@ -240,6 +260,7 @@ impl VideoRecorder {
         });
     }
 
+    #[cfg(test)]
     fn set_state(&self, next: RecordingState) {
         if let Ok(mut g) = self.state.lock() {
             *g = next;
@@ -257,6 +278,7 @@ impl VideoRecorder {
         }
         *state = RecordingState::Recording {
             stop_flag: stop_flag.clone(),
+            discard: false,
         };
         true
     }
@@ -773,6 +795,7 @@ impl VideoRecorder {
         let watchdog_timeout = Duration::from_secs(max_seconds + WATCHDOG_MARGIN_SEC);
         let mut wgc_handle = wgc_handle;
         let mut busy_guard = None;
+        let mut discard = false;
         let mut paused_at_stop = false;
         let finish = wait_for_recording(stopped, &mut wgc_handle, |started| {
             max_timer.abort();
@@ -785,7 +808,7 @@ impl VideoRecorder {
                 .map(|s| s.busy.begin(BusyTaskKind::ClipSave));
             cleanup.release_ui_and_tray();
             // Restore the player and release the locked recording target before Alt+S.
-            self.set_state(RecordingState::Finalizing);
+            discard = self.begin_finalizing();
             log_info(&format!("[clip] stop to UI release_ms={}", started.elapsed().as_millis()));
         });
         let wgc_res = match tokio::time::timeout(watchdog_timeout, finish).await {
@@ -826,6 +849,11 @@ impl VideoRecorder {
             .await
             .ok()
             .flatten();
+
+        if discard {
+            drop(recording_cleanup(&temp_video, temp_pcm));
+            return;
+        }
 
         let gaps_seen = report_gaps.load(Ordering::Relaxed);
         if gaps_seen > 0 {
@@ -1589,10 +1617,23 @@ mod tests {
     }
 
     #[test]
-    fn exit_stops_capture_and_waits_for_save_before_returning() {
+    fn tray_quit_only_discards_if_it_wins_the_stop_race() {
+        for (already_stopped, tray, expected) in [(false,true,true),(true,true,false),(false,false,false)] {
+            let rec = VideoRecorder::default();
+            let flag = Arc::new(AtomicBool::new(already_stopped));
+            rec.set_state(RecordingState::Recording { stop_flag: flag.clone(), discard: false });
+            rec.request_stop(tray);
+            rec.stop_if_active();
+            assert!(flag.load(Ordering::SeqCst));
+            assert_eq!(rec.begin_finalizing(), expected);
+        }
+    }
+
+    #[test]
+    fn exit_stops_capture_and_waits_for_cleanup_before_returning() {
         let rec = VideoRecorder::default();
         let flag = Arc::new(AtomicBool::new(false));
-        rec.set_state(RecordingState::Recording { stop_flag: flag.clone() });
+        rec.set_state(RecordingState::Recording { stop_flag: flag.clone(), discard: false });
         let other = rec.clone();
         let worker = std::thread::spawn(move || other.finish_for_exit());
         let deadline = std::time::Instant::now() + Duration::from_secs(3);

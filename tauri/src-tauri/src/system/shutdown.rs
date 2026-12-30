@@ -40,8 +40,7 @@ fn cancel_active_tasks(state: &AppState) {
 }
 
 fn wait_for_busy_tasks(state: &AppState) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while state.busy.has_active() && std::time::Instant::now() < deadline {
+    while state.busy.has_active() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
@@ -75,23 +74,96 @@ pub fn run_shutdown_teardown(app: &AppHandle) {
     crate::win32::drag::cleanup_drag_temp_dir();
 }
 
-fn finalize_quit_and_exit(app: &AppHandle, wait_for_tasks: bool) {
+fn confirm_tasks(state: &AppState, update: bool) -> bool {
+    let lang = state.settings.get().language;
+    let (cancel, wait) = state.busy.shutdown_tasks(lang);
+    let recording = state.recorder.is_in_progress();
+    if cancel.is_empty() && wait.is_empty() && !(update && recording) {
+        return true;
+    }
+    let mut lines = Vec::new();
+    let title = match lang {
+        Lang::Ja => {
+            if !cancel.is_empty() {
+                lines.push(format!(
+                    "{}を中止し、後片付けを待ちます。",
+                    cancel.join("、")
+                ));
+            }
+            if !wait.is_empty() {
+                lines.push(format!("{}が終わるまで待ちます。", wait.join("、")));
+            }
+            if recording && !update {
+                lines.push("停止していない録画は破棄します。".into());
+            }
+            if recording || state.recorder.has_clip_jobs() {
+                lines.push(
+                    if update {
+                        "録画中なら停止して保存し、保存とコマの照合が終わるまで待ちます。"
+                    } else {
+                        "依頼済みの保存とコマの照合が終わるまで待ちます。"
+                    }
+                    .into(),
+                );
+            }
+            lines.push(
+                if update {
+                    "更新しますか？"
+                } else {
+                    "終了しますか？"
+                }
+                .into(),
+            );
+            if update {
+                "更新の確認"
+            } else {
+                "終了の確認"
+            }
+        }
+        Lang::En => {
+            if !cancel.is_empty() {
+                lines.push(format!(
+                    "Cancel and wait for cleanup: {}.",
+                    cancel.join(", ")
+                ));
+            }
+            if !wait.is_empty() {
+                lines.push(format!("Wait for completion: {}.", wait.join(", ")));
+            }
+            if recording && !update {
+                lines.push("Any recording still in progress will be discarded.".into());
+            }
+            if recording || state.recorder.has_clip_jobs() {
+                lines.push(if update { "Active recording will stop and be saved. Shiori will wait for saving and frame checks." } else { "Shiori will wait for requested saves and frame checks." }.into());
+            }
+            lines.push(if update { "Update now?" } else { "Quit now?" }.into());
+            if update {
+                "Confirm update"
+            } else {
+                "Confirm quit"
+            }
+        }
+    };
+    show_confirm_dialog_default_no(title, &lines.join("\n\n"))
+}
+
+fn finalize_quit_and_exit(app: &AppHandle) {
     if let Some(st) = app.try_state::<AppState>() {
+        if !confirm_tasks(&st, false) {
+            return;
+        }
+        cancel_active_tasks(&st);
         st.recorder.finish_for_exit();
+        wait_for_busy_tasks(&st);
     }
     mark_quitting();
     run_shutdown_teardown(app);
     if let Some(st) = app.try_state::<AppState>() {
-        if wait_for_tasks {
-            wait_for_busy_tasks(&st);
-        }
         // Match Electron's `autoUpdater.autoInstallOnAppQuit = true`:
         // if an update finished downloading and was deferred ("Later"), install it silently on exit
         // without relaunching (`relaunch = false`).
         if let Some(downloaded) = st.updater.take_downloaded_update() {
-            if let Err(err) =
-                crate::system::updater::spawn_silent_installer(&downloaded.installer_path, false)
-            {
+            if let Err(err) = crate::system::updater::spawn_silent_installer(&downloaded, false) {
                 crate::system::diag_log::log_error(&format!(
                     "[updater] autoInstallOnAppQuit failed: {err}"
                 ));
@@ -101,69 +173,15 @@ fn finalize_quit_and_exit(app: &AppHandle, wait_for_tasks: bool) {
     app.exit(0);
 }
 
-/// Centralized quit flow matching `app/src/main/system/shutdown.ts`:
-/// - If any task or recording is active, asks for confirmation (default: Cancel).
-/// - Prevents concurrent confirmation dialogs.
-/// - Finish accepted clips (including verification) before teardown. Give other tasks up to 3s to roll back.
+/// Keep the UI thread free while workers finish or roll back.
 pub fn request_quit(app: &AppHandle) {
-    let Some(state) = app.try_state::<AppState>() else {
-        mark_quitting();
-        app.exit(0);
-        return;
-    };
-
-    let lang = state.settings.get().language;
-    let recording = state.recorder.is_in_progress();
-    let labels = state.busy.active_labels(lang, recording);
-    let saving = recording || state.recorder.has_clip_jobs();
-
     let Some(guard) = try_acquire_quit_confirm() else {
         return;
     };
-    if labels.is_empty() {
-        let app = app.clone();
-        std::thread::spawn(move || {
-            let _guard = guard;
-            finalize_quit_and_exit(&app, false);
-        });
-        return;
-    }
-
-    let sep = match lang {
-        Lang::Ja => "・",
-        Lang::En => ", ",
-    };
-    let joined = labels.join(sep);
-    let (title, body) = match lang {
-        Lang::Ja if saving => (
-                "終了の確認",
-                format!("{joined}が進行中です。\n\n録画中なら停止し、動画の保存とコマの確認が終わるまで待ちます。ほかの処理は中断されます。\n終了しますか？"),
-            ),
-            Lang::En if saving => (
-                "Confirm quit",
-                format!("Still running: {joined}\n\nShiori will stop any active recording and wait for video saving and frame checks to finish. Other tasks will be canceled.\nContinue?"),
-            ),
-            Lang::Ja => (
-                "終了の確認",
-            format!(
-                "{joined}が進行中です。\n\n終了すると、進行中の処理は中断されます。\n処理を中止して終了しますか？"
-            ),
-        ),
-        Lang::En => (
-            "Confirm quit",
-            format!(
-                "Still running: {joined}\n\nQuitting cancels anything in progress.\nStop and quit?"
-            ),
-        ),
-    };
-
-    let app_clone = app.clone();
+    let app = app.clone();
     std::thread::spawn(move || {
         let _guard = guard;
-        let proceed = show_confirm_dialog_default_no(title, &body);
-        if proceed {
-            finalize_quit_and_exit(&app_clone, true);
-        }
+        finalize_quit_and_exit(&app);
     });
 }
 
@@ -189,52 +207,16 @@ pub fn request_update_install(app: &AppHandle) -> Result<(), String> {
         ));
     }
 
-    let lang = state.settings.get().language;
-    let recording = state.recorder.is_in_progress();
-    let labels = state.busy.active_labels(lang, recording);
-    let saving = recording || state.recorder.has_clip_jobs();
-
-    if !labels.is_empty() {
-        let sep = match lang {
-            Lang::Ja => "・",
-            Lang::En => ", ",
-        };
-        let joined = labels.join(sep);
-        let (title, body) = match lang {
-            Lang::Ja if saving => (
-                "更新の確認",
-                format!("{joined}が進行中です。\n\n録画中なら停止し、動画の保存とコマの確認が終わるまで待ちます。ほかの処理は中断されます。\n更新しますか？"),
-            ),
-            Lang::En if saving => (
-                "Confirm update",
-                format!("Still running: {joined}\n\nShiori will stop any active recording and wait for video saving and frame checks to finish. Other tasks will be canceled.\nContinue?"),
-            ),
-            Lang::Ja => (
-                "更新の確認",
-                format!(
-                    "{joined}が進行中です。\n\n今すぐ更新すると、進行中の処理は中断されます。\n処理を中止して更新しますか？"
-                ),
-            ),
-            Lang::En => (
-                "Confirm update",
-                format!(
-                    "Still running: {joined}\n\nUpdating now cancels anything in progress.\nStop and update now?"
-                ),
-            ),
-        };
-        if !show_confirm_dialog_default_no(title, &body) {
-            return Ok(());
-        }
-        cancel_active_tasks(&state);
+    if !confirm_tasks(&state, true) {
+        return Ok(());
     }
+    cancel_active_tasks(&state);
 
     // Launch installer BEFORE marking quitting / tearing down hotkeys & WS so any launch error
     // leaves Shiori fully functional instead of a zombie process.
-    state.recorder.finish_for_exit();
+    state.recorder.finish_on_shutdown(false);
     wait_for_busy_tasks(&state);
-    if let Err(err) =
-        crate::system::updater::spawn_silent_installer(&downloaded.installer_path, true)
-    {
+    if let Err(err) = crate::system::updater::spawn_silent_installer(&downloaded, true) {
         state.recorder.cancel_exit();
         return Err(err);
     }

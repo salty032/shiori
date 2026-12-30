@@ -33,6 +33,7 @@ const LEGACY_ROOT_FILES: &[&str] = &["installer.exe", "temp-installer.exe"];
 pub struct DownloadedUpdate {
     pub version: String,
     pub installer_path: PathBuf,
+    sha256: String,
 }
 
 #[derive(Clone, Default)]
@@ -126,20 +127,14 @@ impl AutoUpdater {
 
         let dest = pending_dir.join(format!("{APP_NAME}-Setup-{}.exe", candidate.version));
         let cached_ok = if dest.is_file() {
-            if let Some(expected_sha) = candidate.sha256.clone() {
-                let dest_clone = dest.clone();
-                let verified = tokio::task::spawn_blocking(move || {
-                    verify_file_sha256(&dest_clone, &expected_sha)
-                })
-                .await
-                .unwrap_or(false);
-                if !verified {
-                    let _ = std::fs::remove_file(&dest);
-                }
-                verified
-            } else {
-                std::fs::metadata(&dest).map(|m| m.len() > 0).unwrap_or(false)
+            let file = dest.clone();
+            let digest = candidate.sha256.clone();
+            let verified = tokio::task::spawn_blocking(move || verify_file_sha256(&file, &digest))
+                .await.unwrap_or(false);
+            if !verified {
+                std::fs::remove_file(&dest).map_err(|e| e.to_string())?;
             }
+            verified
         } else {
             false
         };
@@ -149,7 +144,7 @@ impl AutoUpdater {
                 &candidate.download_url,
                 &dest,
                 MAX_INSTALLER_BYTES,
-                candidate.sha256.as_deref(),
+                Some(&candidate.sha256),
                 DOWNLOAD_STALL_TIMEOUT,
                 &mut cancel_rx,
                 |_| {},
@@ -162,6 +157,7 @@ impl AutoUpdater {
             *slot = Some(DownloadedUpdate {
                 version: version.clone(),
                 installer_path: dest,
+                sha256: candidate.sha256,
             });
         }
         let _ = app.emit("shiori://updater-downloaded", version);
@@ -195,7 +191,7 @@ struct GithubAsset {
 struct ReleaseCandidate {
     version: String,
     download_url: String,
-    sha256: Option<String>,
+    sha256: String,
 }
 
 fn is_numeric_version(v: &str) -> bool {
@@ -205,27 +201,15 @@ fn is_numeric_version(v: &str) -> bool {
 }
 
 pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> bool {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
+    file_sha256(path).is_some_and(|s|s.eq_ignore_ascii_case(expected_hex.trim()))
+}
 
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => hasher.update(&buf[..n]),
-            Err(_) => return false,
-        }
-    }
-    let actual: String = hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    actual.eq_ignore_ascii_case(expected_hex.trim())
+pub(crate) fn file_sha256(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash).ok()?;
+    Some(format!("{:x}", hash.finalize()))
 }
 
 /// Semver-aware comparison where a stable release (`2.0.0`) is strictly newer than a prerelease
@@ -270,7 +254,7 @@ fn select_release_update(release: &GithubRelease, current_version: &str) -> Opti
         .as_deref()
         .and_then(|d| d.strip_prefix("sha256:"))
         .map(|h| h.trim().to_ascii_lowercase())
-        .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()));
+        .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))?;
 
     Some(ReleaseCandidate {
         version: version.to_string(),
@@ -398,7 +382,11 @@ pub fn silent_installer_args(relaunch: bool) -> &'static str {
 
 /// Launches the downloaded NSIS installer silently via `ShellExecuteW` (handles both per-user and
 /// UAC-elevated installers without `ERROR_ELEVATION_REQUIRED` 740).
-pub fn spawn_silent_installer(installer_path: &Path, relaunch: bool) -> Result<(), String> {
+pub fn spawn_silent_installer(update: &DownloadedUpdate, relaunch: bool) -> Result<(), String> {
+    let installer_path = &update.installer_path;
+    if !verify_file_sha256(installer_path, &update.sha256) {
+        return Err("Update file missing or failed verification".into());
+    }
     if !installer_path.is_file() {
         return Err(format!(
             "Downloaded installer not found: {}",
@@ -516,14 +504,14 @@ mod tests {
         let picked = select_release_update(&rel, "2.0.0").unwrap();
         assert_eq!(picked.version, "2.0.1");
         assert_eq!(picked.download_url, "https://example.com/setup.exe");
-        assert_eq!(picked.sha256.as_deref(), Some("a".repeat(64).as_str()));
+        assert_eq!(picked.sha256, "a".repeat(64));
 
         // Same or older version -> None
         assert!(select_release_update(&rel, "2.0.1").is_none());
         assert!(select_release_update(&rel, "2.1.0").is_none());
 
         // Stable 2.0.0 is strictly newer than prerelease 2.0.0-alpha.0
-        let stable_200 = GithubRelease {
+        let mut stable_200 = GithubRelease {
             tag_name: "v2.0.0".to_string(),
             draft: false,
             prerelease: false,
@@ -533,6 +521,11 @@ mod tests {
                 digest: None,
             }],
         };
+        for digest in [None, Some("sha256:00".into()), Some(format!("sha256:{}", "x".repeat(64)))] {
+            stable_200.assets[0].digest = digest;
+            assert!(select_release_update(&stable_200, "1.9.3").is_none());
+        }
+        stable_200.assets[0].digest = Some(format!("sha256:{}", "a".repeat(64)));
         assert_eq!(
             select_release_update(&stable_200, "2.0.0-alpha.0")
                 .unwrap()

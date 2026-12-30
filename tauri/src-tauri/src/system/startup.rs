@@ -67,6 +67,7 @@ fn same_exe_path(command: &str, exe_path: &Path) -> bool {
     a == b
 }
 
+#[cfg(test)]
 fn command_targets_shiori_exe(command: &str) -> bool {
     let Some(cmd_exe) = parse_run_exe(command) else {
         return false;
@@ -96,7 +97,14 @@ fn read_run_value(name: &str) -> Option<String> {
     let mut ty = REG_VALUE_TYPE::default();
     let mut byte_len: u32 = 0;
     let size_ok = unsafe {
-        RegQueryValueExW(hkey, &val_name, None, Some(&mut ty), None, Some(&mut byte_len))
+        RegQueryValueExW(
+            hkey,
+            &val_name,
+            None,
+            Some(&mut ty),
+            None,
+            Some(&mut byte_len),
+        )
     }
     .is_ok();
     if !size_ok || byte_len == 0 || ty != REG_SZ {
@@ -143,9 +151,17 @@ fn write_run_value(name: &str, value: &str) -> Result<(), String> {
     let subkey = HSTRING::from(RUN_SUBKEY);
     let val_name = HSTRING::from(name);
     let mut hkey = HKEY::default();
-    unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &subkey, Some(0), KEY_SET_VALUE, &mut hkey) }
-        .ok()
-        .map_err(|e| format!("Failed to open Windows Run key: {e}"))?;
+    unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            &subkey,
+            Some(0),
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+    }
+    .ok()
+    .map_err(|e| format!("Failed to open Windows Run key: {e}"))?;
 
     let mut wide: Vec<u16> = value.encode_utf16().collect();
     wide.push(0);
@@ -170,9 +186,17 @@ fn delete_run_value(name: &str) -> Result<(), String> {
     let subkey = HSTRING::from(RUN_SUBKEY);
     let val_name = HSTRING::from(name);
     let mut hkey = HKEY::default();
-    unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &subkey, Some(0), KEY_SET_VALUE, &mut hkey) }
-        .ok()
-        .map_err(|e| format!("Failed to open Windows Run key: {e}"))?;
+    unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            &subkey,
+            Some(0),
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+    }
+    .ok()
+    .map_err(|e| format!("Failed to open Windows Run key: {e}"))?;
 
     let status = unsafe { RegDeleteValueW(hkey, &val_name) };
     unsafe {
@@ -181,7 +205,9 @@ fn delete_run_value(name: &str) -> Result<(), String> {
     if status.is_ok() || status == ERROR_FILE_NOT_FOUND {
         Ok(())
     } else {
-        Err(format!("Failed to delete Windows Run value '{name}': {status:?}"))
+        Err(format!(
+            "Failed to delete Windows Run value '{name}': {status:?}"
+        ))
     }
 }
 
@@ -189,26 +215,48 @@ fn current_exe_path() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|e| format!("Failed to resolve executable path: {e}"))
 }
 
-/// Returns true if Shiori is registered to launch on Windows login (matches `isOpenAtLogin`
-/// in `app/src/main/system/startup.ts`, including legacy Electron entries without `--hidden`).
+fn run_names() -> impl Iterator<Item = &'static str> {
+    std::iter::once(PRIMARY_VALUE_NAME).chain(LEGACY_VALUE_NAMES.iter().copied())
+}
+
+// Windows keeps the user's Startup Apps switch separately, keyed by value name.
+// Only inspect our own Run value. Never write or clear the OS override.
+#[cfg(windows)]
+fn disabled_by_windows(name: &str) -> bool {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY};
+    use windows_core::HSTRING;
+    let mut bytes = [0u8; 64];
+    let mut len = bytes.len() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+            ),
+            &HSTRING::from(name),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(bytes.as_mut_ptr().cast()),
+            Some(&mut len),
+        )
+    };
+    status.is_ok() && len >= 4 && matches!(bytes[0], 3 | 7)
+}
+
+#[cfg(windows)]
+fn registrations(exe: &Path) -> Vec<&'static str> {
+    run_names()
+        .filter(|name| read_run_value(name).is_some_and(|s| same_exe_path(&s, exe)))
+        .collect()
+}
+
 #[cfg(windows)]
 pub fn is_open_at_login() -> bool {
-    let Ok(exe) = current_exe_path() else {
-        return false;
-    };
-    if let Some(cmd) = read_run_value(PRIMARY_VALUE_NAME) {
-        if same_exe_path(&cmd, &exe) {
-            return true;
-        }
-    }
-    for &legacy in LEGACY_VALUE_NAMES {
-        if let Some(cmd) = read_run_value(legacy) {
-            if same_exe_path(&cmd, &exe) || (!cfg!(debug_assertions) && command_targets_shiori_exe(&cmd)) {
-                return true;
-            }
-        }
-    }
-    false
+    current_exe_path().is_ok_and(|exe| {
+        registrations(&exe)
+            .iter()
+            .any(|name| !disabled_by_windows(name))
+    })
 }
 
 #[cfg(not(windows))]
@@ -216,33 +264,29 @@ pub fn is_open_at_login() -> bool {
     false
 }
 
-/// Enables or disables Windows login auto-start (`HKCU\...\Run\Shiori`), cleaning up any legacy
-/// Electron Run entry pointing to `Shiori.exe` so upgrading from v1.9.x never double-launches.
 #[cfg(windows)]
 pub fn set_open_at_login(enabled: bool) -> Result<(), String> {
     let exe = current_exe_path()?;
-    if enabled {
-        let cmd = format_run_command(&exe);
-        write_run_value(PRIMARY_VALUE_NAME, &cmd)?;
-        for &legacy in LEGACY_VALUE_NAMES {
-            if let Some(existing) = read_run_value(legacy) {
-                if same_exe_path(&existing, &exe) || command_targets_shiori_exe(&existing) {
-                    let _ = delete_run_value(legacy);
-                }
-            }
+    let owned = registrations(&exe);
+    if !enabled {
+        for name in owned {
+            delete_run_value(name)?;
         }
-        Ok(())
-    } else {
-        delete_run_value(PRIMARY_VALUE_NAME)?;
-        for &legacy in LEGACY_VALUE_NAMES {
-            if let Some(existing) = read_run_value(legacy) {
-                if same_exe_path(&existing, &exe) || command_targets_shiori_exe(&existing) {
-                    let _ = delete_run_value(legacy);
-                }
-            }
-        }
-        Ok(())
+        return Ok(());
     }
+    let name = owned
+        .iter()
+        .copied()
+        .find(|n| !disabled_by_windows(n))
+        .or_else(|| owned.first().copied())
+        .unwrap_or(PRIMARY_VALUE_NAME);
+    if disabled_by_windows(name) {
+        return Err("Shiori is disabled in Windows Startup Apps".into());
+    }
+    if read_run_value(name).is_some_and(|s| !same_exe_path(&s, &exe)) {
+        return Err("Startup entry belongs to a different executable".into());
+    }
+    write_run_value(name, &format_run_command(&exe))
 }
 
 #[cfg(not(windows))]
@@ -250,26 +294,22 @@ pub fn set_open_at_login(_enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Migrates legacy Windows Run entries (missing `--hidden` or using Electron's key name) on
-/// release startup only — never touches the registry in debug builds (matches `startup.ts:33-38`).
+#[cfg(windows)]
+pub fn relocate_startup(old: &Path, new: &Path) -> Result<(), String> {
+    for name in registrations(old) {
+        write_run_value(name, &format_run_command(new))?;
+    }
+    Ok(())
+}
+
 pub fn migrate_startup_args() {
     #[cfg(all(windows, not(debug_assertions)))]
-    {
-        let Ok(exe) = current_exe_path() else {
-            return;
-        };
-        if let Some(cmd) = read_run_value(PRIMARY_VALUE_NAME) {
-            if same_exe_path(&cmd, &exe) && !command_has_hidden_flag(&cmd) {
-                let _ = set_open_at_login(true);
-                return;
-            }
-        }
-        for &legacy in LEGACY_VALUE_NAMES {
-            if let Some(cmd) = read_run_value(legacy) {
-                if same_exe_path(&cmd, &exe) || command_targets_shiori_exe(&cmd) {
-                    let _ = set_open_at_login(true);
-                    return;
-                }
+    if let Ok(exe) = current_exe_path() {
+        for name in registrations(&exe) {
+            if read_run_value(name)
+                .is_some_and(|s| same_exe_path(&s, &exe) && !command_has_hidden_flag(&s))
+            {
+                let _ = write_run_value(name, &format_run_command(&exe));
             }
         }
     }
@@ -284,9 +324,14 @@ mod tests {
         let exe = Path::new(r"C:\Program Files\Shiori\Shiori.exe");
         let cmd = format_run_command(exe);
         assert_eq!(cmd, r#""C:\Program Files\Shiori\Shiori.exe" --hidden"#);
-        assert_eq!(parse_run_exe(&cmd), Some(r"C:\Program Files\Shiori\Shiori.exe"));
+        assert_eq!(
+            parse_run_exe(&cmd),
+            Some(r"C:\Program Files\Shiori\Shiori.exe")
+        );
         assert!(command_has_hidden_flag(&cmd));
         assert!(same_exe_path(&cmd, exe));
+        assert!(!same_exe_path(&cmd, Path::new(r"D:\Other\Shiori.exe")));
+        assert_eq!(run_names().count(), 3);
         assert!(command_targets_shiori_exe(&cmd));
 
         let legacy_no_flag = r#""C:\Program Files\Shiori\Shiori.exe""#;

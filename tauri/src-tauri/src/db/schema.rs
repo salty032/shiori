@@ -202,6 +202,7 @@ fn apply_schema_and_backfill(conn: &Connection, schema_will_change: bool) -> Res
     .map_err(|e| format!("Failed to create core tables: {e}"))?;
 
     for alter in [
+        "ALTER TABLE images ADD COLUMN managed_sha256 TEXT",
         "ALTER TABLE images ADD COLUMN url TEXT",
         "ALTER TABLE images ADD COLUMN memo TEXT",
         "ALTER TABLE images ADD COLUMN thumb_path TEXT",

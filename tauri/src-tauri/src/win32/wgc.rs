@@ -19,8 +19,8 @@ const KEYFRAME_INTERVAL_FRAMES: &str = "10";
 /// Keyframe interval for Replay Buffer, matched to `KEYFRAME_INTERVAL_FRAMES` (`10`) so
 /// frame-stepping and lookback cuts have identical parity with manual `Alt+D` recordings.
 const REPLAY_KEYFRAME_INTERVAL_FRAMES: &str = KEYFRAME_INTERVAL_FRAMES;
-/// Matches `app/src/shared/recorder-api.ts` (`MAX_CAPTURE_FPS = 120` -> 8.333ms min interval).
-const MIN_CAPTURE_INTERVAL: Duration = Duration::from_micros(8333);
+/// Replay runs continuously and keeps its existing 120 Hz limit.
+const REPLAY_INTERVAL: Duration = Duration::from_micros(8333);
 const ONE_SHOT_WGC_TIMEOUT: Duration = Duration::from_secs(3);
 const FFMPEG_FINALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Number of raw BGRA frames buffered between the WGC callback thread and the FFmpeg writer
@@ -498,17 +498,17 @@ fn resolve_wgc_monitor(
 /// that setting (before build 26100), so leave the interval to Windows there. The border setting
 /// must not get the same treatment: its default draws a border around the browser on screen.
 #[cfg(windows)]
-fn capture_interval(supported: bool) -> windows_capture::settings::MinimumUpdateIntervalSettings {
+fn capture_interval(supported: bool, interval: Duration) -> windows_capture::settings::MinimumUpdateIntervalSettings {
     use windows_capture::settings::MinimumUpdateIntervalSettings;
     if supported {
-        MinimumUpdateIntervalSettings::Custom(MIN_CAPTURE_INTERVAL)
+        MinimumUpdateIntervalSettings::Custom(interval)
     } else {
         MinimumUpdateIntervalSettings::Default
     }
 }
 
 #[cfg(windows)]
-fn supported_capture_interval() -> windows_capture::settings::MinimumUpdateIntervalSettings {
+fn supported_capture_interval(interval: Duration) -> windows_capture::settings::MinimumUpdateIntervalSettings {
     use windows_capture::graphics_capture_api::GraphicsCaptureApi;
     static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     capture_interval(*SUPPORTED.get_or_init(|| {
@@ -517,7 +517,7 @@ fn supported_capture_interval() -> windows_capture::settings::MinimumUpdateInter
             log_warn("[wgc] this Windows has no capture update interval setting; using its default");
         }
         supported
-    }))
+    }), interval)
 }
 
 /// Waits for a one-shot WGC callback to populate `slot` or signal `done` (e.g. window closed),
@@ -1129,7 +1129,7 @@ pub fn run_wgc_recording(
         CursorCaptureSettings::WithoutCursor,
         DrawBorderSettings::WithoutBorder,
         SecondaryWindowSettings::Default,
-        supported_capture_interval(),
+        supported_capture_interval(Duration::ZERO),
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
         make_flags(Some(wt)),
@@ -1593,7 +1593,7 @@ pub fn start_wgc_replay_stream(
         CursorCaptureSettings::WithoutCursor,
         DrawBorderSettings::WithoutBorder,
         SecondaryWindowSettings::Default,
-        supported_capture_interval(),
+        supported_capture_interval(REPLAY_INTERVAL),
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
         make_flags(Some(wt)),
@@ -2082,8 +2082,9 @@ mod tests {
     #[test]
     fn capture_interval_is_left_to_windows_when_unsupported() {
         use windows_capture::settings::MinimumUpdateIntervalSettings as I;
-        assert_eq!(capture_interval(false), I::Default);
-        assert_eq!(capture_interval(true), I::Custom(MIN_CAPTURE_INTERVAL));
+        assert_eq!(capture_interval(false, Duration::ZERO), I::Default);
+        assert_eq!(capture_interval(true, Duration::ZERO), I::Custom(Duration::ZERO));
+        assert_eq!(capture_interval(true, REPLAY_INTERVAL), I::Custom(Duration::from_micros(8333)));
     }
 
     #[test]
