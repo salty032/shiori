@@ -492,6 +492,7 @@ chrome.runtime.onConnect.addListener((port) => {
           if (safeMsg.focused) lastFocusedTabId = tabId
           if (win.left != null) safeMsg.windowLeft = win.left
           if (win.top != null) safeMsg.windowTop = win.top
+          if (win.state) safeMsg.maximized = win.state === 'maximized'
           // Firefox scales window.outerWidth/Height with page zoom. Keep the
           // outer dimensions in the same screen units as windows.get's origin.
           if (win.width > 0 && win.height > 0) {

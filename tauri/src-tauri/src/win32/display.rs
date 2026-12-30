@@ -17,6 +17,7 @@ pub struct PhysicalRect {
 #[derive(Debug, Clone)]
 pub struct DisplayInfo {
     pub physical: PhysicalRect,
+    pub work: PhysicalRect,
     pub dip: DipRect,
     pub scale_factor: f64,
     pub device_name: String,
@@ -115,12 +116,7 @@ pub fn physical_to_dip_rect(displays: &[DisplayInfo], rect: PhysicalRect) -> Dip
             })
         });
     if let Some(d) = matched {
-        DipRect {
-            x: d.dip.x + (rect.x - d.physical.x) as f64 / d.scale_factor,
-            y: d.dip.y + (rect.y - d.physical.y) as f64 / d.scale_factor,
-            width: rect.width as f64 / d.scale_factor,
-            height: rect.height as f64 / d.scale_factor,
-        }
+        d.to_dip(rect)
     } else {
         DipRect {
             x: rect.x as f64,
@@ -131,23 +127,42 @@ pub fn physical_to_dip_rect(displays: &[DisplayInfo], rect: PhysicalRect) -> Dip
     }
 }
 
+impl DisplayInfo {
+    pub fn to_dip(&self, rect: PhysicalRect) -> DipRect {
+        DipRect {
+            x: self.dip.x + (rect.x - self.physical.x) as f64 / self.scale_factor,
+            y: self.dip.y + (rect.y - self.physical.y) as f64 / self.scale_factor,
+            width: rect.width as f64 / self.scale_factor,
+            height: rect.height as f64 / self.scale_factor,
+        }
+    }
+}
+
+struct Monitor {
+    bounds: PhysicalRect,
+    work: PhysicalRect,
+    scale: f64,
+    name: String,
+}
+
 /// Computes DIP bounding boxes from raw physical monitor rects and DPI scale factors
 /// matching Chromium's `ScreenWin` multi-monitor layout (primary monitor anchored at (0,0),
 /// adjacent monitors placed along shared physical edges so mixed-DPI setups never overlap).
-pub fn build_display_infos(raw: &[(PhysicalRect, f64, String)]) -> Vec<DisplayInfo> {
+fn build_display_infos(raw: &[Monitor]) -> Vec<DisplayInfo> {
     if raw.is_empty() {
         return Vec::new();
     }
     let primary_idx = raw
         .iter()
-        .position(|(r, _, _)| r.x == 0 && r.y == 0)
+        .position(|m| m.bounds.x == 0 && m.bounds.y == 0)
         .unwrap_or(0);
-    let primary_scale = raw[primary_idx].1.max(1.0);
+    let primary_scale = raw[primary_idx].scale.max(1.0);
 
     let mut placed: Vec<Option<DisplayInfo>> = vec![None; raw.len()];
-    let (pr, ps, ref pname) = raw[primary_idx];
+    let Monitor { bounds: pr, scale: ps, ref name, work } = raw[primary_idx];
     placed[primary_idx] = Some(DisplayInfo {
         physical: pr,
+        work,
         dip: DipRect {
             x: (pr.x as f64) / ps,
             y: (pr.y as f64) / ps,
@@ -155,7 +170,7 @@ pub fn build_display_infos(raw: &[(PhysicalRect, f64, String)]) -> Vec<DisplayIn
             height: (pr.height as f64) / ps,
         },
         scale_factor: ps,
-        device_name: pname.clone(),
+        device_name: name.clone(),
     });
 
     for _ in 0..raw.len() {
@@ -164,7 +179,7 @@ pub fn build_display_infos(raw: &[(PhysicalRect, f64, String)]) -> Vec<DisplayIn
             if placed[i].is_some() {
                 continue;
             }
-            let (phys, scale, ref dev_name) = raw[i];
+            let Monitor { bounds: phys, scale, ref name, work } = raw[i];
             let scale = scale.max(1.0);
             let dip_w = (phys.width as f64) / scale;
             let dip_h = (phys.height as f64) / scale;
@@ -196,6 +211,7 @@ pub fn build_display_infos(raw: &[(PhysicalRect, f64, String)]) -> Vec<DisplayIn
             if let Some((dx, dy)) = found_origin {
                 placed[i] = Some(DisplayInfo {
                     physical: phys,
+                    work,
                     dip: DipRect {
                         x: dx,
                         y: dy,
@@ -203,7 +219,7 @@ pub fn build_display_infos(raw: &[(PhysicalRect, f64, String)]) -> Vec<DisplayIn
                         height: dip_h,
                     },
                     scale_factor: scale,
-                    device_name: dev_name.clone(),
+                    device_name: name.clone(),
                 });
                 progress = true;
             }
@@ -215,10 +231,11 @@ pub fn build_display_infos(raw: &[(PhysicalRect, f64, String)]) -> Vec<DisplayIn
 
     for i in 0..raw.len() {
         if placed[i].is_none() {
-            let (phys, scale, ref dev_name) = raw[i];
+            let Monitor { bounds: phys, scale, ref name, work } = raw[i];
             let scale = scale.max(1.0);
             placed[i] = Some(DisplayInfo {
                 physical: phys,
+                work,
                 dip: DipRect {
                     x: (phys.x as f64) / primary_scale,
                     y: (phys.y as f64) / primary_scale,
@@ -226,7 +243,7 @@ pub fn build_display_infos(raw: &[(PhysicalRect, f64, String)]) -> Vec<DisplayIn
                     height: (phys.height as f64) / scale,
                 },
                 scale_factor: scale,
-                device_name: dev_name.clone(),
+                device_name: name.clone(),
             });
         }
     }
@@ -249,7 +266,7 @@ pub fn enumerate_displays() -> Vec<DisplayInfo> {
         _rc: *mut RECT,
         data: LPARAM,
     ) -> BOOL {
-        let out = &mut *(data.0 as *mut Vec<(PhysicalRect, f64, String)>);
+        let out = &mut *(data.0 as *mut Vec<Monitor>);
         let mut mi = MONITORINFOEXW::default();
         mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
         if GetMonitorInfoW(hmon, &mut mi.monitorInfo).as_bool() {
@@ -270,14 +287,21 @@ pub fn enumerate_displays() -> Vec<DisplayInfo> {
                 .position(|&c| c == 0)
                 .unwrap_or(mi.szDevice.len());
             let device_name = String::from_utf16_lossy(&mi.szDevice[..end]);
-            out.push((phys, scale, device_name));
+            let area = mi.monitorInfo.rcWork;
+            let work = PhysicalRect {
+                x: area.left,
+                y: area.top,
+                width: area.right - area.left,
+                height: area.bottom - area.top,
+            };
+            out.push(Monitor { bounds: phys, work, scale, name: device_name });
         }
         BOOL(1)
     }
 
-    let mut raw: Vec<(PhysicalRect, f64, String)> = Vec::new();
+    let mut raw = Vec::<Monitor>::new();
     unsafe {
-        let ptr = (&mut raw as *mut Vec<(PhysicalRect, f64, String)>) as isize;
+        let ptr = (&mut raw as *mut Vec<Monitor>) as isize;
         let _ = EnumDisplayMonitors(None, None, Some(callback), LPARAM(ptr));
     }
     build_display_infos(&raw)
@@ -696,10 +720,14 @@ mod tests {
 
     #[test]
     fn mixed_dpi_dual_monitor_places_secondary_without_overlap() {
+        let primary = PhysicalRect { x: 0, y: 0, width: 1920, height: 1080 };
+        let secondary = PhysicalRect { x: 1920, y: 0, width: 3840, height: 2160 };
+        let work = PhysicalRect { y: 80, height: 2080, ..secondary };
         let displays = build_display_infos(&[
-            (PhysicalRect { x: 0, y: 0, width: 1920, height: 1080 }, 1.0, "\\\\.\\DISPLAY1".to_string()),
-            (PhysicalRect { x: 1920, y: 0, width: 3840, height: 2160 }, 2.0, "\\\\.\\DISPLAY2".to_string()),
+            Monitor { bounds: primary, work: primary, scale: 1.0, name: "primary".into() },
+            Monitor { bounds: secondary, work, scale: 2.0, name: "secondary".into() },
         ]);
+        assert_eq!(displays[1].work, work);
         assert_eq!(displays.len(), 2);
         assert_eq!(displays[0].dip.x, 0.0);
         assert_eq!(displays[0].dip.width, 1920.0);

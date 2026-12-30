@@ -116,15 +116,16 @@ const FROM_EXTENSION: { [K in ExtensionMessage['type']]: Required<Extract<Extens
 }
 
 it('再生時刻とコマには実際の送信元タブを付け、接続確認はそのまま中継する', () => {
-  for (const sample of [FROM_EXTENSION.timecode, FROM_EXTENSION.frame]) {
-    expect(background.relay(42, { ...sample, tabId: 3 })).toEqual({ ...sample, tabId: 42 })
-  }
+  const { timecode, frame } = FROM_EXTENSION
+  expect(background.relay(42, { ...timecode, tabId: 3, maximized: true }))
+    .toEqual({ ...timecode, tabId: 42, maximized: false })
+  expect(background.relay(42, { ...frame, tabId: 3 })).toEqual({ ...frame, tabId: 42 })
   expect(background.relay(42, FROM_EXTENSION.ping)).toEqual({ type: 'ping' })
 })
 
 it('別画面で表示中の動画は対象にし、裏タブと最小化したウィンドウは対象から外す', () => {
   const sample = { ...FROM_EXTENSION.timecode, focused: false }
-  expect(loadBackground().relay(42, sample)).toEqual({ ...sample, tabId: 42 })
+  expect(loadBackground().relay(42, sample)).toEqual({ ...sample, tabId: 42, maximized: false })
   for (const bg of [loadBackground(99), loadBackground(42, 'minimized')]) {
     expect(bg.relay(42, sample)).toEqual({ type: 'tab-hidden', tabId: 42 })
   }
@@ -296,7 +297,7 @@ it('別ウィンドウへフォーカスが移っても post-capture は録画�
   const chrome = {
     windows: {
       get(id: number, _opts: unknown, cb: (win: unknown) => void) {
-        cb({ id, state: 'normal', left: id * 10, top: 0, width: 1100, height: 925, tabs: [{ id: activeByWindow.get(id), active: true }] })
+        cb({ id, state: id === 20 ? 'maximized' : 'normal', left: id * 10, top: 0, width: 1100, height: 925, tabs: [{ id: activeByWindow.get(id), active: true }] })
       },
       getLastFocused(_opts: unknown, cb: (win: unknown) => void) {
         cb({ id: lastFocusedWindow })
@@ -344,6 +345,9 @@ it('別ウィンドウへフォーカスが移っても post-capture は録画�
     })
   }
 
+  portHandlers.get(1)!({ ...FROM_EXTENSION.timecode, focused: true })
+  expect(sentToWs.at(-1)).toMatchObject({ tabId: 1, maximized: false })
+
   // 窓 10 (タブ 1) で pre-capture → その後、別モニターの窓 20 (タブ 2) にフォーカスが移った状態で post-capture
   wsMessage({ data: JSON.stringify({ type: 'pre-capture', holdMs: 40000, video: true }) })
   lastFocusedWindow = 20
@@ -358,7 +362,7 @@ it('別ウィンドウへフォーカスが移っても post-capture は録画�
   onAttached(1, { newWindowId: 20 })
   portHandlers.get(1)!({ ...FROM_EXTENSION.timecode, focused: false,
     windowWidth: 880, windowHeight: 740, innerWidth: 867, innerHeight: 666, devicePixelRatio: 1.25 })
-  expect(sentToWs.at(-1)).toMatchObject({ type: 'timecode', tabId: 1, windowLeft: 200,
+  expect(sentToWs.at(-1)).toMatchObject({ type: 'timecode', tabId: 1, windowLeft: 200, maximized: true,
     windowWidth: 1100, windowHeight: 925, innerWidth: 867, innerHeight: 666, devicePixelRatio: 1.25 })
 })
 

@@ -30,6 +30,7 @@ pub struct BrowserWindowRect {
     pub inner_width: f64,
     pub inner_height: f64,
     pub device_pixel_ratio: f64,
+    pub maximized: Option<bool>,
 }
 
 impl From<&TimecodeMessage> for BrowserWindowRect {
@@ -42,6 +43,7 @@ impl From<&TimecodeMessage> for BrowserWindowRect {
             inner_width: msg.inner_width,
             inner_height: msg.inner_height,
             device_pixel_ratio: msg.device_pixel_ratio,
+            maximized: msg.maximized,
         }
     }
 }
@@ -677,7 +679,7 @@ pub(crate) mod tests {
             "type":"timecode", "tabId":tab, "title":"Video", "currentTime":1.0,
             "url":"https://example.com/a", "playing":true,
             "windowLeft":0, "windowTop":0, "windowWidth":1280, "windowHeight":800,
-            "innerWidth":1280, "innerHeight":720, "devicePixelRatio":1,
+            "innerWidth":1280, "innerHeight":720, "devicePixelRatio":1, "maximized":true,
             "videoRect":{"left":0,"top":0,"width":1280,"height":720}
         });
         let Some(ExtensionMessage::Timecode(tc)) = parse_extension_message(&raw.to_string()) else {
@@ -693,9 +695,11 @@ pub(crate) mod tests {
         let mut state = ExtensionStateInner::default();
         assert!(state.update_target(&msg, Instant::now(), false));
         assert_eq!(state.browser_window.unwrap().device_pixel_ratio, 1.25);
+        assert_eq!(state.browser_window.unwrap().maximized, Some(true));
         let bridge = ExtensionBridge::new(WsHub::new(&Default::default()), None);
         bridge.apply_timecode_target(&msg, true);
         assert_eq!(bridge.snapshot_target().2.unwrap().device_pixel_ratio, 1.25);
+        assert_eq!(bridge.snapshot_target().2.unwrap().maximized, Some(true));
     }
 
     pub(crate) fn alternating_tabs() -> Vec<(u64, TimecodeMessage)> {

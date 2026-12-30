@@ -668,43 +668,27 @@ pub fn compute_video_crop(
         height: video.height * zoom,
     };
 
-    // A left-snapped window can extend past the display on the left only.
-    // Its bottom resize border is still present, unlike a maximized window.
-    let frame_past_top = browser.top < display.dip.y;
-    let origin_x = if browser_fullscreen {
-        display.dip.x
-    } else if frame_past_top {
-        browser.left.max(display.dip.x)
+    // The browser reports the outer window including invisible resize borders.
+    // A maximized window fills the Windows work area, which may start away
+    // from the monitor origin (e.g. a taskbar along the top or left).
+    let work = display.to_dip(display.work);
+    // Only older extensions lack the window state. Do not classify a snapped
+    // window as maximized just because its left edge crosses the monitor.
+    let maximized = !browser_fullscreen && browser.maximized.unwrap_or(
+        browser.left < work.x && browser.top < work.y
+            && browser.width >= work.width && browser.height >= work.height,
+    );
+    let (origin_x, origin_y, outer_width, outer_height) = if maximized {
+        (work.x, work.y, work.width, work.height)
+    } else if browser_fullscreen {
+        (display.dip.x, display.dip.y, browser.width, browser.height)
     } else {
-        browser.left
-    };
-    let origin_y = if browser_fullscreen {
-        display.dip.y
-    } else {
-        browser.top.max(display.dip.y)
-    };
-
-    // windows.get includes the invisible resize frame on maximized windows.
-    // A negative origin alone is insufficient (snapped or moved windows).
-    // Older extensions can also send dimensions already excluding that frame.
-    let left = display.dip.x - browser.left;
-    let right = browser.left + browser.width - (display.dip.x + display.dip.width);
-    let top = display.dip.y - browser.top;
-    let framed_max = left > 0.0 && right > 0.0 && top > 0.0
-        && (left - right).abs() <= 1.0 && (left - top).abs() <= 1.0;
-    let (outer_width, outer_height) = if framed_max {
-        (display.dip.width, browser.height - 2.0 * top)
-    } else {
-        (browser.width, browser.height)
+        (browser.left, browser.top, browser.width, browser.height)
     };
     let raw_chrome_x = outer_width - browser.inner_width;
-    let dwm_resize_border = 8.0;
     let is_vertical_tabs = raw_chrome_x >= 40.0;
-    // Edge can have a visible inner border even when maximized.
-    let frame_border = if frame_past_top && (!framed_max || is_vertical_tabs) {
-        0.0
-    } else if is_vertical_tabs {
-        dwm_resize_border
+    let frame_border = if is_vertical_tabs {
+        if maximized { 0.0 } else { 8.0 }
     } else {
         (raw_chrome_x / 2.0).round().max(0.0)
     };
@@ -934,6 +918,7 @@ mod tests {
     fn page_zoom_keeps_video_and_coverage_in_the_same_place() {
         let disp = DisplayInfo {
             physical: PhysicalRect { x: 1920, y: 0, width: 1920, height: 1080 },
+            work: PhysicalRect { x: 1920, y: 0, width: 1920, height: 1032 },
             dip: DipRect { x: 1920.0, y: 0.0, width: 1920.0, height: 1080.0 },
             scale_factor: 1.0,
             device_name: String::new(),
@@ -942,7 +927,7 @@ mod tests {
         // the outer dimensions in DIPs, even though its DOM outerWidth changes.
         let mut win = BrowserWindowRect {
             left: 2300.0, top: 36.0, width: 1100.0, height: 925.0,
-            inner_width: 867.0, inner_height: 619.0, device_pixel_ratio: 1.25,
+            inner_width: 867.0, inner_height: 619.0, device_pixel_ratio: 1.25, maximized: Some(false),
         };
         let vr = VideoRect { left: 40.0, top: 32.0, width: 512.0, height: 384.0 };
         let crop = |win, disp, w, h| compute_video_crop(win, vr, false, w, h, disp).unwrap();
@@ -972,6 +957,7 @@ mod tests {
     fn left_overhang_keeps_the_bottom_border_and_does_not_shift_the_video() {
         let disp = DisplayInfo {
             physical: PhysicalRect { x: 1920, y: 0, width: 1920, height: 1080 },
+            work: PhysicalRect { x: 1920, y: 0, width: 1920, height: 1032 },
             dip: DipRect { x: 1920.0, y: 0.0, width: 1920.0, height: 1080.0 },
             scale_factor: 1.0,
             device_name: String::new(),
@@ -981,7 +967,7 @@ mod tests {
             for dx in [0, 960] {
                 let win = BrowserWindowRect {
                     left: 1912.0 + f64::from(dx), top: 0.0, width: 976.0, height: 1040.0,
-                    inner_width, inner_height, device_pixel_ratio: 1.0,
+                    inner_width, inner_height, device_pixel_ratio: 1.0, maximized: Some(false),
                 };
                 assert_eq!(compute_video_crop(win, vr, false, 1920, 1080, disp.clone()),
                     Some(CropRect { x: x + dx, y, w: 510, h: 382, inset: 1 }));
@@ -993,6 +979,7 @@ mod tests {
     fn maximized_window_excludes_hidden_frame_but_keeps_edge_inner_border() {
         let disp = DisplayInfo {
             physical: PhysicalRect { x: 1920, y: 0, width: 1920, height: 1080 },
+            work: PhysicalRect { x: 1920, y: 0, width: 1920, height: 1032 },
             dip: DipRect { x: 1920.0, y: 0.0, width: 1920.0, height: 1080.0 },
             scale_factor: 1.0,
             device_name: String::new(),
@@ -1002,15 +989,20 @@ mod tests {
         for (iw, ih, x, y) in [(1920., 889., 181, 249), (1912., 948., 185, 186), (1920., 947., 181, 191)] {
             let win = BrowserWindowRect {
                 left: 1912., top: -8., width: 1936., height: 1048.,
-                inner_width: iw, inner_height: ih, device_pixel_ratio: 1.,
+                inner_width: iw, inner_height: ih, device_pixel_ratio: 1., maximized: Some(true),
             };
             assert_eq!(compute_video_crop(win, vr, false, 1920, 1080, disp.clone()),
+                Some(CropRect { x, y, w: 446, h: 334, inset: 1 }));
+            let legacy = BrowserWindowRect { maximized: None, ..win };
+            assert_eq!(compute_video_crop(legacy, vr, false, 1920, 1080, disp.clone()),
                 Some(CropRect { x, y, w: 446, h: 334, inset: 1 }));
             for scale in [1.25, 1.5] {
                 let mut scaled = disp.clone();
                 scaled.scale_factor = scale;
                 scaled.physical.width = (1920.0 * scale) as i32;
                 scaled.physical.height = (1080.0 * scale) as i32;
+                scaled.work.width = scaled.physical.width;
+                scaled.work.height = (1032. * scale) as i32;
                 let target = BrowserWindowRect { device_pixel_ratio: scale, ..win };
                 let crop = compute_video_crop(target, vr, false, scaled.physical.width as u32,
                     scaled.physical.height as u32, scaled).unwrap();
@@ -1021,9 +1013,33 @@ mod tests {
     }
 
     #[test]
+    fn maximization_uses_the_work_area_even_when_it_starts_inside_the_screen() {
+        let disp = DisplayInfo {
+            physical: PhysicalRect { x: 0, y: 0, width: 2560, height: 1440 },
+            work: PhysicalRect { x: 80, y: 0, width: 2480, height: 1440 },
+            dip: DipRect { x: 0., y: 0., width: 2048., height: 1152. },
+            scale_factor: 1.25,
+            device_name: String::new(),
+        };
+        let video = VideoRect { left: 40., top: 24., width: 640., height: 360. };
+        let win = BrowserWindowRect {
+            left: 56., top: -8., width: 2000., height: 1168.,
+            inner_width: 1984., inner_height: 1052., device_pixel_ratio: 1.25,
+            maximized: Some(true),
+        };
+        // 80 physical pixels reserved on the left, 100 DIPs of browser chrome.
+        assert_eq!(compute_video_crop(win, video, false, 2560, 1440, disp.clone()),
+            Some(CropRect { x: 132, y: 157, w: 796, h: 446, inset: 2 }));
+        let normal = BrowserWindowRect { maximized: Some(false), top: 20., ..win };
+        assert_eq!(compute_video_crop(normal, video, false, 2560, 1440, disp),
+            Some(CropRect { x: 132, y: 192, w: 796, h: 446, inset: 2 }));
+    }
+
+    #[test]
     fn computes_fullscreen_crop_without_inset() {
         let disp = DisplayInfo {
             physical: PhysicalRect { x: 0, y: 0, width: 3840, height: 2160 },
+            work: PhysicalRect { x: 0, y: 0, width: 3840, height: 2160 },
             dip: DipRect { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 },
             scale_factor: 2.0,
             device_name: "\\\\.\\DISPLAY1".to_string(),
@@ -1031,7 +1047,7 @@ mod tests {
         let win = BrowserWindowRect {
             left: 0.0, top: 0.0, width: 1920.0, height: 1080.0,
             inner_width: 1920.0, inner_height: 1080.0,
-            device_pixel_ratio: 2.0,
+            device_pixel_ratio: 2.0, maximized: Some(false),
         };
         let vr = VideoRect { left: 0.0, top: 0.0, width: 1920.0, height: 1080.0 };
         let crop = compute_video_crop(win, vr, true, 3840, 2160, disp.clone()).unwrap();

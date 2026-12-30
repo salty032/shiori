@@ -81,6 +81,7 @@ pub struct TimecodeMessage {
     pub inner_width: f64,
     pub inner_height: f64,
     pub device_pixel_ratio: f64,
+    pub maximized: Option<bool>,
     pub video_rect: Option<VideoRect>,
     pub video_size: Option<VideoSize>,
     pub fullscreen: bool,
@@ -697,6 +698,7 @@ fn parse_client_message(raw: &str, client: u64) -> Option<ExtensionMessage> {
                 inner_width,
                 inner_height,
                 device_pixel_ratio,
+                maximized: obj.get("maximized").and_then(Value::as_bool),
                 video_rect: safe_rect(obj.get("videoRect")),
                 video_size: safe_video_size(obj.get("videoSize")),
                 fullscreen: obj.get("fullscreen").and_then(Value::as_bool) == Some(true),
@@ -815,6 +817,7 @@ mod tests {
         match msg {
             ExtensionMessage::Timecode(tc) => {
                 assert_eq!(tc.title, "Test Anime Ep 1");
+                assert_eq!(tc.maximized, None);
                 assert_eq!(tc.paused, Some(true));
                 assert_eq!(tc.current_time, Some(42.5));
                 assert_eq!(tc.video_size.map(|s| s.height), Some(1080.0));
