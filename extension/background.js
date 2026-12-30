@@ -492,6 +492,12 @@ chrome.runtime.onConnect.addListener((port) => {
           if (safeMsg.focused) lastFocusedTabId = tabId
           if (win.left != null) safeMsg.windowLeft = win.left
           if (win.top != null) safeMsg.windowTop = win.top
+          // Firefox scales window.outerWidth/Height with page zoom. Keep the
+          // outer dimensions in the same screen units as windows.get's origin.
+          if (win.width > 0 && win.height > 0) {
+            safeMsg.windowWidth = win.width
+            safeMsg.windowHeight = win.height
+          }
           sendWsMessage(safeMsg)
         })
         return

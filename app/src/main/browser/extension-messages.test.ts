@@ -296,7 +296,7 @@ it('別ウィンドウへフォーカスが移っても post-capture は録画�
   const chrome = {
     windows: {
       get(id: number, _opts: unknown, cb: (win: unknown) => void) {
-        cb({ id, state: 'normal', left: id * 10, top: 0, tabs: [{ id: activeByWindow.get(id), active: true }] })
+        cb({ id, state: 'normal', left: id * 10, top: 0, width: 1100, height: 925, tabs: [{ id: activeByWindow.get(id), active: true }] })
       },
       getLastFocused(_opts: unknown, cb: (win: unknown) => void) {
         cb({ id: lastFocusedWindow })
@@ -356,8 +356,10 @@ it('別ウィンドウへフォーカスが移っても post-capture は録画�
   activeByWindow.set(10, 99)
   activeByWindow.set(20, 1)
   onAttached(1, { newWindowId: 20 })
-  portHandlers.get(1)!({ ...FROM_EXTENSION.timecode, focused: false })
-  expect(sentToWs.at(-1)).toMatchObject({ type: 'timecode', tabId: 1, windowLeft: 200 })
+  portHandlers.get(1)!({ ...FROM_EXTENSION.timecode, focused: false,
+    windowWidth: 880, windowHeight: 740, innerWidth: 867, innerHeight: 666, devicePixelRatio: 1.25 })
+  expect(sentToWs.at(-1)).toMatchObject({ type: 'timecode', tabId: 1, windowLeft: 200,
+    windowWidth: 1100, windowHeight: 925, innerWidth: 867, innerHeight: 666, devicePixelRatio: 1.25 })
 })
 
 describe('アプリ → 拡張：送った項目が 1 つも欠けずにページまで届く', () => {

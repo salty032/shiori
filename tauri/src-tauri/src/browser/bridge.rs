@@ -29,6 +29,21 @@ pub struct BrowserWindowRect {
     pub height: f64,
     pub inner_width: f64,
     pub inner_height: f64,
+    pub device_pixel_ratio: f64,
+}
+
+impl From<&TimecodeMessage> for BrowserWindowRect {
+    fn from(msg: &TimecodeMessage) -> Self {
+        Self {
+            left: msg.window_left,
+            top: msg.window_top,
+            width: msg.window_width,
+            height: msg.window_height,
+            inner_width: msg.inner_width,
+            inner_height: msg.inner_height,
+            device_pixel_ratio: msg.device_pixel_ratio,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -149,14 +164,7 @@ impl ExtensionStateInner {
         });
         self.last_timecode_at = Some(now);
 
-        self.browser_window = Some(BrowserWindowRect {
-            left: msg.window_left,
-            top: msg.window_top,
-            width: msg.window_width,
-            height: msg.window_height,
-            inner_width: msg.inner_width,
-            inner_height: msg.inner_height,
-        });
+        self.browser_window = Some(msg.into());
         self.video_rect = msg.video_rect;
         self.browser_fullscreen = msg.fullscreen;
         self.last_playing = msg.playing;
@@ -475,14 +483,7 @@ impl ExtensionBridge {
                 frame_dur_ms: msg.frame_dur_ms,
             });
             guard.last_timecode_at = Some(Instant::now());
-            guard.browser_window = Some(BrowserWindowRect {
-                left: msg.window_left,
-                top: msg.window_top,
-                width: msg.window_width,
-                height: msg.window_height,
-                inner_width: msg.inner_width,
-                inner_height: msg.inner_height,
-            });
+            guard.browser_window = Some(msg.into());
             guard.video_rect = msg.video_rect;
             guard.browser_fullscreen = msg.fullscreen;
             guard.last_playing = msg.playing;
@@ -683,6 +684,18 @@ pub(crate) mod tests {
             panic!("invalid test timecode")
         };
         tc
+    }
+
+    #[test]
+    fn both_target_updates_keep_the_page_pixel_ratio() {
+        let mut msg = message(1);
+        msg.device_pixel_ratio = 1.25;
+        let mut state = ExtensionStateInner::default();
+        assert!(state.update_target(&msg, Instant::now(), false));
+        assert_eq!(state.browser_window.unwrap().device_pixel_ratio, 1.25);
+        let bridge = ExtensionBridge::new(WsHub::new(&Default::default()), None);
+        bridge.apply_timecode_target(&msg, true);
+        assert_eq!(bridge.snapshot_target().2.unwrap().device_pixel_ratio, 1.25);
     }
 
     pub(crate) fn alternating_tabs() -> Vec<(u64, TimecodeMessage)> {

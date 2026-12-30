@@ -637,7 +637,7 @@ pub fn resolve_capture_height_limit(mode: CaptureResize, source_height: Option<u
     source_height.filter(|&h| h > 0).map_or(cap, |h| h.min(cap))
 }
 
-/// Exact port of `computeVideoCrop` in `app/src/main/capture/capture.ts`.
+/// Window bounds are in screen DIPs. The viewport and video use page CSS pixels.
 pub fn compute_video_crop(
     browser: BrowserWindowRect,
     video: VideoRect,
@@ -650,11 +650,33 @@ pub fn compute_video_crop(
         return None;
     }
     let screenshot_dpr = f64::from(frame_w) / display.dip.width;
+    // Occlusion checks also call this with a DIP-sized frame. The page zoom
+    // depends on the actual display scale, not the output frame's scale.
+    let zoom = browser.device_pixel_ratio / display.scale_factor;
+    if !zoom.is_finite() || zoom <= 0.0 {
+        return None;
+    }
+    let browser = BrowserWindowRect {
+        inner_width: browser.inner_width * zoom,
+        inner_height: browser.inner_height * zoom,
+        ..browser
+    };
+    let video = VideoRect {
+        left: video.left * zoom,
+        top: video.top * zoom,
+        width: video.width * zoom,
+        height: video.height * zoom,
+    };
 
+    // A left-snapped window can extend past the display on the left only.
+    // Its bottom resize border is still present, unlike a maximized window.
+    let frame_past_top = browser.top < display.dip.y;
     let origin_x = if browser_fullscreen {
         display.dip.x
-    } else {
+    } else if frame_past_top {
         browser.left.max(display.dip.x)
+    } else {
+        browser.left
     };
     let origin_y = if browser_fullscreen {
         display.dip.y
@@ -664,9 +686,8 @@ pub fn compute_video_crop(
 
     let raw_chrome_x = browser.width - browser.inner_width;
     let dwm_resize_border = 8.0;
-    let frame_past_edge = browser.left < display.dip.x || browser.top < display.dip.y;
     let is_vertical_tabs = raw_chrome_x >= 40.0;
-    let frame_border = if frame_past_edge {
+    let frame_border = if frame_past_top {
         0.0
     } else if is_vertical_tabs {
         dwm_resize_border
@@ -879,6 +900,65 @@ mod tests {
     }
 
     #[test]
+    fn page_zoom_keeps_video_and_coverage_in_the_same_place() {
+        let disp = DisplayInfo {
+            physical: PhysicalRect { x: 1920, y: 0, width: 1920, height: 1080 },
+            dip: DipRect { x: 1920.0, y: 0.0, width: 1920.0, height: 1080.0 },
+            scale_factor: 1.0,
+            device_name: String::new(),
+        };
+        // Chrome on the secondary monitor. Firefox's windows.get also reports
+        // the outer dimensions in DIPs, even though its DOM outerWidth changes.
+        let mut win = BrowserWindowRect {
+            left: 2300.0, top: 36.0, width: 1100.0, height: 925.0,
+            inner_width: 867.0, inner_height: 619.0, device_pixel_ratio: 1.25,
+        };
+        let vr = VideoRect { left: 40.0, top: 32.0, width: 512.0, height: 384.0 };
+        let crop = |win, disp, w, h| compute_video_crop(win, vr, false, w, h, disp).unwrap();
+        let expected = CropRect { x: 439, y: 220, w: 638, h: 478, inset: 1 };
+        assert_eq!(crop(win, disp.clone(), 1920, 1080), expected);
+        win.inner_width = 1355.0;
+        win.inner_height = 967.0;
+        win.device_pixel_ratio = 0.800000011920929;
+        assert_eq!(crop(win, disp.clone(), 1920, 1080),
+            CropRect { x: 421, y: 206, w: 408, h: 305, inset: 1 });
+
+        // 150% Windows scale and 125% page zoom. A DIP-sized coverage
+        // check must not interpret the monitor scale as additional zoom.
+        let mut scaled = disp;
+        scaled.physical.width = 2880;
+        scaled.physical.height = 1620;
+        scaled.scale_factor = 1.5;
+        win.inner_width = 867.0;
+        win.inner_height = 619.0;
+        win.device_pixel_ratio = 1.875;
+        assert_eq!(crop(win, scaled.clone(), 1920, 1080), expected);
+        assert_eq!(crop(win, scaled, 2880, 1620),
+            CropRect { x: 659, y: 331, w: 956, h: 716, inset: 2 });
+    }
+
+    #[test]
+    fn left_overhang_keeps_the_bottom_border_and_does_not_shift_the_video() {
+        let disp = DisplayInfo {
+            physical: PhysicalRect { x: 1920, y: 0, width: 1920, height: 1080 },
+            dip: DipRect { x: 1920.0, y: 0.0, width: 1920.0, height: 1080.0 },
+            scale_factor: 1.0,
+            device_name: String::new(),
+        };
+        let vr = VideoRect { left: 40.0, top: 32.0, width: 512.0, height: 384.0 };
+        for (inner_width, inner_height, x, y) in [(960.0, 889.0, 41, 176), (952.0, 948.0, 45, 113)] {
+            for dx in [0, 960] {
+                let win = BrowserWindowRect {
+                    left: 1912.0 + f64::from(dx), top: 0.0, width: 976.0, height: 1040.0,
+                    inner_width, inner_height, device_pixel_ratio: 1.0,
+                };
+                assert_eq!(compute_video_crop(win, vr, false, 1920, 1080, disp.clone()),
+                    Some(CropRect { x: x + dx, y, w: 510, h: 382, inset: 1 }));
+            }
+        }
+    }
+
+    #[test]
     fn computes_fullscreen_crop_without_inset() {
         let disp = DisplayInfo {
             physical: PhysicalRect { x: 0, y: 0, width: 3840, height: 2160 },
@@ -889,9 +969,15 @@ mod tests {
         let win = BrowserWindowRect {
             left: 0.0, top: 0.0, width: 1920.0, height: 1080.0,
             inner_width: 1920.0, inner_height: 1080.0,
+            device_pixel_ratio: 2.0,
         };
         let vr = VideoRect { left: 0.0, top: 0.0, width: 1920.0, height: 1080.0 };
-        let crop = compute_video_crop(win, vr, true, 3840, 2160, disp).unwrap();
+        let crop = compute_video_crop(win, vr, true, 3840, 2160, disp.clone()).unwrap();
         assert_eq!(crop, CropRect { x: 0, y: 0, w: 3840, h: 2160, inset: 0 });
+        let zoomed = BrowserWindowRect {
+            inner_width: 1536.0, inner_height: 864.0, device_pixel_ratio: 2.5, ..win
+        };
+        let video = VideoRect { width: 1536.0, height: 864.0, ..vr };
+        assert_eq!(compute_video_crop(zoomed, video, true, 3840, 2160, disp), Some(crop));
     }
 }
