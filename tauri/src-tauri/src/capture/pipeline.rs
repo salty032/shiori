@@ -684,10 +684,24 @@ pub fn compute_video_crop(
         browser.top.max(display.dip.y)
     };
 
-    let raw_chrome_x = browser.width - browser.inner_width;
+    // windows.get includes the invisible resize frame on maximized windows.
+    // A negative origin alone is insufficient (snapped or moved windows).
+    // Older extensions can also send dimensions already excluding that frame.
+    let left = display.dip.x - browser.left;
+    let right = browser.left + browser.width - (display.dip.x + display.dip.width);
+    let top = display.dip.y - browser.top;
+    let framed_max = left > 0.0 && right > 0.0 && top > 0.0
+        && (left - right).abs() <= 1.0 && (left - top).abs() <= 1.0;
+    let (outer_width, outer_height) = if framed_max {
+        (display.dip.width, browser.height - 2.0 * top)
+    } else {
+        (browser.width, browser.height)
+    };
+    let raw_chrome_x = outer_width - browser.inner_width;
     let dwm_resize_border = 8.0;
     let is_vertical_tabs = raw_chrome_x >= 40.0;
-    let frame_border = if frame_past_top {
+    // Edge can have a visible inner border even when maximized.
+    let frame_border = if frame_past_top && (!framed_max || is_vertical_tabs) {
         0.0
     } else if is_vertical_tabs {
         dwm_resize_border
@@ -699,7 +713,7 @@ pub fn compute_video_crop(
     } else {
         frame_border
     };
-    let chrome_h = browser.height - browser.inner_height - frame_border;
+    let chrome_h = outer_height - browser.inner_height - frame_border;
 
     let fills_viewport = video.left <= FULLSCREEN_TOLERANCE_CSS_PX
         && video.top <= FULLSCREEN_TOLERANCE_CSS_PX
@@ -708,12 +722,22 @@ pub fn compute_video_crop(
 
     let adj_vt = if fills_viewport { 0.0 } else { video.top.max(0.0) };
     let adj_vl = if fills_viewport { 0.0 } else { video.left.max(0.0) };
-    let adj_vh = if fills_viewport {
+    // The viewport is rounded in CSS pixels. In fullscreen the actual window
+    // can be one pixel smaller than the display. Never expand past that window.
+    let fullscreen_width = browser_fullscreen
+        && (browser.width - browser.inner_width).abs() <= FULLSCREEN_TOLERANCE_CSS_PX;
+    let fullscreen_height = browser_fullscreen
+        && (browser.height - browser.inner_height).abs() <= FULLSCREEN_TOLERANCE_CSS_PX;
+    let adj_vh = if fullscreen_height && fills_viewport {
+        browser.height
+    } else if fills_viewport {
         browser.inner_height
     } else {
         ((video.top + video.height).min(browser.inner_height) - adj_vt).max(1.0)
     };
-    let adj_vw = if fills_viewport {
+    let adj_vw = if fullscreen_width && fills_viewport {
+        browser.width
+    } else if fills_viewport {
         browser.inner_width
     } else {
         ((video.left + video.width).min(browser.inner_width) - adj_vl).max(1.0)
@@ -721,7 +745,14 @@ pub fn compute_video_crop(
 
     let is_fullscreen =
         browser_fullscreen || (fills_viewport && chrome_h <= FULLSCREEN_TOLERANCE_CSS_PX);
-    let effective_chrome_h = if is_fullscreen { 0.0 } else { chrome_h };
+    // A browser notification bar may remain above the fullscreen document.
+    let effective_chrome_h = if fullscreen_width && !fullscreen_height {
+        (browser.height - browser.inner_height).max(0.0)
+    } else if is_fullscreen {
+        0.0
+    } else {
+        chrome_h
+    };
     let effective_chrome_x = if is_fullscreen { 0.0 } else { chrome_x };
     let inset_px = if is_fullscreen {
         0i32
@@ -959,6 +990,37 @@ mod tests {
     }
 
     #[test]
+    fn maximized_window_excludes_hidden_frame_but_keeps_edge_inner_border() {
+        let disp = DisplayInfo {
+            physical: PhysicalRect { x: 1920, y: 0, width: 1920, height: 1080 },
+            dip: DipRect { x: 1920.0, y: 0.0, width: 1920.0, height: 1080.0 },
+            scale_factor: 1.0,
+            device_name: String::new(),
+        };
+        let vr = VideoRect { left: 180.0, top: 105.0, width: 448.0, height: 336.0 };
+        // Measured viewport and video origins on Chrome, Edge and Firefox.
+        for (iw, ih, x, y) in [(1920., 889., 181, 249), (1912., 948., 185, 186), (1920., 947., 181, 191)] {
+            let win = BrowserWindowRect {
+                left: 1912., top: -8., width: 1936., height: 1048.,
+                inner_width: iw, inner_height: ih, device_pixel_ratio: 1.,
+            };
+            assert_eq!(compute_video_crop(win, vr, false, 1920, 1080, disp.clone()),
+                Some(CropRect { x, y, w: 446, h: 334, inset: 1 }));
+            for scale in [1.25, 1.5] {
+                let mut scaled = disp.clone();
+                scaled.scale_factor = scale;
+                scaled.physical.width = (1920.0 * scale) as i32;
+                scaled.physical.height = (1080.0 * scale) as i32;
+                let target = BrowserWindowRect { device_pixel_ratio: scale, ..win };
+                let crop = compute_video_crop(target, vr, false, scaled.physical.width as u32,
+                    scaled.physical.height as u32, scaled).unwrap();
+                assert_eq!(crop.x, (f64::from(x - 1) * scale).round() as u32 + 2);
+                assert_eq!(crop.y, (f64::from(y - 1) * scale).round() as u32 + 2);
+            }
+        }
+    }
+
+    #[test]
     fn computes_fullscreen_crop_without_inset() {
         let disp = DisplayInfo {
             physical: PhysicalRect { x: 0, y: 0, width: 3840, height: 2160 },
@@ -978,6 +1040,20 @@ mod tests {
             inner_width: 1536.0, inner_height: 864.0, device_pixel_ratio: 2.5, ..win
         };
         let video = VideoRect { width: 1536.0, height: 864.0, ..vr };
-        assert_eq!(compute_video_crop(zoomed, video, true, 3840, 2160, disp), Some(crop));
+        assert_eq!(compute_video_crop(zoomed, video, true, 3840, 2160, disp.clone()), Some(crop));
+        let rounded = BrowserWindowRect {
+            inner_width: 1745., inner_height: 981., device_pixel_ratio: 2.2, ..win
+        };
+        let full = VideoRect { width: 1745., height: 981., ..vr };
+        assert_eq!(compute_video_crop(rounded, full, true, 3840, 2160, disp.clone()), Some(crop));
+        let pillarboxed = VideoRect { left: 218., width: 1309., ..full };
+        let narrow = compute_video_crop(rounded, pillarboxed, true, 3840, 2160, disp.clone()).unwrap();
+        assert_eq!((narrow.x, narrow.w), (480, 2880));
+        let short = BrowserWindowRect { height: 1079., ..rounded };
+        assert_eq!(compute_video_crop(short, full, true, 3840, 2160, disp.clone()).unwrap().h, 2158);
+        let bar = BrowserWindowRect { inner_height: 1024., ..win };
+        let video = VideoRect { left: 277.333, width: 1365.333, height: 1024., ..vr };
+        let crop = compute_video_crop(bar, video, true, 3840, 2160, disp).unwrap();
+        assert_eq!((crop.y, crop.h), (112, 2048));
     }
 }
