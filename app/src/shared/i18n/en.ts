@@ -563,7 +563,7 @@ export const en: Record<keyof typeof ja, string> = {
   'settings.library': 'Library',
   'settings.startOnLogin': 'Start on login',
   'settings.lowMemoryMode': 'Free memory when the window is closed',
-  'settings.lowMemoryModeHint': 'When on, opening the window or starting a recording may take a moment.',
+  'settings.lowMemoryModeHint': 'When this is on, reopening the window may take a moment.',
   'settings.extension': 'Browser extension',
   'settings.extReloadNeeded': 'Reload needed',
   'settings.extConnected': 'Connected',

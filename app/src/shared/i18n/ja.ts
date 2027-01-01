@@ -640,7 +640,7 @@ export const ja = {
   'settings.library': 'ライブラリ',
   'settings.startOnLogin': 'ログイン時に自動で起動する',
   'settings.lowMemoryMode': 'ウィンドウを閉じたらメモリを解放する',
-  'settings.lowMemoryModeHint': 'オンにすると、ウィンドウを開くときや録画を始めるときに少し待つことがあります。',
+  'settings.lowMemoryModeHint': 'オンにすると、ウィンドウを開き直すときに少し時間がかかることがあります。',
   'settings.extension': '拡張機能',
   'settings.extReloadNeeded': '再読み込みが必要',
   'settings.extConnected': '受信中',

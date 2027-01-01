@@ -12,7 +12,7 @@ It is split into the tabs General, Capture, Tags, Data and About.
 **Startup**: turn on **Start on login** to start Shiori when you sign in to Windows.
 
 **Memory**: turn on **Free memory when the window is closed** to use less memory while the window is closed.
-In exchange, opening the window or starting a recording may take a moment.
+Reopening the window may take a moment.
 
 **Browser extension**: shows **Open the extension folder** and whether the extension is connected (**Connected** / **Not connected**).
 When an app update also brought a new extension, it shows **Reload needed**; reload the extension on your browser's extensions page.
