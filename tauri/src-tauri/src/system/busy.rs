@@ -7,6 +7,7 @@ use crate::types::Lang;
 pub enum BusyTaskKind {
     ThumbRepair,
     Trim,
+    ClipStill,
     Export,
     Import,
     LibraryImport,
@@ -22,6 +23,8 @@ impl BusyTaskKind {
         match (self, lang) {
             (BusyTaskKind::ThumbRepair, Lang::Ja) => "サムネイルの修復",
             (BusyTaskKind::ThumbRepair, Lang::En) => "Thumbnail repair",
+            (BusyTaskKind::ClipStill, Lang::Ja) => "動画からの静止画保存",
+            (BusyTaskKind::ClipStill, Lang::En) => "Saving a still from video",
             (BusyTaskKind::Trim, Lang::Ja) => "動画の編集",
             (BusyTaskKind::Trim, Lang::En) => "Video editing",
             (BusyTaskKind::Export, Lang::Ja) => "エクスポート",
@@ -48,7 +51,13 @@ impl BusyTaskKind {
 /// Protects low-memory window close and quit confirmation from silently aborting live work.
 #[derive(Clone, Default)]
 pub struct BusyTasks {
-    counts: Arc<Mutex<HashMap<BusyTaskKind, usize>>>,
+    state: Arc<Mutex<Registry>>,
+}
+
+#[derive(Default)]
+struct Registry {
+    closing: bool,
+    counts: HashMap<BusyTaskKind, usize>,
 }
 
 pub struct BusyGuard {
@@ -63,18 +72,29 @@ impl Drop for BusyGuard {
 }
 
 impl BusyTasks {
-    pub fn begin(&self, kind: BusyTaskKind) -> BusyGuard {
-        if let Ok(mut map) = self.counts.lock() {
-            *map.entry(kind).or_insert(0) += 1;
+    pub fn closing(&self) -> bool {
+        self.state.lock().map_or(true, |s| s.closing)
+    }
+
+    pub fn set_closing(&self, closing: bool) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).closing = closing;
+    }
+
+    pub fn begin(&self, kind: BusyTaskKind) -> Option<BusyGuard> {
+        let mut state = self.state.lock().ok()?;
+        if state.closing {
+            return None;
         }
-        BusyGuard {
+        *state.counts.entry(kind).or_insert(0) += 1;
+        Some(BusyGuard {
             tasks: self.clone(),
             kind,
-        }
+        })
     }
 
     fn end(&self, kind: BusyTaskKind) {
-        if let Ok(mut map) = self.counts.lock() {
+        if let Ok(mut state) = self.state.lock() {
+            let map = &mut state.counts;
             if let Some(c) = map.get_mut(&kind) {
                 if *c <= 1 {
                     map.remove(&kind);
@@ -86,20 +106,20 @@ impl BusyTasks {
     }
 
     pub fn has_active(&self) -> bool {
-        self.counts
+        self.state
             .lock()
-            .map(|m| !m.is_empty())
+            .map(|m| !m.counts.is_empty())
             .unwrap_or(false)
     }
 
     pub fn shutdown_tasks(&self, lang: Lang) -> (Vec<&'static str>, Vec<&'static str>) {
         let mut cancel = Vec::new();
         let mut wait = Vec::new();
-        if let Ok(map) = self.counts.lock() {
-            for &kind in map.keys() {
+        if let Ok(state) = self.state.lock() {
+            for &kind in state.counts.keys() {
                 match kind {
                     BusyTaskKind::ClipSave | BusyTaskKind::ReplaySave => continue,
-                    BusyTaskKind::Trim | BusyTaskKind::ThumbRepair => wait.push(kind.label(lang)),
+                    BusyTaskKind::Trim | BusyTaskKind::ClipStill | BusyTaskKind::ThumbRepair => wait.push(kind.label(lang)),
                     _ => cancel.push(kind.label(lang)),
                 }
             }
@@ -118,8 +138,8 @@ impl BusyTasks {
                 Lang::En => "Recording",
             });
         }
-        if let Ok(map) = self.counts.lock() {
-            for &kind in map.keys() {
+        if let Ok(state) = self.state.lock() {
+            for &kind in state.counts.keys() {
                 let lbl = kind.label(lang);
                 if !labels.contains(&lbl) {
                     labels.push(lbl);
@@ -398,6 +418,20 @@ fn signal_existing_instance(event_name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_waits_for_started_work_and_blocks_new_work_until_update_failure() {
+        let busy = BusyTasks::default();
+        let still = busy.begin(BusyTaskKind::ClipStill).unwrap();
+        busy.set_closing(true);
+        assert_eq!(busy.shutdown_tasks(Lang::Ja), (vec![], vec!["動画からの静止画保存"]));
+        assert!(busy.begin(BusyTaskKind::ModelDownload).is_none());
+        assert!(busy.has_active());
+        drop(still);
+        assert!(!busy.has_active());
+        busy.set_closing(false);
+        assert!(busy.begin(BusyTaskKind::ModelDownload).is_some());
+    }
 
     #[test]
     fn replay_save_blocks_silent_quit_until_guard_drops() {

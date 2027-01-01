@@ -135,13 +135,19 @@ struct InFlightEnsure {
     done_rx: watch::Receiver<Option<Result<(), String>>>,
 }
 
+#[derive(Default)]
+struct Downloads {
+    closing: bool,
+    active: Option<watch::Sender<bool>>,
+}
+
 struct TaggerInner {
     model_dir: PathBuf,
     factory: Arc<dyn SessionFactory>,
     inference: Arc<TokioMutex<InferenceState>>,
     verified_paths: Arc<StdMutex<HashSet<PathBuf>>>,
     ensure_lock: Arc<TokioMutex<Option<InFlightEnsure>>>,
-    active_cancel: Arc<StdMutex<Option<watch::Sender<bool>>>>,
+    downloads: StdMutex<Downloads>,
     idle_generation: Arc<AtomicU64>,
     idle_unload_duration: Duration,
 }
@@ -175,7 +181,7 @@ impl TaggerService {
                 })),
                 verified_paths: Arc::new(StdMutex::new(HashSet::new())),
                 ensure_lock: Arc::new(TokioMutex::new(None)),
-                active_cancel: Arc::new(StdMutex::new(None)),
+                downloads: StdMutex::default(),
                 idle_generation: Arc::new(AtomicU64::new(0)),
                 idle_unload_duration,
             }),
@@ -202,10 +208,14 @@ impl TaggerService {
         self.inner.inference.lock().await.session.is_some()
     }
 
+    pub(crate) fn set_closing(&self, closing: bool) {
+        self.inner.downloads.lock().unwrap_or_else(|e| e.into_inner()).closing = closing;
+    }
+
     /// Cancels any active model download immediately (safe to call synchronously from shutdown/IPC).
     pub fn cancel_model_download(&self) {
-        if let Ok(guard) = self.inner.active_cancel.lock() {
-            if let Some(ref tx) = *guard {
+        if let Ok(guard) = self.inner.downloads.lock() {
+            if let Some(ref tx) = guard.active {
                 let _ = tx.send(true);
             }
         }
@@ -228,18 +238,22 @@ impl TaggerService {
             } else {
                 let (cancel_tx, cancel_rx) = watch::channel(false);
                 let (done_tx, done_rx) = watch::channel::<Option<Result<(), String>>>(None);
+                {
+                    let mut downloads = self.inner.downloads.lock().map_err(|_| "Download canceled")?;
+                    if downloads.closing {
+                        return Err("Download canceled".into());
+                    }
+                    downloads.active = Some(cancel_tx);
+                }
                 *slot = Some(InFlightEnsure {
                     done_rx: done_rx.clone(),
                 });
-                if let Ok(mut ac) = self.inner.active_cancel.lock() {
-                    *ac = Some(cancel_tx);
-                }
 
                 let svc = self.clone();
                 tokio::spawn(async move {
                     let result = svc.load_model_inner(app, cancel_rx).await;
-                    if let Ok(mut ac) = svc.inner.active_cancel.lock() {
-                        *ac = None;
+                    if let Ok(mut ac) = svc.inner.downloads.lock() {
+                        ac.active = None;
                     }
                     {
                         let mut s = svc.inner.ensure_lock.lock().await;
@@ -953,6 +967,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn closing_blocks_model_setup_even_after_cancel_was_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = TaggerService::new(dir.path());
+        service.set_closing(true);
+        service.cancel_model_download();
+        assert_eq!(service.ensure_model(None).await.unwrap_err(), "Download canceled");
+        assert!(service.inner.ensure_lock.lock().await.is_none());
+    }
     use image::{ImageBuffer, Rgb};
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     use tempfile::tempdir;

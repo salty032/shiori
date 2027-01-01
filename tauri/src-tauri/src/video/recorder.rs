@@ -160,6 +160,18 @@ impl VideoRecorder {
         }
     }
 
+    pub(super) fn blocks_replay(&self) -> bool {
+        self.is_in_progress() || self.jobs.closing()
+    }
+
+    pub(crate) fn has_unstopped_recording(&self) -> bool {
+        self.state.lock().is_ok_and(|state| match &*state {
+            RecordingState::Starting { cancel_requested } => !cancel_requested,
+            RecordingState::Recording { stop_flag, .. } => !stop_flag.load(Ordering::SeqCst),
+            RecordingState::Finalizing | RecordingState::Idle => false,
+        })
+    }
+
     pub fn is_in_progress(&self) -> bool {
         self.state
             .lock()
@@ -168,10 +180,6 @@ impl VideoRecorder {
     }
 
     // Call on a worker thread, before tearing down the bridge or launching an installer.
-    pub(crate) fn finish_for_exit(&self) {
-        self.finish_on_shutdown(true);
-    }
-
     pub(crate) fn finish_on_shutdown(&self, discard_active: bool) {
         self.jobs.close(true);
         self.request_stop(discard_active);
@@ -337,7 +345,9 @@ impl VideoRecorder {
                     *g = RecordingState::Idle;
                 }
                 if let Some(st) = self.app.try_state::<AppState>() {
-                    st.replay.resume_after_recording();
+                    if !st.recorder.jobs.closing() {
+                        st.replay.resume_after_recording();
+                    }
                 }
             }
         }
@@ -805,7 +815,7 @@ impl VideoRecorder {
             paused_at_stop = paused.load(Ordering::Acquire);
             busy_guard = app
                 .try_state::<AppState>()
-                .map(|s| s.busy.begin(BusyTaskKind::ClipSave));
+                .and_then(|s| s.busy.begin(BusyTaskKind::ClipSave));
             cleanup.release_ui_and_tray();
             // Restore the player and release the locked recording target before Alt+S.
             discard = self.begin_finalizing();
@@ -1593,19 +1603,36 @@ mod tests {
     }
 
     #[test]
+    fn accepted_stop_is_not_an_unstopped_recording_even_before_finalizing() {
+        let rec = VideoRecorder::default();
+        rec.set_state(RecordingState::Starting { cancel_requested: false });
+        assert!(rec.has_unstopped_recording());
+        rec.set_state(RecordingState::Recording {
+            stop_flag: Arc::new(AtomicBool::new(false)), discard: false,
+        });
+        assert!(rec.has_unstopped_recording());
+        rec.stop_if_active();
+        assert!(!rec.has_unstopped_recording());
+        assert!(rec.is_in_progress());
+        rec.set_state(RecordingState::Finalizing);
+        assert!(!rec.has_unstopped_recording());
+    }
+
+    #[test]
     fn exit_waits_for_replay_save_and_previous_clip_verification() {
         let rec = VideoRecorder::default();
         let verification = rec.jobs.begin().unwrap();
         let replay = rec.jobs.begin().unwrap();
         assert!(!rec.is_in_progress());
         let other = rec.clone();
-        let worker = std::thread::spawn(move || other.finish_for_exit());
+        let worker = std::thread::spawn(move || other.finish_on_shutdown(true));
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while !rec.jobs.closing() {
             assert!(std::time::Instant::now() < deadline);
             std::thread::yield_now();
         }
         assert!(rec.jobs.begin().is_none());
+        assert!(rec.blocks_replay());
         drop(replay);
         assert!(rec.has_clip_jobs());
         assert!(!worker.is_finished());
@@ -1613,6 +1640,7 @@ mod tests {
         worker.join().unwrap();
         assert!(!rec.has_clip_jobs());
         rec.cancel_exit();
+        assert!(!rec.blocks_replay());
         assert!(rec.jobs.begin().is_some());
     }
 
@@ -1635,7 +1663,7 @@ mod tests {
         let flag = Arc::new(AtomicBool::new(false));
         rec.set_state(RecordingState::Recording { stop_flag: flag.clone(), discard: false });
         let other = rec.clone();
-        let worker = std::thread::spawn(move || other.finish_for_exit());
+        let worker = std::thread::spawn(move || other.finish_on_shutdown(true));
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while !flag.load(Ordering::SeqCst) {
             assert!(std::time::Instant::now() < deadline);

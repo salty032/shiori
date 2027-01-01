@@ -33,8 +33,10 @@ impl ExclusiveTaskRun {
         &self.canceled
     }
 
-    pub fn clear_cancel(&self) {
-        self.canceled.store(false, Ordering::SeqCst);
+    // Reserve exclusivity during the picker, but never wait for user input on quit.
+    pub fn start_work(&mut self, busy: &BusyTasks, kind: BusyTaskKind) -> bool {
+        self._busy = busy.begin(kind);
+        self._busy.is_some() && !self.is_canceled()
     }
 }
 
@@ -45,6 +47,11 @@ impl Drop for ExclusiveTaskRun {
 }
 
 impl ExclusiveTask {
+    pub fn try_pick(&self, busy: &BusyTasks) -> Option<ExclusiveTaskRun> {
+        let run = self.try_begin(None)?;
+        (!busy.closing()).then_some(run)
+    }
+
     pub fn try_begin(
         &self,
         busy: Option<(&BusyTasks, BusyTaskKind)>,
@@ -57,12 +64,17 @@ impl ExclusiveTask {
             return None;
         }
         self.canceled.store(false, Ordering::SeqCst);
-        let guard = busy.map(|(b, k)| b.begin(k));
-        Some(ExclusiveTaskRun {
+        let mut run = ExclusiveTaskRun {
             running: self.running.clone(),
             canceled: self.canceled.clone(),
-            _busy: guard,
-        })
+            _busy: None,
+        };
+        if let Some((tasks, kind)) = busy {
+            if !run.start_work(tasks, kind) {
+                return None;
+            }
+        }
+        Some(run)
     }
 
     pub fn cancel(&self) {
@@ -341,6 +353,31 @@ mod tests {
     }
 
     #[test]
+    fn closing_rejects_new_work_and_does_not_wait_for_folder_pickers() {
+        let task = ExclusiveTask::default();
+        let busy = BusyTasks::default();
+        let mut picker = task.try_pick(&busy).unwrap();
+        assert!(!busy.has_active());
+        busy.set_closing(true);
+        task.cancel();
+        assert!(!picker.start_work(&busy, BusyTaskKind::Export));
+        drop(picker);
+        assert!(task.try_pick(&busy).is_none());
+        assert!(task.try_begin(Some((&busy, BusyTaskKind::Import))).is_none());
+        busy.set_closing(false);
+        assert!(task.try_begin(Some((&busy, BusyTaskKind::Import))).is_some());
+    }
+
+    #[test]
+    fn cancel_during_folder_selection_is_not_cleared() {
+        let task = ExclusiveTask::default();
+        let busy = BusyTasks::default();
+        let mut picker = task.try_pick(&busy).unwrap();
+        task.cancel();
+        assert!(!picker.start_work(&busy, BusyTaskKind::LibraryImport));
+    }
+
+    #[test]
     fn exclusive_task_blocks_concurrent_runs_and_resets_cancel() {
         let task = ExclusiveTask::default();
         let busy = BusyTasks::default();
@@ -351,8 +388,6 @@ mod tests {
             assert!(!run.is_canceled());
             task.cancel();
             assert!(run.is_canceled());
-            run.clear_cancel();
-            assert!(!run.is_canceled());
         }
         assert!(!busy.has_active());
         let run2 = task.try_begin(None).unwrap();

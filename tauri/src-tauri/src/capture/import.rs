@@ -39,11 +39,11 @@ fn file_mtime_ms(meta: &std::fs::Metadata) -> Option<i64> {
         .filter(|&ms| ms > 0)
 }
 
-fn collect_import_files(input_paths: &[String]) -> (Vec<PathBuf>, bool) {
+fn collect_import_files(input_paths: &[String], canceled: &dyn Fn() -> bool) -> (Vec<PathBuf>, bool) {
     let mut result = Vec::new();
     let mut truncated = false;
 
-    fn walk(p: &Path, depth: usize, result: &mut Vec<PathBuf>, truncated: &mut bool) {
+    fn walk(p: &Path, depth: usize, result: &mut Vec<PathBuf>, truncated: &mut bool, canceled: &dyn Fn() -> bool) {
         if result.len() >= MAX_IMPORT_FILES {
             *truncated = true;
             return;
@@ -59,14 +59,15 @@ fn collect_import_files(input_paths: &[String]) -> (Vec<PathBuf>, bool) {
             let Ok(rd) = std::fs::read_dir(p) else {
                 return;
             };
-            let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            let mut entries: Vec<PathBuf> = rd.flatten().take_while(|_| !canceled()).map(|e| e.path()).collect();
             entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
             for entry in entries {
+                if canceled() { break; }
                 if result.len() >= MAX_IMPORT_FILES {
                     *truncated = true;
                     break;
                 }
-                walk(&entry, depth + 1, result, truncated);
+                walk(&entry, depth + 1, result, truncated, canceled);
             }
         } else if meta.is_file() {
             if depth == 0 || is_image_ext(p) || is_video_ext(p) {
@@ -76,11 +77,12 @@ fn collect_import_files(input_paths: &[String]) -> (Vec<PathBuf>, bool) {
     }
 
     for raw in input_paths {
+        if canceled() { break; }
         if result.len() >= MAX_IMPORT_FILES {
             truncated = true;
             break;
         }
-        walk(Path::new(raw), 0, &mut result, &mut truncated);
+        walk(Path::new(raw), 0, &mut result, &mut truncated, canceled);
     }
     (result, truncated)
 }
@@ -214,7 +216,7 @@ pub fn run_import_files(
     tagger: &TaggerService,
     file_paths: Vec<String>,
 ) -> ImportFilesResult {
-    let Some(_run) = task.try_begin(Some((busy, BusyTaskKind::Import))) else {
+    let Some(run) = task.try_begin(Some((busy, BusyTaskKind::Import))) else {
         return ImportFilesResult {
             count: 0,
             errors: vec!["import already in progress".to_string()],
@@ -226,13 +228,13 @@ pub fn run_import_files(
         .into_iter()
         .filter(|p| !p.is_empty() && !is_drag_temp_path(Path::new(p)))
         .collect();
-    let (expanded, truncated) = collect_import_files(&filtered);
+    let (expanded, truncated) = collect_import_files(&filtered, &|| run.is_canceled());
 
     let settings = settings_store.get();
     let mut count: i32 = 0;
     let mut errors: Vec<String> = Vec::new();
 
-    for raw_path in expanded {
+    for raw_path in expanded.into_iter().take_while(|_| !run.is_canceled()) {
         let fname = raw_path
             .file_name()
             .and_then(|s| s.to_str())
@@ -387,6 +389,14 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn cancel_stops_directory_walk_without_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("image.png"), b"fixture").unwrap();
+        let paths = [dir.path().to_string_lossy().to_string()];
+        assert_eq!(collect_import_files(&paths, &|| true), (vec![], false));
+    }
+
+    #[test]
     fn collect_import_files_respects_depth_sorting_and_non_media_filtering() {
         let tmp = tempdir().unwrap();
         let sub = tmp.path().join("folder");
@@ -395,7 +405,7 @@ mod tests {
         std::fs::write(sub.join("a.png"), b"x").unwrap();
         std::fs::write(sub.join("readme.txt"), b"x").unwrap();
 
-        let (files, trunc) = collect_import_files(&[sub.to_string_lossy().to_string()]);
+        let (files, trunc) = collect_import_files(&[sub.to_string_lossy().to_string()], &|| false);
         assert!(!trunc);
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].file_name().unwrap(), "a.png");
@@ -403,7 +413,7 @@ mod tests {
 
         // Direct drop of unsupported file IS passed through so caller can report error
         let txt = sub.join("readme.txt");
-        let (direct, _) = collect_import_files(&[txt.to_string_lossy().to_string()]);
+        let (direct, _) = collect_import_files(&[txt.to_string_lossy().to_string()], &|| false);
         assert_eq!(direct.len(), 1);
     }
 }

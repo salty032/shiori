@@ -956,7 +956,7 @@ impl ReplayManager {
                 let settings = settings_store.get();
                 let manual_busy = app
                     .try_state::<crate::commands::AppState>()
-                    .map(|s| s.recorder.is_in_progress())
+                    .map(|s| s.recorder.blocks_replay())
                     .unwrap_or(false);
 
                 if !mgr.can_run(settings.replay_enabled, bridge.hub().has_clients(), manual_busy)
@@ -1127,7 +1127,7 @@ impl ReplayManager {
                             && bridge.snapshot_replay_state().0 != Some(false);
                         let manual_busy = app
                             .try_state::<crate::commands::AppState>()
-                            .is_some_and(|s| s.recorder.is_in_progress());
+                            .is_some_and(|s| s.recorder.blocks_replay());
                         let mut session = ActiveReplaySession {
                             source: tc.source,
                             url: tc.url.clone(),
@@ -1225,7 +1225,7 @@ impl ReplayManager {
 
         let busy = app
             .try_state::<crate::commands::AppState>()
-            .map(|s| s.busy.begin(crate::system::busy::BusyTaskKind::ReplaySave));
+            .and_then(|s| s.busy.begin(crate::system::busy::BusyTaskKind::ReplaySave));
         let mgr = self.clone();
         tauri::async_runtime::spawn(async move {
             let _busy = busy;

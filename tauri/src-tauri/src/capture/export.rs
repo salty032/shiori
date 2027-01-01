@@ -101,7 +101,7 @@ pub fn run_export_images(
         not_converted: None,
     };
 
-    let Some(run) = task.try_begin(Some((busy, BusyTaskKind::Export))) else {
+    let Some(mut run) = task.try_pick(busy) else {
         return canceled_empty();
     };
 
@@ -152,7 +152,9 @@ pub fn run_export_images(
     let Some(dest) = pick_folder_dialog(dialog_title, None, owner_hwnd) else {
         return canceled_empty();
     };
-    run.clear_cancel();
+    if !run.start_work(busy, BusyTaskKind::Export) {
+        return canceled_empty();
+    }
 
     // Read export format once AFTER folder selection so changes mid-export never mix formats
     let to_h264 = settings_store.get().video_export_format == VideoExportFormat::H264;

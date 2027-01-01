@@ -594,7 +594,7 @@ pub fn run_share_export(
         count: None,
         path: None,
     };
-    let Some(run) = task.try_begin(Some((busy, BusyTaskKind::Export))) else {
+    let Some(mut run) = task.try_pick(busy) else {
         return Ok(canceled());
     };
 
@@ -622,7 +622,9 @@ pub fn run_share_export(
     let Some(parent_dir) = pick_folder_dialog(title, None, owner_hwnd) else {
         return Ok(canceled());
     };
-    run.clear_cancel();
+    if !run.start_work(busy, BusyTaskKind::Export) {
+        return Ok(canceled());
+    }
 
     export_to(&parent_dir, db, &settings, &run, &missing, |event| {
         let _ = app.emit("shiori://export-progress", event);
@@ -762,7 +764,7 @@ pub fn run_share_import(
     owner_hwnd: Option<isize>,
     mode: LibraryImportMode,
 ) -> ShareImportResult {
-    let Some(run) = task.try_begin(Some((busy, BusyTaskKind::LibraryImport))) else {
+    let Some(mut run) = task.try_pick(busy) else {
         return ShareImportResult {
             canceled: true,
             count: None,
@@ -783,7 +785,13 @@ pub fn run_share_import(
             errors: None,
         };
     };
-    run.clear_cancel();
+    if !run.start_work(busy, BusyTaskKind::LibraryImport) {
+        return ShareImportResult {
+            canceled: true,
+            count: None,
+            errors: None,
+        };
+    }
 
     import_from(
         &src_dir,

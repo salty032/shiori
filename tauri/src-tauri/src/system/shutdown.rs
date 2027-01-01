@@ -77,7 +77,7 @@ pub fn run_shutdown_teardown(app: &AppHandle) {
 fn confirm_tasks(state: &AppState, update: bool) -> bool {
     let lang = state.settings.get().language;
     let (cancel, wait) = state.busy.shutdown_tasks(lang);
-    let recording = state.recorder.is_in_progress();
+    let recording = state.recorder.has_unstopped_recording();
     if cancel.is_empty() && wait.is_empty() && !(update && recording) {
         return true;
     }
@@ -96,9 +96,9 @@ fn confirm_tasks(state: &AppState, update: bool) -> bool {
             if recording && !update {
                 lines.push("停止していない録画は破棄します。".into());
             }
-            if recording || state.recorder.has_clip_jobs() {
+            if (update && recording) || state.recorder.has_clip_jobs() {
                 lines.push(
-                    if update {
+                    if update && recording {
                         "録画中なら停止して保存し、保存とコマの照合が終わるまで待ちます。"
                     } else {
                         "依頼済みの保存とコマの照合が終わるまで待ちます。"
@@ -133,8 +133,8 @@ fn confirm_tasks(state: &AppState, update: bool) -> bool {
             if recording && !update {
                 lines.push("Any recording still in progress will be discarded.".into());
             }
-            if recording || state.recorder.has_clip_jobs() {
-                lines.push(if update { "Active recording will stop and be saved. Shiori will wait for saving and frame checks." } else { "Shiori will wait for requested saves and frame checks." }.into());
+            if (update && recording) || state.recorder.has_clip_jobs() {
+                lines.push(if update && recording { "Active recording will stop and be saved. Shiori will wait for saving and frame checks." } else { "Shiori will wait for requested saves and frame checks." }.into());
             }
             lines.push(if update { "Update now?" } else { "Quit now?" }.into());
             if update {
@@ -147,14 +147,22 @@ fn confirm_tasks(state: &AppState, update: bool) -> bool {
     show_confirm_dialog_default_no(title, &lines.join("\n\n"))
 }
 
+fn drain_for_exit(state: &AppState, discard_active: bool) {
+    // Stop admission before sending cancellations. A picker returning later
+    // must not start a new job after the last wait.
+    state.busy.set_closing(true);
+    state.tagger.set_closing(true);
+    cancel_active_tasks(state);
+    state.recorder.finish_on_shutdown(discard_active);
+    wait_for_busy_tasks(state);
+}
+
 fn finalize_quit_and_exit(app: &AppHandle) {
     if let Some(st) = app.try_state::<AppState>() {
         if !confirm_tasks(&st, false) {
             return;
         }
-        cancel_active_tasks(&st);
-        st.recorder.finish_for_exit();
-        wait_for_busy_tasks(&st);
+        drain_for_exit(&st, true);
     }
     mark_quitting();
     run_shutdown_teardown(app);
@@ -210,21 +218,21 @@ pub fn request_update_install(app: &AppHandle) -> Result<(), String> {
     if !confirm_tasks(&state, true) {
         return Ok(());
     }
-    cancel_active_tasks(&state);
+    drain_for_exit(&state, false);
 
     // Launch installer BEFORE marking quitting / tearing down hotkeys & WS so any launch error
     // leaves Shiori fully functional instead of a zombie process.
-    state.recorder.finish_on_shutdown(false);
-    wait_for_busy_tasks(&state);
     if let Err(err) = crate::system::updater::spawn_silent_installer(&downloaded, true) {
         state.recorder.cancel_exit();
+        state.replay.resume_after_recording();
+        state.tagger.set_closing(false);
+        state.busy.set_closing(false);
         return Err(err);
     }
     let _ = state.updater.take_downloaded_update();
 
     mark_quitting();
     run_shutdown_teardown(app);
-    wait_for_busy_tasks(&state);
     app.exit(0);
     Ok(())
 }

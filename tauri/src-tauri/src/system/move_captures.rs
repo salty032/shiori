@@ -376,13 +376,13 @@ fn should_send_move_progress(current: usize, total: usize) -> bool {
 
 /// Direct port of `CH.storageChooseRoot` in `app/src/main/ipc/ipc-shell.ts`.
 pub fn run_choose_capture_root(
-    _app: &AppHandle,
+    busy: &BusyTasks,
     db: &ShioriDb,
     settings_store: &SettingsStore,
     task: &ExclusiveTask,
     owner_hwnd: Option<isize>,
 ) -> ChooseCaptureRootResult {
-    let Some(_run) = task.try_begin(None) else {
+    let Some(mut run) = task.try_pick(busy) else {
         return make_err_result("canceled");
     };
 
@@ -396,6 +396,9 @@ pub fn run_choose_capture_root(
         return make_err_result("canceled");
     };
 
+    if !run.start_work(busy, BusyTaskKind::CaptureMove) {
+        return make_err_result("canceled");
+    }
     let chosen = resolve_lexical(&picked);
     if let Some(problem) = check_root_writable(db, &chosen) {
         return make_err_result(problem);
@@ -417,6 +420,9 @@ pub fn run_choose_capture_root(
             bytes: None,
             conflict_path: None,
         };
+    }
+    if run.is_canceled() {
+        return make_err_result("canceled");
     }
     if targets.is_empty() {
         if let Err(err) =
@@ -493,6 +499,9 @@ pub fn run_move_capture_root(
             bytes: None,
             conflict_path: None,
         };
+    }
+    if run.is_canceled() {
+        return make_err_result("canceled");
     }
     if targets.is_empty() {
         if let Err(err) =

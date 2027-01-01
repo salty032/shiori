@@ -501,7 +501,7 @@ pub async fn show_extension_folder(state: State<'_, AppState>) -> Result<(), Str
 
 #[tauri::command]
 pub async fn repair_thumbs(state: State<'_, AppState>) -> Result<RepairThumbsResult, String> {
-    let _busy = state.busy.begin(BusyTaskKind::ThumbRepair);
+    let _busy = state.busy.begin(BusyTaskKind::ThumbRepair).ok_or("Shiori is closing")?;
     let db = state.db.clone();
     let settings = state.settings.get();
     let ffmpeg = state.ffmpeg_path.clone();
@@ -648,7 +648,7 @@ pub async fn save_clip_still(
     let settings = state.settings.get();
     let ffmpeg = state.ffmpeg_path.clone();
     let tagger = state.tagger.clone();
-    let guard = state.busy.begin(crate::system::busy::BusyTaskKind::Trim);
+    let guard = state.busy.begin(BusyTaskKind::ClipStill).ok_or("Shiori is closing")?;
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = guard;
         crate::video::still::save(&app, &db, &settings, &tagger, &ffmpeg, image_id.0, seconds, row)
@@ -827,8 +827,9 @@ pub async fn choose_capture_root(
     let settings = state.settings.clone();
     let task = state.capture_move_task.clone();
     let hwnd = main_window_hwnd(&app);
+    let busy = state.busy.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        run_choose_capture_root(&app, &db, &settings, &task, hwnd)
+        run_choose_capture_root(&busy, &db, &settings, &task, hwnd)
     })
     .await
     .map_err(|e| format!("Choose capture root failed: {e}"))
@@ -860,7 +861,7 @@ pub fn cancel_capture_move(state: State<'_, AppState>) {
 
 #[tauri::command]
 pub async fn tagger_ensure(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    let _busy = state.busy.begin(BusyTaskKind::ModelDownload);
+    let _busy = state.busy.begin(BusyTaskKind::ModelDownload).ok_or("Shiori is closing")?;
     state.tagger.ensure_model(Some(app)).await
 }
 

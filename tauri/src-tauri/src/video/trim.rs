@@ -172,7 +172,9 @@ impl TrimCoordinator {
             set: self.trimming_ids.clone(),
             id: image_id,
         };
-        let _busy_guard = busy.begin(BusyTaskKind::Trim);
+        let Some(_busy_guard) = busy.begin(BusyTaskKind::Trim) else {
+            return trim_failed("canceled");
+        };
 
         let settings = settings_store.get();
         let lang = settings.language;
