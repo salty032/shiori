@@ -70,7 +70,7 @@ export type Theme = 'system' | 'dark' | 'light'
 export type VideoExportFormat = 'original' | 'h264'
 
 // 切り出してから縮小し、動画の外の画素を混ぜない。
-export type CaptureResize = 'fhd' | 'hd'
+export type CaptureResize = 'source' | 'fhd' | 'hd'
 
 export type Settings = {
   thumbnailSize: number
@@ -100,6 +100,7 @@ export type Settings = {
   videoExportFormat: VideoExportFormat
   // Tauri の静止画・録画・リプレイに共通の高さ上限。
   captureResize: CaptureResize
+  videoResize: CaptureResize
   // 撮ったものを置く場所。null は既定（userData/captures）。静止画も録画も同じ場所に入る。
   captureRoot: string | null
   // 過去に使った保存先。**読み出しを許し続けるためだけに持つ。**

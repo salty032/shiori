@@ -631,6 +631,7 @@ impl CaptureCoordinator {
 
 pub fn resolve_capture_height_limit(mode: CaptureResize, source_height: Option<u32>) -> u32 {
     let cap = match mode {
+        CaptureResize::Source => u32::MAX,
         CaptureResize::Fhd => 1080,
         CaptureResize::Hd => 720,
     };
@@ -907,6 +908,8 @@ mod tests {
 
     #[test]
     fn resolves_capture_height_limits_identically() {
+        assert_eq!(resolve_capture_height_limit(CaptureResize::Source, Some(2160)), 2160);
+        assert_eq!(resolve_capture_height_limit(CaptureResize::Source, None), u32::MAX);
         assert_eq!(resolve_capture_height_limit(CaptureResize::Fhd, Some(2160)), 1080);
         assert_eq!(resolve_capture_height_limit(CaptureResize::Fhd, None), 1080);
         assert_eq!(resolve_capture_height_limit(CaptureResize::Fhd, Some(720)), 720);

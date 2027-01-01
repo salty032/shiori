@@ -24,7 +24,8 @@ const DEFAULTS = {
   // 新規インストール時の OS ロケール判定は loadSettings 側の責務）。
   language: 'ja',
   videoExportFormat: 'original',
-  captureResize: 'fhd',
+  captureResize: 'source',
+  videoResize: 'fhd',
   captureRoot: null,
   previousCaptureRoots: [],
   lastRunVersion: null,
@@ -129,12 +130,16 @@ describe('normalizeSettings', () => {
 })
 
 describe('captureResize', () => {
-  it('旧自動は標準に移行', () => expect(normalizeSettings({ captureResize: 'source' }).captureResize).toBe('fhd'))
+  it('旧自動を引き継ぐ', () => expect(normalizeSettings({ captureResize: 'source' }).captureResize).toBe('source'))
   it("'fhd' はそのまま", () => expect(normalizeSettings({ captureResize: 'fhd' }).captureResize).toBe('fhd'))
   it("'hd' はそのまま", () => expect(normalizeSettings({ captureResize: 'hd' }).captureResize).toBe('hd'))
-  it("旧版の 'screen' は標準に移行", () => expect(normalizeSettings({ captureResize: 'screen' }).captureResize).toBe('fhd'))
-  it('知らない値 → 既定', () => expect(normalizeSettings({ captureResize: '4k' }).captureResize).toBe('fhd'))
-  it('未指定 → 既定（水増しを省く）', () => expect(normalizeSettings({}).captureResize).toBe('fhd'))
+  it("旧版の 'screen' は自動に移行", () => expect(normalizeSettings({ captureResize: 'screen' }).captureResize).toBe('source'))
+  it('知らない値 → 既定', () => expect(normalizeSettings({ captureResize: '4k' }).captureResize).toBe('source'))
+  it('未指定 → 既定（水増しを省く）', () => expect(normalizeSettings({}).captureResize).toBe('source'))
+  it('静止画と録画の上限は独立している', () => {
+    expect(normalizeSettings({ captureResize: 'hd' }).videoResize).toBe('fhd')
+    expect(normalizeSettings({ videoResize: 'source' }).videoResize).toBe('source')
+  })
 })
 
 describe('captureRoot', () => {

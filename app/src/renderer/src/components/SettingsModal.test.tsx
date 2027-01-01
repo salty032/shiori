@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import type { ComponentProps } from 'react'
-import { act, cleanup, fireEvent, render } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SETTINGS_DEFAULTS } from '../../../shared/settingsDefaults'
 import SettingsModal from './SettingsModal'
@@ -77,8 +77,18 @@ describe('SettingsModal', () => {
     fireEvent.click(ui.getByText('settings.theme.dark'))
     expect(p.onUpdateSetting).toHaveBeenLastCalledWith('theme', 'dark')
     await act(async () => { fireEvent.click(ui.getByText('settings.tab.data')) })
-    expect(ui.queryByText('settings.captureResize.source')).toBeNull()
-    fireEvent.click(ui.getByText('settings.captureResize.hd'))
+    const still = within(ui.getByRole('group', { name: 'settings.resizeStill' }))
+    const video = within(ui.getByRole('group', { name: 'settings.resizeVideo' }))
+    expect(still.getByText('settings.captureResize.source').getAttribute('aria-pressed')).toBe('true')
+    expect(video.getByText('settings.videoResize.fhd').getAttribute('aria-pressed')).toBe('true')
+    expect(ui.queryByText('settings.videoResize.warning')).toBeNull()
+    fireEvent.click(video.getByText('settings.captureResize.source'))
+    expect(p.onUpdateSetting).toHaveBeenLastCalledWith('videoResize', 'source')
+    ui.rerender(<SettingsModal {...p} settings={{ ...p.settings, videoResize: 'source' }} />)
+    expect(video.getByText('settings.videoResize.warning')).toBeTruthy()
+    ui.rerender(<SettingsModal {...p} settings={{ ...p.settings, videoResize: 'hd' }} />)
+    expect(ui.queryByText('settings.videoResize.warning')).toBeNull()
+    fireEvent.click(still.getByText('settings.captureResize.hd'))
     expect(p.onUpdateSetting).toHaveBeenLastCalledWith('captureResize', 'hd')
     fireEvent.click(ui.getByText('settings.captureResize.fhd'))
     expect(p.onUpdateSetting).toHaveBeenLastCalledWith('captureResize', 'fhd')

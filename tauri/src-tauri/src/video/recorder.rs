@@ -617,7 +617,7 @@ impl VideoRecorder {
         let (wgc_crop, wgc_cfg) = super::input::capture_settings(
             &phys_crop,
             encoder,
-            settings.capture_resize,
+            settings.video_resize,
             supply_fps_est,
             &tc,
         );
@@ -1478,7 +1478,7 @@ fn format_start_doubt_notes(lang: Lang, doubts: StartDoubts) -> String {
 const VIDEO_RESIZE_ASPECT_TOLERANCE: f64 = 0.01;
 
 /// Resolves the target even `(width, height)` for downscaling a recorded video according to
-/// `capture_resize` and the browser's reported stream resolution (`videoWidth x videoHeight`).
+/// `video_resize` and the browser's reported stream resolution (`videoWidth x videoHeight`).
 /// Returns `None` when no downscaling is needed (never upscales).
 pub fn resolve_video_output_size(
     crop_w: u32,
@@ -1821,6 +1821,10 @@ mod tests {
             resolve_video_output_size(1920, 1080, 0, CaptureResize::Hd, vs(1920.0, 1080.0)),
             Some((1280, 720))
         );
+        assert_eq!(resolve_video_output_size(3840, 2160, 0, CaptureResize::Source, None), None);
+        assert_eq!(resolve_video_output_size(3840, 2160, 0, CaptureResize::Source, vs(3840.0, 2160.0)), None);
+        assert_eq!(resolve_video_output_size(1920, 1080, 0, CaptureResize::Source, vs(1280.0, 720.0)), Some((1280, 720)));
+        assert_eq!(resolve_video_output_size(1280, 720, 0, CaptureResize::Source, vs(1920.0, 1080.0)), None);
         assert_eq!(resolve_video_output_size(3840, 2160, 0, CaptureResize::Fhd, None), Some((1920, 1080)));
         // FHD cap on 4K stream on 4K monitor -> 1920x1080
         assert_eq!(

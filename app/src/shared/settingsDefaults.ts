@@ -37,7 +37,8 @@ export const SETTINGS_DEFAULTS: Settings = {
   // 既定は「そのまま」。H.264 は非可逆の作り直しなので、更新しただけで今までと違う
   // ファイルが出るようにはしない（設定で選んだ人にだけ変換が起きる）。
   videoExportFormat: 'original',
-  captureResize: 'fhd',
+  captureResize: 'source',
+  videoResize: 'fhd',
   captureRoot: null,
   previousCaptureRoots: [],
   lastRunVersion: null,

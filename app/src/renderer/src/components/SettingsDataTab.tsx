@@ -14,7 +14,7 @@ import { s } from './settingsStyles'
 
 type Props = {
   active: boolean
-  settings: Pick<Settings, 'captureResize' | 'videoExportFormat'>
+  settings: Pick<Settings, 'captureResize' | 'videoResize' | 'videoExportFormat'>
   storage: StorageInfo | null
   storageLoading: boolean
   storageFailed: boolean
@@ -170,18 +170,33 @@ export default function SettingsDataTab(p: Props) {
               <span style={s.label}>{t('settings.captureResize')}</span>
               <span style={s.hint}>{t('settings.captureResizeHint')}</span>
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: space.x4 }}>
-              {([['fhd', t('settings.captureResize.fhd')], ['hd', t('settings.captureResize.hd')]] as const).map(([value, label]) => {
-                const active = p.settings.captureResize === value
-                return (
-                  <button key={value} onClick={() => p.onUpdateSetting('captureResize', value)} data-current={active ? 'true' : undefined}
-                    style={{ ...s.sizeBtn, background: active ? 'var(--bg-surface-hover)' : 'transparent', color: active ? 'var(--accent-text)' : 'var(--text-secondary)', borderColor: active ? 'var(--accent)' : 'var(--border-default)' }}>
-                    {label}
-                  </button>
-                )
-              })}
-            </div>
           </div>
+          {(['captureResize', 'videoResize'] as const).map(key => {
+            const video = key === 'videoResize'
+            const title = video ? t('settings.resizeVideo') : t('settings.resizeStill')
+            return (
+              <div key={key} role="group" aria-label={title} style={{ ...s.row, flexWrap: 'wrap', rowGap: space.x4 }}>
+                <span style={s.label}>{title}</span>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: space.x4 }}>
+                  {(['source', 'fhd', 'hd'] as const).map(value => {
+                    const active = p.settings[key] === value
+                    const label = value === 'source' ? t('settings.captureResize.source')
+                      : value === 'hd' ? t('settings.captureResize.hd')
+                      : video ? t('settings.videoResize.fhd') : t('settings.captureResize.fhd')
+                    return (
+                      <button key={value} onClick={() => p.onUpdateSetting(key, value)} aria-pressed={active} data-current={active ? 'true' : undefined}
+                        style={{ ...s.sizeBtn, background: active ? 'var(--bg-surface-hover)' : 'transparent', color: active ? 'var(--accent-text)' : 'var(--text-secondary)', borderColor: active ? 'var(--accent)' : 'var(--border-default)' }}>
+                        {label}
+                      </button>
+                    )
+                  })}
+                </div>
+                {video && p.settings.videoResize === 'source' && (
+                  <span role="status" style={{ ...s.hint, width: '100%' }}>{t('settings.videoResize.warning')}</span>
+                )}
+              </div>
+            )
+          })}
         </div>
         {/* 書き出し・読み込み・修復はどれも分単位の作業なのに、「今どれだけあるか」が
             無いまま押すことになっていた。作業ボタンより先に現状を出す。 */}

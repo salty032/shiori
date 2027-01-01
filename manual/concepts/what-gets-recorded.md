@@ -25,7 +25,7 @@ At that moment the extension hides the player's controls, so only the picture is
 The title, playback position, URL, site and capture time are recorded with the image and shown in the details panel.
 If auto tagging is set up, tags are added a moment later ([Tags and auto tagging](../using/tags.md)).
 
-The default limit is 1080p. When Shiori detects the stream’s height, it uses the lower of the two limits.
+Screenshots default to Auto, which limits them to the source resolution when known and otherwise keeps the on-screen size. Recordings and replays default to a 1080p limit.
 If the on-screen image is smaller, Shiori does not enlarge it.
 You can change the limit in Settings → Data → Capture resolution limit ([Settings](../using/settings.md)).
 

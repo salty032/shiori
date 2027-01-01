@@ -78,6 +78,7 @@ pub enum VideoExportFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "lowercase")]
 pub enum CaptureResize {
+    Source,
     Fhd,
     Hd,
 }
@@ -257,6 +258,7 @@ pub struct Settings {
     pub language: Lang,
     pub video_export_format: VideoExportFormat,
     pub capture_resize: CaptureResize,
+    pub video_resize: CaptureResize,
     pub capture_root: Option<String>,
     pub previous_capture_roots: Vec<String>,
     pub last_run_version: Option<String>,
@@ -280,7 +282,8 @@ impl Default for Settings {
             theme: Theme::System,
             language: Lang::Ja,
             video_export_format: VideoExportFormat::Original,
-            capture_resize: CaptureResize::Fhd,
+            capture_resize: CaptureResize::Source,
+            video_resize: CaptureResize::Fhd,
             capture_root: None,
             previous_capture_roots: Vec::new(),
             last_run_version: None,
@@ -303,6 +306,7 @@ pub struct SettingsPatch {
     pub language: Option<Lang>,
     pub video_export_format: Option<VideoExportFormat>,
     pub capture_resize: Option<CaptureResize>,
+    pub video_resize: Option<CaptureResize>,
     pub last_run_version: Option<Option<String>>,
 }
 

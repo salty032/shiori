@@ -140,6 +140,9 @@ impl SettingsStore {
             if let Some(v) = patch.capture_resize {
                 s.capture_resize = v;
             }
+            if let Some(v) = patch.video_resize {
+                s.video_resize = v;
+            }
             if let Some(v) = patch.last_run_version {
                 s.last_run_version = v.and_then(|t| clean_nullable_text(&t));
             }
@@ -450,7 +453,14 @@ pub fn normalize_settings_value(value: &Value) -> Settings {
         _ => VideoExportFormat::Original,
     };
 
+    // 1.9.3 の captureResize は静止画専用。旧 screen も自動へ移す。
     let capture_resize = match obj.get("captureResize").and_then(Value::as_str) {
+        Some("fhd") => CaptureResize::Fhd,
+        Some("hd") => CaptureResize::Hd,
+        _ => CaptureResize::Source,
+    };
+    let video_resize = match obj.get("videoResize").and_then(Value::as_str) {
+        Some("source") => CaptureResize::Source,
         Some("hd") => CaptureResize::Hd,
         _ => CaptureResize::Fhd,
     };
@@ -491,6 +501,7 @@ pub fn normalize_settings_value(value: &Value) -> Settings {
         language,
         video_export_format,
         capture_resize,
+        video_resize,
         capture_root,
         previous_capture_roots,
         last_run_version,
@@ -560,14 +571,22 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn migrates_legacy_capture_resolution_to_standard() {
-        for value in ["source", "screen", "fhd", "unknown"] {
+    fn legacy_screenshot_limits_do_not_change_recording_defaults() {
+        use CaptureResize::{Fhd, Hd, Source};
+        for (value, expected) in [
+            ("source", Source), ("screen", Source), ("fhd", Fhd), ("hd", Hd), ("unknown", Source),
+        ] {
             let settings = normalize_settings_value(&serde_json::json!({"captureResize": value}));
-            assert_eq!(settings.capture_resize, CaptureResize::Fhd);
+            assert_eq!(settings.capture_resize, expected);
+            assert_eq!(settings.video_resize, Fhd);
         }
-        assert_eq!(Settings::default().capture_resize, CaptureResize::Fhd);
-        let hd = normalize_settings_value(&serde_json::json!({"captureResize": "hd"}));
-        assert_eq!(hd.capture_resize, CaptureResize::Hd);
+        assert_eq!(Settings::default().capture_resize, Source);
+        assert_eq!(Settings::default().video_resize, Fhd);
+        for video in [Source, Hd, Fhd] {
+            let settings = normalize_settings_value(&serde_json::json!({"captureResize": "hd", "videoResize": video}));
+            assert_eq!(settings.capture_resize, Hd);
+            assert_eq!(settings.video_resize, video);
+        }
     }
 
     #[test]
@@ -633,6 +652,7 @@ mod tests {
     fn persists_patch_atomically_and_reloads() {
         let tmp = tempdir().unwrap();
         let path = tmp.path().join("settings.json");
+        std::fs::write(&path, r#"{"captureResize":"hd"}"#).unwrap();
         let store = SettingsStore::load(path.clone());
 
         let (updated, persist_failed) = store
@@ -640,6 +660,7 @@ mod tests {
                 thumbnail_size: Some(320),
                 show_ai_tags: Some(true),
                 theme: Some(Theme::Dark),
+                video_resize: Some(CaptureResize::Source),
                 ..Default::default()
             })
             .unwrap();
@@ -648,6 +669,8 @@ mod tests {
         assert!(updated.show_ai_tags);
 
         let reloaded = SettingsStore::load(path).get();
+        assert_eq!(reloaded.capture_resize, CaptureResize::Hd);
+        assert_eq!(reloaded.video_resize, CaptureResize::Source);
         assert_eq!(reloaded.thumbnail_size, 320);
         assert!(reloaded.show_ai_tags);
         assert_eq!(reloaded.theme, Theme::Dark);

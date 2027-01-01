@@ -119,8 +119,13 @@ async function run() {
   await click('データ')
   await until(`document.body.textContent.includes('ライブラリをエクスポート...')`)
   await until(`document.body.textContent.includes('保存解像度の上限') &&
-    ['1080pまで', '720pまで'].every(label =>
+    ['自動', '1080pまで', '1080pまで（推奨）', '720pまで'].every(label =>
       [...document.querySelectorAll('[data-modal] button')].some(b => b.textContent.trim() === label))`)
+  const videoGroup = '[role="group"][aria-label="録画・リプレイ"]'
+  await evaluate(`document.querySelector('${videoGroup} button').click()`)
+  await until(`document.querySelector('${videoGroup} [role="status"]')?.textContent.includes('コマが欠ける')`)
+  await click('1080pまで（推奨）')
+  await until(`!document.querySelector('${videoGroup} [role="status"]')`)
   await evaluate(`void (window.api.shareExport = () => new Promise(resolve => { window.finishSmokeExport = resolve }))`)
   await click('ライブラリをエクスポート...')
   await until(`document.body.textContent.includes('エクスポート中...')`)

@@ -95,9 +95,8 @@ function videoExportFormatValue(value: unknown): Settings['videoExportFormat'] {
   return value === 'h264' ? 'h264' : DEFAULTS.videoExportFormat
 }
 
-// 旧 source・screen と未知の値は標準に移行する。
-function captureResizeValue(value: unknown): Settings['captureResize'] {
-  return value === 'hd' ? 'hd' : DEFAULTS.captureResize
+function captureResizeValue(value: unknown, fallback: Settings['captureResize']): Settings['captureResize'] {
+  return value === 'source' || value === 'hd' || value === 'fhd' ? value : fallback
 }
 
 // 新規インストール時の初期表示言語。app.getLocale() は app ready 前だと空文字を返しうるので、
@@ -183,7 +182,8 @@ export function normalizeSettings(value: unknown): Settings {
     theme: themeValue(data.theme),
     language: languageValue(data.language),
     videoExportFormat: videoExportFormatValue(data.videoExportFormat),
-    captureResize: captureResizeValue(data.captureResize),
+    captureResize: captureResizeValue(data.captureResize, DEFAULTS.captureResize),
+    videoResize: captureResizeValue(data.videoResize, DEFAULTS.videoResize),
     captureRoot: capturePathValue(data.captureRoot),
     previousCaptureRoots: capturePathList(data.previousCaptureRoots),
     lastRunVersion: nullableText(data.lastRunVersion),

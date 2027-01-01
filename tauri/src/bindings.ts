@@ -142,7 +142,7 @@ export type BootInfo_Serialize = {
 	updatedToVersion: string | null,
 };
 
-export type CaptureResize = "fhd" | "hd";
+export type CaptureResize = "source" | "fhd" | "hd";
 
 export type ChooseCaptureRootResult = ChooseCaptureRootResult_Serialize | ChooseCaptureRootResult_Deserialize;
 
@@ -429,6 +429,7 @@ export type SettingsPatch_Deserialize = {
 	language?: Lang | null,
 	videoExportFormat?: VideoExportFormat | null,
 	captureResize?: CaptureResize | null,
+	videoResize?: CaptureResize | null,
 	lastRunVersion?: string | null,
 };
 
@@ -445,6 +446,7 @@ export type SettingsPatch_Serialize = {
 	language: Lang | null,
 	videoExportFormat: VideoExportFormat | null,
 	captureResize: CaptureResize | null,
+	videoResize: CaptureResize | null,
 	lastRunVersion: string | null,
 };
 
@@ -465,6 +467,7 @@ export type Settings_Deserialize = {
 	language?: Lang,
 	videoExportFormat?: VideoExportFormat,
 	captureResize?: CaptureResize,
+	videoResize?: CaptureResize,
 	captureRoot?: string | null,
 	previousCaptureRoots?: string[],
 	lastRunVersion?: string | null,
@@ -487,6 +490,7 @@ export type Settings_Serialize = {
 	language: Lang,
 	videoExportFormat: VideoExportFormat,
 	captureResize: CaptureResize,
+	videoResize: CaptureResize,
 	captureRoot: string | null,
 	previousCaptureRoots: string[],
 	lastRunVersion: string | null,

@@ -108,6 +108,7 @@ function toSettingsPatch(patch: Partial<Settings>): SettingsPatch {
   if (patch.language !== undefined) out.language = patch.language
   if (patch.videoExportFormat !== undefined) out.videoExportFormat = patch.videoExportFormat
   if (patch.captureResize !== undefined) out.captureResize = patch.captureResize
+  if (patch.videoResize !== undefined) out.videoResize = patch.videoResize
   if (patch.lastRunVersion !== undefined) out.lastRunVersion = patch.lastRunVersion
   return out
 }

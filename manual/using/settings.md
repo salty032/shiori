@@ -41,7 +41,11 @@ A drive root cannot be chosen.
 
 **Replay** includes time spent paused. With a 10-second replay, pressing `Alt+R` after pausing the same video for 15 seconds saves about 10 seconds of the last picture without sound. Save right after pausing to keep the action leading up to the pause.
 
-**Capture resolution limit** applies to screenshots, recordings and replays. Choose **Up to 1080p** (default) or **Up to 720p**. For example, if you display a 720p stream at 1080p and Shiori detects the source resolution, either setting saves it at 720p.
+**Capture resolution limit** is set separately for screenshots (default **Auto**) and recordings and replays (default **Up to 1080p**). Both also offer **Up to 720p**.
+
+**Auto** limits captures to the source resolution when known and otherwise keeps the on-screen size. At high resolutions, recording on Auto can drop frames if your PC cannot keep up.
+
+For example, if you display a 720p stream at 1080p and Shiori detects the source resolution, all three options save it at 720p.
 If the source resolution is unknown, Shiori only shrinks the on-screen image if it exceeds the selected limit. Shiori never enlarges smaller images. Changing this setting leaves existing captures and imported files untouched.
 
 **Video export**: the format clips are exported in ([Export formats](../reference/export.md)).

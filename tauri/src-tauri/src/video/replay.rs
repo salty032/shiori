@@ -1037,7 +1037,7 @@ impl ReplayManager {
                 let (wgc_crop, wgc_cfg) = super::input::capture_settings(
                     &phys_crop,
                     encoder,
-                    settings.capture_resize,
+                    settings.video_resize,
                     60.0,
                     &tc,
                 );
@@ -1146,7 +1146,7 @@ impl ReplayManager {
                         };
                         if !mgr.can_run(current.replay_enabled, bridge.hub().has_clients(), manual_busy)
                             || current.replay_seconds != settings.replay_seconds
-                            || current.capture_resize != settings.capture_resize
+                            || current.video_resize != settings.video_resize
                             || !same_target
                         {
                             session.freeze();
