@@ -212,10 +212,33 @@ shioriFolderApplied:
 !macroend
 
 !macro shioriRetarget link
-  !insertmacro IsShortcutTarget "${link}" "$shioriLegacyDir\Shiori.exe"
-  Pop $R8
-  ${If} $R8 = 1
-    !insertmacro SetShortcutTarget "${link}" "$INSTDIR\shiori.exe"
+  ; Electron set both the target and the icon. Keep custom icons, arguments
+  ; and working directories intact, including on unrelated same-name links.
+  !insertmacro ComHlpr_CreateInProcInstance ${CLSID_ShellLink} ${IID_IShellLink} r0 ""
+  ${If} $0 P<> 0
+    ${IUnknown::QueryInterface} $0 '("${IID_IPersistFile}",.r1)'
+    ${If} $1 P<> 0
+      ${IPersistFile::Load} $1 '("${link}",${STGM_READWRITE}).r5'
+      ${If} $5 = 0
+        ${IShellLink::GetPath} $0 '(.r2,${NSIS_MAX_STRLEN},0,4).r5'
+        ${If} $5 = 0
+        ${AndIf} $2 == "$shioriLegacyDir\Shiori.exe"
+          ${IShellLink::GetIconLocation} $0 '(.r3,${NSIS_MAX_STRLEN},.r4)'
+          ${IShellLink::GetWorkingDirectory} $0 '(.r2,${NSIS_MAX_STRLEN})'
+          ${IShellLink::SetPath} $0 '(w "$INSTDIR\shiori.exe")'
+          ${If} $3 == "$shioriLegacyDir\Shiori.exe"
+          ${AndIf} $4 = 0
+            ${IShellLink::SetIconLocation} $0 '(w "$INSTDIR\shiori.exe",0)'
+          ${EndIf}
+          ${If} $2 == $shioriLegacyDir
+            ${IShellLink::SetWorkingDirectory} $0 '(w "$INSTDIR")'
+          ${EndIf}
+          ${IPersistFile::Save} $1 '("${link}",1)'
+        ${EndIf}
+      ${EndIf}
+      ${IUnknown::Release} $1 ""
+    ${EndIf}
+    ${IUnknown::Release} $0 ""
   ${EndIf}
 !macroend
 

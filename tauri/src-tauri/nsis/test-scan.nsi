@@ -12,6 +12,8 @@ OutFile "..\target\scan-test.exe"
 !define SHIORI_MACHINE_UNINST_KEY "Software\Shiori-scan-test-all\uninstall"
 !define SHIORI_DEFAULT_LEGACY_DIR "$PLUGINSDIR\empty"
 !define SHIORI_ELEVATE_VERB "open" ; no permission prompt in the test
+!include LogicLib.nsh
+!include Win\COM.nsh
 !include "hooks.nsh"
 Var CmdLineInstallDir
 !insertmacro NSIS_HOOK_PREFINISHPAGE
@@ -30,6 +32,17 @@ FunctionEnd
   StrCmp $INSTDIR "${expected}" +3
   SetErrorLevel ${code}
   Quit
+!macroend
+
+!macro readLink path
+  !insertmacro ComHlpr_CreateInProcInstance ${CLSID_ShellLink} ${IID_IShellLink} r0 ""
+  ${IUnknown::QueryInterface} $0 '("${IID_IPersistFile}",.r1)'
+  ${IPersistFile::Load} $1 '("${path}",${STGM_READ})'
+  ${IShellLink::GetPath} $0 '(.r8,${NSIS_MAX_STRLEN},0,4)'
+  ${IShellLink::GetIconLocation} $0 '(.r3,${NSIS_MAX_STRLEN},.r4)'
+  ${IShellLink::GetWorkingDirectory} $0 '(.r2,${NSIS_MAX_STRLEN})'
+  ${IUnknown::Release} $1 ""
+  ${IUnknown::Release} $0 ""
 !macroend
 
 Section
@@ -134,5 +147,38 @@ Section
   FileClose $1
   !insertmacro testFolder "$PLUGINSDIR\installed" "" 0 "$PLUGINSDIR\installed" 45
 
+  ; Electron shortcuts explicitly reference the executable as their icon.
+  StrCpy $shioriLegacyDir "$PLUGINSDIR\old"
+  StrCpy $INSTDIR "$PLUGINSDIR\new"
+  CreateDirectory "$INSTDIR"
+  SetOutPath "$shioriLegacyDir"
+  CopyFiles /SILENT "$EXEPATH" "$shioriLegacyDir\Shiori.exe"
+  CopyFiles /SILENT "$EXEPATH" "$INSTDIR\shiori.exe"
+  CreateShortcut "$PLUGINSDIR\old.lnk" "$shioriLegacyDir\Shiori.exe" "" "$shioriLegacyDir\Shiori.exe"
+  CreateShortcut "$PLUGINSDIR\custom.lnk" "$shioriLegacyDir\Shiori.exe" "" "$EXEPATH" 1
+  CreateShortcut "$PLUGINSDIR\other.lnk" "$EXEPATH" "" "$EXEPATH"
+  SetOutPath "$PLUGINSDIR"
+  Rename "$shioriLegacyDir\Shiori.exe" "$PLUGINSDIR\retired.exe"
+  !insertmacro shioriRetarget "$PLUGINSDIR\old.lnk"
+  !insertmacro shioriRetarget "$PLUGINSDIR\custom.lnk"
+  !insertmacro shioriRetarget "$PLUGINSDIR\other.lnk"
+  !insertmacro readLink "$PLUGINSDIR\old.lnk"
+  StrCmp $8 "$INSTDIR\shiori.exe" +3
+  SetErrorLevel 60
+  Quit
+  StrCmp $3 "$INSTDIR\shiori.exe" +3
+  SetErrorLevel 62
+  Quit
+  StrCmp $2 "$INSTDIR" +3
+  SetErrorLevel 63
+  Quit
+  !insertmacro readLink "$PLUGINSDIR\custom.lnk"
+  StrCmp "$3|$4" "$EXEPATH|1" +3
+  SetErrorLevel 64
+  Quit
+  !insertmacro readLink "$PLUGINSDIR\other.lnk"
+  StrCmp $8 "$EXEPATH" +3
+  SetErrorLevel 61
+  Quit
   SetErrorLevel 0
 SectionEnd
