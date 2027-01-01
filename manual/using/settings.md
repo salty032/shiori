@@ -41,7 +41,7 @@ A drive root cannot be chosen.
 
 **Replay** includes time spent paused. With a 10-second replay, pressing `Alt+R` after pausing the same video for 15 seconds saves about 10 seconds of the last picture without sound. Save right after pausing to keep the action leading up to the pause.
 
-**Capture resolution limit** is set separately for screenshots (default **Auto**) and recordings and replays (default **Up to 1080p**). Both also offer **Up to 720p**.
+**Capture resolution limit** is set separately for screenshots (default **Auto**) and recordings and replays (default **Up to 1080p**). If you chose **Up to 720p** in version 1.x, recordings and replays also start with that limit. After the upgrade, changing the screenshot limit leaves the video limit unchanged.
 
 **Auto** limits captures to the source resolution when known and otherwise keeps the on-screen size. At high resolutions, recording on Auto can drop frames if your PC cannot keep up.
 

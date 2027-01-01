@@ -136,9 +136,11 @@ describe('captureResize', () => {
   it("旧版の 'screen' は自動に移行", () => expect(normalizeSettings({ captureResize: 'screen' }).captureResize).toBe('source'))
   it('知らない値 → 既定', () => expect(normalizeSettings({ captureResize: '4k' }).captureResize).toBe('source'))
   it('未指定 → 既定（水増しを省く）', () => expect(normalizeSettings({}).captureResize).toBe('source'))
-  it('静止画と録画の上限は独立している', () => {
-    expect(normalizeSettings({ captureResize: 'hd' }).videoResize).toBe('fhd')
-    expect(normalizeSettings({ videoResize: 'source' }).videoResize).toBe('source')
+  it('旧版の720pは動画にも引き継ぎ、移行後は動画の選択を優先する', () => {
+    expect(normalizeSettings({ captureResize: 'hd' }).videoResize).toBe('hd')
+    expect(normalizeSettings({ captureResize: 'hd', videoResize: 'fhd' }).videoResize).toBe('fhd')
+    expect(normalizeSettings({ captureResize: 'hd', videoResize: 'source' }).videoResize).toBe('source')
+    expect(normalizeSettings({ captureResize: 'source' }).videoResize).toBe('fhd')
   })
 })
 

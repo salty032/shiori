@@ -462,6 +462,8 @@ pub fn normalize_settings_value(value: &Value) -> Settings {
     let video_resize = match obj.get("videoResize").and_then(Value::as_str) {
         Some("source") => CaptureResize::Source,
         Some("hd") => CaptureResize::Hd,
+        // 旧版の720p上限は、動画専用の設定がまだない場合だけ引き継ぐ。
+        None if !obj.contains_key("videoResize") && capture_resize == CaptureResize::Hd => CaptureResize::Hd,
         _ => CaptureResize::Fhd,
     };
 
@@ -571,14 +573,15 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn legacy_screenshot_limits_do_not_change_recording_defaults() {
+    fn legacy_720p_applies_to_recordings_until_video_limit_is_set() {
         use CaptureResize::{Fhd, Hd, Source};
-        for (value, expected) in [
-            ("source", Source), ("screen", Source), ("fhd", Fhd), ("hd", Hd), ("unknown", Source),
+        for (value, still, video) in [
+            ("source", Source, Fhd), ("screen", Source, Fhd), ("fhd", Fhd, Fhd),
+            ("hd", Hd, Hd), ("unknown", Source, Fhd),
         ] {
             let settings = normalize_settings_value(&serde_json::json!({"captureResize": value}));
-            assert_eq!(settings.capture_resize, expected);
-            assert_eq!(settings.video_resize, Fhd);
+            assert_eq!(settings.capture_resize, still);
+            assert_eq!(settings.video_resize, video);
         }
         assert_eq!(Settings::default().capture_resize, Source);
         assert_eq!(Settings::default().video_resize, Fhd);
@@ -654,6 +657,7 @@ mod tests {
         let path = tmp.path().join("settings.json");
         std::fs::write(&path, r#"{"captureResize":"hd"}"#).unwrap();
         let store = SettingsStore::load(path.clone());
+        assert_eq!(store.get().video_resize, CaptureResize::Hd);
 
         let (updated, persist_failed) = store
             .apply_patch(SettingsPatch {

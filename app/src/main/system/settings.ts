@@ -183,7 +183,9 @@ export function normalizeSettings(value: unknown): Settings {
     language: languageValue(data.language),
     videoExportFormat: videoExportFormatValue(data.videoExportFormat),
     captureResize: captureResizeValue(data.captureResize, DEFAULTS.captureResize),
-    videoResize: captureResizeValue(data.videoResize, DEFAULTS.videoResize),
+    videoResize: data.videoResize === undefined && data.captureResize === 'hd'
+      ? 'hd'
+      : captureResizeValue(data.videoResize, DEFAULTS.videoResize),
     captureRoot: capturePathValue(data.captureRoot),
     previousCaptureRoots: capturePathList(data.previousCaptureRoots),
     lastRunVersion: nullableText(data.lastRunVersion),
