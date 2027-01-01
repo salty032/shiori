@@ -2,13 +2,13 @@
 use super::{
     maintenance::plain,
     paths::{is_supported_media_ext, normalized_path_key},
-    updater::{file_sha256, verify_file_sha256},
 };
 use rusqlite::{Connection, OpenFlags};
 use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -18,7 +18,7 @@ fn err(e: impl std::fmt::Display) -> String {
 
 #[derive(Default)]
 struct Plan {
-    files: BTreeMap<PathBuf, (u64, Option<String>)>,
+    files: BTreeMap<PathBuf, (u64, Option<SystemTime>)>,
     kept: usize,
     cache: BTreeMap<PathBuf, u64>,
 }
@@ -35,6 +35,45 @@ fn capture(path: &Path) -> bool {
         return false;
     };
     time.parse::<u64>().is_ok() && uuid::Uuid::parse_str(id).is_ok() && is_supported_media_ext(path)
+}
+
+// Both Electron and Tauri name daily copies Shiori-YYYYMMDD-HHMMSS[-serial].db.
+fn daily_backup(stem: &str) -> bool {
+    let Some(date) = stem.strip_prefix("Shiori-") else {
+        return false;
+    };
+    let Some(stamp) = date.get(..15) else {
+        return false;
+    };
+    let serial = &date[15..];
+    chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S").is_ok()
+        && (serial.is_empty()
+            || serial.strip_prefix('-').is_some_and(|n| {
+                n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u32>().is_ok_and(|v| v >= 2)
+            }))
+}
+
+// Only remove the particular files generated for each type of backup.
+fn backup_files(name: &str) -> &'static [&'static str] {
+    let uuid = |s: &str| uuid::Uuid::parse_str(s).is_ok();
+    if name == "pre-v2" || name.strip_prefix("pre-v2-").is_some_and(uuid) {
+        &["Shiori.db", "settings.json"]
+    } else if crate::db::live_backup::is_live_dir(Path::new(
+        name.strip_prefix("kept-").unwrap_or(name),
+    )) {
+        &["Shiori.db", "changes.db"]
+    } else if name.strip_prefix("kept-").is_some_and(|stem| {
+        stem.strip_prefix("Shiori-").is_some_and(uuid)
+            || stem
+                .get(..stem.len().saturating_sub(37))
+                .is_some_and(|base| {
+                    daily_backup(base) && stem[base.len()..].strip_prefix('-').is_some_and(uuid)
+                })
+    }) {
+        &["Shiori.db"]
+    } else {
+        &[]
+    }
 }
 
 impl Plan {
@@ -97,14 +136,13 @@ impl Plan {
                     self.kept += 1;
                     continue;
                 }
-                // Include edits made before confirmation. Take a fresh snapshot
-                // so changes after confirmation still prevent removal.
-                let Some(digest) = file_sha256(&path) else {
+                // No content scan: compare the size and last write time again at removal.
+                let Ok(meta) = fs::File::open(&path).and_then(|f| f.metadata()) else {
                     self.kept += 1;
                     continue;
                 };
-                let len = fs::metadata(&path).map_err(err)?.len();
-                self.files.insert(path, (len, Some(digest)));
+                self.files
+                    .insert(path, (meta.len(), Some(meta.modified().map_err(err)?)));
             }
         }
         for name in [
@@ -122,22 +160,14 @@ impl Plan {
             for entry in fs::read_dir(backups).map_err(err)? {
                 let p = entry.map_err(err)?.path();
                 let name = p.file_name().unwrap().to_string_lossy();
-                if name
-                    .strip_prefix("Shiori-")
-                    .and_then(|x| x.strip_suffix(".db"))
-                    .is_some_and(|s| {
-                        s.len() >= 15 && s.bytes().all(|b| b.is_ascii_digit() || b == b'-')
-                    })
-                {
+                if name.strip_suffix(".db").is_some_and(daily_backup) {
                     self.add(p)?;
-                } else if ["pre-v2", "latest", "kept"]
-                    .iter()
-                    .any(|s| name == *s || name.starts_with(&format!("{s}-")))
-                    && plain(&p)?
-                    && p.join("Shiori.db").is_file()
-                {
-                    for name in ["Shiori.db", "settings.json", "changes.db"] {
-                        self.add(p.join(name))?;
+                    continue;
+                }
+                let files = backup_files(&name);
+                if !files.is_empty() && plain(&p)? && p.join("Shiori.db").is_file() {
+                    for file in files {
+                        self.add(p.join(file))?;
                     }
                 }
             }
@@ -223,14 +253,13 @@ impl Plan {
             }
         }
         let mut files: Vec<_> = self.files.into_iter().collect();
-        files.sort_by_key(|(p, (_, hash))| (hash.is_none(), p == db));
-        for (p, (len, hash)) in files {
+        files.sort_by_key(|(p, (_, modified))| (modified.is_none(), p == db));
+        for (p, (len, modified)) in files {
             if !plain(&p)? {
                 continue;
             }
-            if fs::metadata(&p).map_err(err)?.len() != len
-                || hash.is_some_and(|h| !verify_file_sha256(&p, &h))
-            {
+            let meta = fs::metadata(&p).map_err(err)?;
+            if meta.len() != len || modified.is_some_and(|t| meta.modified().ok() != Some(t)) {
                 return Err("file changed".into());
             }
             fs::remove_file(p).map_err(err)?;
@@ -284,7 +313,7 @@ fn removal_message(plan: &Plan, ja: bool) -> String {
     let media = plan
         .files
         .values()
-        .filter(|(_, hash)| hash.is_some())
+        .filter(|(_, modified)| modified.is_some())
         .count();
     let bytes: u64 = plan
         .files
@@ -469,6 +498,18 @@ mod tests {
         let unregistered = current.join(super::super::paths::capture_file_name(1237, ".png"));
         fs::copy(&clip, &unregistered).unwrap();
         let collect = || Plan::collect(root, root, true).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _lock = fs::File::options()
+                .read(true)
+                .share_mode(0)
+                .open(&clip)
+                .unwrap();
+            let locked = collect();
+            assert_eq!(locked.kept, 4);
+            assert!(!locked.files.contains_key(&clip));
+        }
         let plan = collect();
         assert_eq!(plan.kept, 3);
         assert!(removal_message(&plan, true).contains("画像・動画 1 件"));
@@ -480,6 +521,12 @@ mod tests {
         let receipt = root.join("approval");
         remove_profile(collect(), root, true, Phase::Prepare(&receipt), |_| true).unwrap();
         fs::write(&clip, b"edit").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&clip)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
         assert!(
             remove_profile(collect(), root, true, Phase::Apply(&receipt), |_| panic!()).is_err()
         );
@@ -492,6 +539,43 @@ mod tests {
     }
 
     #[test]
+    fn backup_cleanup_matches_only_generated_names_and_members() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let backups = root.join("backups");
+        let id = uuid::Uuid::new_v4();
+        let daily = "Shiori-20261231-235959-2";
+        for (name, expected) in [
+            ("latest-personal".to_string(), vec![]),
+            ("kept-manual".to_string(), vec![]),
+            ("pre-v2-mine".to_string(), vec![]),
+            (format!("latest-{id}"), vec!["Shiori.db", "changes.db"]),
+            (format!("kept-latest-{id}"), vec!["Shiori.db", "changes.db"]),
+            (format!("kept-{daily}-{id}"), vec!["Shiori.db"]),
+            (format!("kept-Shiori-{id}"), vec!["Shiori.db"]),
+            (format!("pre-v2-{id}"), vec!["Shiori.db", "settings.json"]),
+            ("pre-v2".into(), vec!["Shiori.db", "settings.json"]),
+        ] {
+            let dir = backups.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            for file in ["Shiori.db", "settings.json", "changes.db"] {
+                fs::write(dir.join(file), b"fixture").unwrap();
+            }
+            let plan = Plan::collect(root, root, true).unwrap();
+            for file in ["Shiori.db", "settings.json", "changes.db"] {
+                assert_eq!(
+                    plan.files.contains_key(&dir.join(file)),
+                    expected.contains(&file)
+                );
+            }
+        }
+        assert!(daily_backup(daily));
+        assert!(daily_backup("Shiori-20261231-235959"));
+        assert!(!daily_backup("Shiori-20261231-235959-mine"));
+        assert!(!daily_backup("Shiori-20261332-250000"));
+    }
+
+    #[test]
     fn changed_after_confirmation_keeps_library() {
         let tmp = tempfile::tempdir().unwrap();
         let db = tmp.path().join("Shiori.db");
@@ -501,7 +585,7 @@ mod tests {
         let mut plan = Plan::default();
         plan.add(db.clone()).unwrap();
         plan.files
-            .insert(p.clone(), (3, super::super::updater::file_sha256(&p)));
+            .insert(p.clone(), (3, Some(SystemTime::UNIX_EPOCH)));
         fs::write(&p, b"new").unwrap();
         assert!(plan.apply(&db).is_err());
         assert!(db.exists() && p.exists());

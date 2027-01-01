@@ -277,7 +277,8 @@ FunctionEnd
 ; Use show readme button in the finish page as a button create a desktop shortcut
 !define MUI_FINISHPAGE_SHOWREADME
 !define MUI_FINISHPAGE_SHOWREADME_TEXT "$(createDesktop)"
-!define MUI_FINISHPAGE_SHOWREADME_FUNCTION CreateOrUpdateDesktopShortcut
+!define MUI_FINISHPAGE_SHOWREADME_FUNCTION ShioriDesktopRequested
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW ShioriFinishShow
 ; Show run app after installation.
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_FUNCTION RunMainBinary
@@ -287,6 +288,29 @@ FunctionEnd
   !insertmacro NSIS_HOOK_PREFINISHPAGE
 !endif
 !insertmacro MUI_PAGE_FINISH
+
+Function ShioriFinishShow
+  ; Keep the fresh-install default. Updates must not resurrect deleted links.
+  ${If} $NoShortcutMode = 1
+  ${OrIf} $UpdateMode = 1
+  ${OrIf} $OldMainBinaryName != ""
+    SendMessage $mui.FinishPage.ShowReadme ${BM_SETCHECK} ${BST_UNCHECKED} 0
+  ${EndIf}
+FunctionEnd
+
+Function ShioriDesktopRequested
+  ${If} $NoShortcutMode = 1
+  ${OrIf} $UpdateMode = 1
+  ${OrIf} $OldMainBinaryName != ""
+    ; Do not replace a custom link or create a duplicate of a shared one.
+    IfFileExists "$DESKTOP\Shiori.lnk" done
+    SetShellVarContext current
+    !insertmacro shioriCreateRequestedLink "$DESKTOP"
+  ${Else}
+    Call CreateOrUpdateDesktopShortcut
+  ${EndIf}
+done:
+FunctionEnd
 
 Function RunMainBinary
   nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""

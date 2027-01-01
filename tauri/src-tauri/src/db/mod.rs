@@ -514,14 +514,12 @@ impl ShioriDb {
         media_type: &str,
         thumb_path: Option<&str>,
     ) -> Result<i64, String> {
-        // Keep moves cheap: a copy keeps this digest. Do file I/O outside the DB lock.
-        let digest = crate::system::updater::file_sha256(Path::new(filepath));
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let host = url.and_then(url_host);
         let search_text = build_search_text(title, None);
         conn.execute(
-            "INSERT INTO images (filepath, captured_at, original_captured_at, title, current_time, url, width, height, memo, media_type, duration, fps, thumb_path, host, source, search_text, managed_sha256)
-             VALUES (?, ?, NULL, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?, ?, 'capture', ?, ?)",
+            "INSERT INTO images (filepath, captured_at, original_captured_at, title, current_time, url, width, height, memo, media_type, duration, fps, thumb_path, host, source, search_text)
+             VALUES (?, ?, NULL, ?, ?, ?, ?, ?, NULL, ?, NULL, NULL, ?, ?, 'capture', ?)",
             params![
                 filepath,
                 captured_at,
@@ -533,8 +531,7 @@ impl ShioriDb {
                 media_type,
                 thumb_path,
                 host,
-                search_text,
-                digest
+                search_text
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -555,14 +552,12 @@ impl ShioriDb {
         fps: Option<f64>,
         thumb_path: Option<&str>,
     ) -> Result<i64, String> {
-        // Keep moves cheap: a copy keeps this digest. Do file I/O outside the DB lock.
-        let digest = crate::system::updater::file_sha256(Path::new(filepath));
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let host = url.and_then(url_host);
         let search_text = build_search_text(title, None);
         conn.execute(
-            "INSERT INTO images (filepath, captured_at, original_captured_at, title, current_time, url, width, height, memo, media_type, duration, fps, thumb_path, host, source, search_text, managed_sha256)
-             VALUES (?, ?, NULL, ?, ?, ?, ?, ?, NULL, 'video', ?, ?, ?, ?, 'capture', ?, ?)",
+            "INSERT INTO images (filepath, captured_at, original_captured_at, title, current_time, url, width, height, memo, media_type, duration, fps, thumb_path, host, source, search_text)
+             VALUES (?, ?, NULL, ?, ?, ?, ?, ?, NULL, 'video', ?, ?, ?, ?, 'capture', ?)",
             params![
                 filepath,
                 captured_at,
@@ -575,8 +570,7 @@ impl ShioriDb {
                 fps,
                 thumb_path,
                 host,
-                search_text,
-                digest
+                search_text
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -624,8 +618,6 @@ impl ShioriDb {
         source: ImageSource,
         edits: MediaEdits<'_>,
     ) -> Result<i64, String> {
-        // Keep moves cheap: a copy keeps this digest. Do file I/O outside the DB lock.
-        let digest = crate::system::updater::file_sha256(Path::new(filepath));
         let mut guard = self.conn.lock().map_err(|e| e.to_string())?;
         let conn = guard.transaction().map_err(|e| e.to_string())?;
         let host = url.and_then(url_host);
@@ -635,8 +627,8 @@ impl ShioriDb {
             ImageSource::Import => "import",
         };
         conn.execute(
-            "INSERT INTO images (filepath, captured_at, original_captured_at, title, current_time, url, width, height, memo, media_type, duration, fps, thumb_path, host, source, search_text, managed_sha256)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO images (filepath, captured_at, original_captured_at, title, current_time, url, width, height, memo, media_type, duration, fps, thumb_path, host, source, search_text)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 filepath,
                 captured_at,
@@ -653,8 +645,7 @@ impl ShioriDb {
                 thumb_path,
                 host,
                 source_str,
-                search_text,
-                digest
+                search_text
             ],
         )
         .map_err(|e| e.to_string())?;

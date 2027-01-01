@@ -345,7 +345,7 @@ impl ShioriDb {
     }
 }
 
-pub(super) fn is_live_dir(dir: &Path) -> bool {
+pub(crate) fn is_live_dir(dir: &Path) -> bool {
     dir.file_name().and_then(|s| s.to_str())
         .and_then(|s| s.strip_prefix(LATEST_PREFIX))
         .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())

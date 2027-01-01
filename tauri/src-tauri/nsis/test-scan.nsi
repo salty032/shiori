@@ -239,4 +239,15 @@ stillRegistered:
 unexpectedFailure:
   SetErrorLevel 83
 doneRemoval:
+  StrCpy $INSTDIR "$PLUGINSDIR\shared-removal"
+  !insertmacro shioriCreateRequestedLink "$PLUGINSDIR"
+  !insertmacro readLink "$PLUGINSDIR\Shiori.lnk"
+  StrCmp $8 "$INSTDIR\shiori.exe" +3
+  SetErrorLevel 84
+  Quit
+  StrCpy $INSTDIR "$PLUGINSDIR\other"
+  !insertmacro shioriCreateRequestedLink "$PLUGINSDIR"
+  !insertmacro readLink "$PLUGINSDIR\Shiori.lnk"
+  StrCmp $8 "$PLUGINSDIR\shared-removal\shiori.exe" +2
+  SetErrorLevel 85
 SectionEnd

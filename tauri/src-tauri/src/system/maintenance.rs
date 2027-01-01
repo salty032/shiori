@@ -4,6 +4,7 @@ use std::{
     collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -113,13 +114,35 @@ fn payload_files(root: &Path) -> Result<Vec<String>> {
 
 // A running image can be renamed on Windows. Probe write access without
 // truncating it, plus delete sharing for every file that will be retired.
-fn check_available(path: &Path) -> Result<()> {
+fn wait_for_access<T>(
+    remaining: &mut Duration,
+    executable: bool,
+    mut probe: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    loop {
+        match probe() {
+            Err(e)
+                if !remaining.is_zero()
+                    && (matches!(e.raw_os_error(), Some(32 | 33))
+                        || (executable && e.raw_os_error() == Some(5))) =>
+            {
+                let start = Instant::now();
+                std::thread::sleep((*remaining).min(Duration::from_millis(200)));
+                *remaining = remaining.saturating_sub(start.elapsed());
+            }
+            result => return result,
+        }
+    }
+}
+
+fn check_available(path: &Path, remaining: &mut Duration) -> Result<()> {
     let executable = path
         .file_name()
         .is_some_and(|n| n.eq_ignore_ascii_case("shiori.exe"));
-    probe_access(path, executable)
+    wait_for_access(remaining, executable, || probe_access(path, executable))
+        .map_err(|e| format!("in use: {}: {e}", path.display()))
 }
-fn probe_access(path: &Path, executable: bool) -> Result<()> {
+fn probe_access(path: &Path, executable: bool) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -130,8 +153,7 @@ fn probe_access(path: &Path, executable: bool) -> Result<()> {
         fs::OpenOptions::new()
             .access_mode(access)
             .share_mode(0)
-            .open(path)
-            .map_err(|e| format!("in use: {}: {e}", path.display()))?;
+            .open(path)?;
     }
     Ok(())
 }
@@ -140,11 +162,52 @@ fn matches_payload(payload: &Path, name: &str, file: &Path) -> bool {
     super::updater::file_sha256(&payload.join(name)).is_some_and(|h| verify_file_sha256(file, &h))
 }
 
+const JOURNAL: &str = ".shiori-migration.json";
+
+fn migration_record(
+    old: &Path,
+    dest: &Path,
+    payload: &Path,
+    known: &BTreeMap<String, String>,
+) -> Result<Vec<u8>> {
+    let mut files = BTreeMap::new();
+    for name in payload_files(payload)? {
+        let hash =
+            super::updater::file_sha256(&payload.join(&name)).ok_or("cannot read payload")?;
+        files.insert(name, hash);
+    }
+    serde_json::to_vec(&(
+        normalized_path_key(old),
+        normalized_path_key(dest),
+        &known["uninstall shiori.exe"],
+        files,
+    ))
+    .map_err(err)
+}
+
+// Never take paths or deletion instructions from a file in the destination.
+fn recorded(dest: &Path, expected: &[u8]) -> Result<bool> {
+    let p = dest.join(JOURNAL);
+    if !plain(&p)? {
+        return Ok(false);
+    }
+    let meta = fs::metadata(&p).map_err(err)?;
+    if !meta.is_file()
+        || meta.len() != expected.len() as u64
+        || fs::read(p).map_err(err)? != expected
+    {
+        return Err("destination already in use: migration record".into());
+    }
+    Ok(true)
+}
+
 fn preflight(
     old: &Path,
     dest: &Path,
     payload: &Path,
     known: &BTreeMap<String, String>,
+    journal: bool,
+    remaining: &mut Duration,
 ) -> Result<()> {
     if !plain(old)? || !plain(dest)? || old.parent().is_none() || dest.parent().is_none() {
         return Err("invalid installation directory".into());
@@ -158,10 +221,11 @@ fn preflight(
     let new_exe = dest.join("shiori.exe");
     // Only resume the exact same installer. Neither the existence of an exe
     // nor its filename is enough to trust other files at the destination.
-    let resuming = plain(&new_exe)? && matches_payload(payload, "shiori.exe", &new_exe);
+    let exe_matches = plain(&new_exe)? && matches_payload(payload, "shiori.exe", &new_exe);
+    let resuming = journal || exe_matches;
     if plain(&exe)? {
-        check_available(&exe)?;
-        if !(same && resuming) && !verify_file_sha256(&exe, &known["shiori.exe"]) {
+        check_available(&exe, remaining)?;
+        if !(same && exe_matches) && !verify_file_sha256(&exe, &known["shiori.exe"]) {
             return Err("unsupported legacy version".into());
         }
     } else if !resuming {
@@ -169,11 +233,16 @@ fn preflight(
     }
     for (name, sha) in known {
         let p = old.join(name);
-        if plain(&p)?
-            && p.is_file()
-            && super::updater::file_sha256(&p).ok_or("cannot read legacy file")? == *sha
-        {
-            check_available(&p)?;
+        if plain(&p)? && p.is_file() {
+            let hash = super::updater::file_sha256(&p)
+                .or_else(|| {
+                    drop(wait_for_access(remaining, false, || fs::File::open(&p)).ok()?);
+                    super::updater::file_sha256(&p)
+                })
+                .ok_or_else(|| format!("in use: {}", p.display()))?;
+            if hash == *sha {
+                check_available(&p, remaining)?;
+            }
         }
     }
     for name in payload_files(payload)? {
@@ -182,7 +251,7 @@ fn preflight(
             continue;
         }
         if resuming && matches_payload(payload, &name, &p) {
-            check_available(&p)?;
+            check_available(&p, remaining)?;
             continue;
         }
         if !same
@@ -204,7 +273,19 @@ fn install_legacy(
     payload: &Path,
     known: &BTreeMap<String, String>,
 ) -> Result<()> {
-    preflight(old, dest, payload, known)?;
+    install_with_wait(old, dest, payload, known, Duration::from_secs(10))
+}
+
+fn install_with_wait(
+    old: &Path,
+    dest: &Path,
+    payload: &Path,
+    known: &BTreeMap<String, String>,
+    mut remaining: Duration,
+) -> Result<()> {
+    let record = migration_record(old, dest, payload, known)?;
+    let resume = recorded(dest, &record)?;
+    preflight(old, dest, payload, known, resume, &mut remaining)?;
     let names = payload_files(payload)?;
     let staging = tempfile::Builder::new()
         .prefix(".shiori-install-")
@@ -218,7 +299,16 @@ fn install_legacy(
         fs::create_dir_all(path.parent().unwrap()).map_err(err)?;
         fs::copy(payload.join(name), path).map_err(err)?;
     }
-    preflight(old, dest, payload, known)?;
+    preflight(old, dest, payload, known, resume, &mut remaining)?;
+    if !resume {
+        use std::io::Write;
+        let mut marker = tempfile::NamedTempFile::new_in(stage).map_err(err)?;
+        marker.write_all(&record).map_err(err)?;
+        marker.as_file().sync_all().map_err(err)?;
+        marker.persist_noclobber(dest.join(JOURNAL)).map_err(err)?;
+    } else if !recorded(dest, &record)? {
+        return Err("missing migration record".into());
+    }
     let apply = || -> Result<()> {
         for name in names.iter().filter(|n| *n != "uninstall.exe") {
             let path = dest.join(name);
@@ -287,6 +377,7 @@ fn cleanup_legacy(old: &Path, dest: &Path, payload: &Path) -> Result<()> {
             return Err(format!("installation incomplete: {name}"));
         }
     }
+    let record = migration_record(old, dest, payload, &known)?;
     retire_legacy(
         old,
         &known,
@@ -301,7 +392,11 @@ fn cleanup_legacy(old: &Path, dest: &Path, payload: &Path) -> Result<()> {
             }
             Ok(())
         },
-    )
+    )?;
+    if recorded(dest, &record) == Ok(true) {
+        let _ = fs::remove_file(dest.join(JOURNAL));
+    }
+    Ok(())
 }
 
 // A late lock after preflight must not leave a half-deleted installation.
@@ -458,7 +553,10 @@ mod tests {
     fn running_image_is_not_replaceable() {
         // Exercise the real Windows image mapping, not just an open data handle.
         let current = std::env::current_exe().unwrap();
-        assert!(probe_access(&current, true).is_err());
+        assert!(matches!(
+            probe_access(&current, true).unwrap_err().raw_os_error(),
+            Some(32 | 33 | 5)
+        ));
     }
 
     #[test]
@@ -493,10 +591,34 @@ mod tests {
                     .unwrap()
             };
             let held = lock();
-            assert!(install_legacy(&old, &dest, &payload, &known).is_err());
+            assert!(
+                install_with_wait(&old, &dest, &payload, &known, Duration::from_millis(40))
+                    .is_err()
+            );
+            assert!(!dest.join(JOURNAL).exists());
             assert_eq!(fs::read(old.join("shiori.exe")).unwrap(), b"old");
             assert!(!dest.join("ffmpeg.exe").exists());
-            drop(held);
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(350));
+                drop(held);
+            });
+            install_legacy(&old, &dest, &payload, &known).unwrap();
+            release.join().unwrap();
+            // Recreate an interruption after ffmpeg.exe but before the main exe.
+            fs::remove_file(dest.join("shiori.exe")).unwrap();
+            if !moved {
+                fs::write(old.join("shiori.exe"), b"old").unwrap();
+            }
+            let record = fs::read(dest.join(JOURNAL)).unwrap();
+            fs::write(dest.join(JOURNAL), b"mine").unwrap();
+            assert!(install_legacy(&old, &dest, &payload, &known).is_err());
+            assert_eq!(fs::read(dest.join(JOURNAL)).unwrap(), b"mine");
+            fs::remove_file(dest.join(JOURNAL)).unwrap();
+            assert!(install_legacy(&old, &dest, &payload, &known).is_err());
+            fs::write(dest.join(JOURNAL), record).unwrap();
+            fs::write(payload.join("uninstall.exe"), b"other").unwrap();
+            assert!(install_legacy(&old, &dest, &payload, &known).is_err());
+            fs::write(payload.join("uninstall.exe"), b"new").unwrap();
             install_legacy(&old, &dest, &payload, &known).unwrap();
             fs::copy(payload.join("uninstall.exe"), dest.join("uninstall.exe")).unwrap();
             let retire = || retire_legacy(&old, &known, |n| !moved && n == "shiori.exe", || Ok(()));

@@ -204,6 +204,16 @@ shioriFolderApplied:
 !macroend
 !endif
 
+; Only called for an explicit choice on the interactive finish page.
+!macro shioriCreateRequestedLink desktop
+  ${IfNot} ${FileExists} "${desktop}\Shiori.lnk"
+    CreateShortcut "${desktop}\Shiori.lnk" "$INSTDIR\shiori.exe"
+    !ifmacrodef SetLnkAppUserModelId
+      !insertmacro SetLnkAppUserModelId "${desktop}\Shiori.lnk"
+    !endif
+  ${EndIf}
+!macroend
+
 !macro shioriHelper
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
