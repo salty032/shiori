@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Manager};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 use crate::browser::hotkey::to_tauri_shortcut;
 use crate::commands::AppState;
@@ -53,7 +53,40 @@ fn clip_register_err(lang: Lang, hotkey: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Capture,
+    Clip,
+    Replay,
+}
+
 impl HotkeyRegistry {
+    // Only active shortcuts own a key. In particular, disabled replay reserves nothing.
+    fn check_conflict(&self, target: Action, key: &str, lang: Lang) -> Result<(), String> {
+        let requested = to_tauri_shortcut(key).parse::<Shortcut>().ok();
+        for (action, slot, ja, en) in [
+            (Action::Capture, &self.capture_shortcut, "静止画の撮影", "taking screenshots"),
+            (Action::Clip, &self.clip_shortcut, "録画", "recording"),
+            (Action::Replay, &self.replay_shortcut, "リプレイの保存", "saving replays"),
+        ] {
+            if action == target {
+                continue;
+            }
+            let Some(owner_key) = slot.lock().ok().and_then(|s| s.clone()) else {
+                continue;
+            };
+            if owner_key.eq_ignore_ascii_case(key)
+                || requested.is_some_and(|k| to_tauri_shortcut(&owner_key).parse::<Shortcut>().ok() == Some(k))
+            {
+                return Err(match lang {
+                    Lang::Ja => format!("{key} は{ja}に使用されています。別のキーを指定してください。"),
+                    Lang::En => format!("{key} is already used for {en}. Choose a different shortcut."),
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub fn is_capture_registered(&self) -> bool {
         self.capture_shortcut
             .lock()
@@ -180,6 +213,7 @@ impl HotkeyRegistry {
         normalized_hotkey: &str,
         lang: Lang,
     ) -> Result<(), String> {
+        self.check_conflict(Action::Capture, normalized_hotkey, lang)?;
         let tauri_str = to_tauri_shortcut(normalized_hotkey);
         let gs = app.global_shortcut();
 
@@ -231,17 +265,7 @@ impl HotkeyRegistry {
         if current.as_deref() == Some(new_normalized) {
             return Ok(());
         }
-        let other_clip = self.clip_shortcut.lock().ok().and_then(|g| g.clone());
-        let other_replay = self.replay_shortcut.lock().ok().and_then(|g| g.clone());
-        if other_clip
-            .as_deref()
-            .is_some_and(|o| o.eq_ignore_ascii_case(new_normalized))
-            || other_replay
-                .as_deref()
-                .is_some_and(|o| o.eq_ignore_ascii_case(new_normalized))
-        {
-            return Err(capture_register_err(lang, new_normalized));
-        }
+        self.check_conflict(Action::Capture, new_normalized, lang)?;
 
         match self.register_capture(app, new_normalized, lang) {
             Ok(()) => Ok(()),
@@ -262,6 +286,7 @@ impl HotkeyRegistry {
         normalized_hotkey: &str,
         lang: Lang,
     ) -> Result<(), String> {
+        self.check_conflict(Action::Clip, normalized_hotkey, lang)?;
         let tauri_str = to_tauri_shortcut(normalized_hotkey);
         let gs = app.global_shortcut();
 
@@ -309,17 +334,7 @@ impl HotkeyRegistry {
         if current.as_deref() == Some(new_normalized) {
             return Ok(());
         }
-        let other_capture = self.capture_shortcut.lock().ok().and_then(|g| g.clone());
-        let other_replay = self.replay_shortcut.lock().ok().and_then(|g| g.clone());
-        if other_capture
-            .as_deref()
-            .is_some_and(|o| o.eq_ignore_ascii_case(new_normalized))
-            || other_replay
-                .as_deref()
-                .is_some_and(|o| o.eq_ignore_ascii_case(new_normalized))
-        {
-            return Err(clip_register_err(lang, new_normalized));
-        }
+        self.check_conflict(Action::Clip, new_normalized, lang)?;
 
         match self.register_clip(app, new_normalized, lang) {
             Ok(()) => Ok(()),
@@ -352,6 +367,7 @@ impl HotkeyRegistry {
         normalized_hotkey: &str,
         lang: Lang,
     ) -> Result<(), String> {
+        self.check_conflict(Action::Replay, normalized_hotkey, lang)?;
         let tauri_str = to_tauri_shortcut(normalized_hotkey);
         let gs = app.global_shortcut();
 
@@ -398,17 +414,7 @@ impl HotkeyRegistry {
         lang: Lang,
         replay_enabled: bool,
     ) -> Result<(), String> {
-        let other_capture = self.capture_shortcut.lock().ok().and_then(|g| g.clone());
-        let other_clip = self.clip_shortcut.lock().ok().and_then(|g| g.clone());
-        if other_capture
-            .as_deref()
-            .is_some_and(|o| o.eq_ignore_ascii_case(new_normalized))
-            || other_clip
-                .as_deref()
-                .is_some_and(|o| o.eq_ignore_ascii_case(new_normalized))
-        {
-            return Err(replay_register_err(lang, new_normalized));
-        }
+        self.check_conflict(Action::Replay, new_normalized, lang)?;
         if !replay_enabled {
             return Ok(());
         }
@@ -429,5 +435,37 @@ impl HotkeyRegistry {
                 Err(err)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enabling_replay_reports_an_existing_capture_binding_without_changing_it() {
+        let keys = HotkeyRegistry::default();
+        keys.check_conflict(Action::Capture, "Alt+R", Lang::Ja).unwrap();
+        *keys.capture_shortcut.lock().unwrap() = Some("Alt+R".into());
+        assert_eq!(
+            keys.check_conflict(Action::Replay, "Alt+R", Lang::Ja).unwrap_err(),
+            "Alt+R は静止画の撮影に使用されています。別のキーを指定してください。"
+        );
+        assert!(keys.is_capture_registered());
+        assert!(!keys.is_replay_registered());
+        keys.check_conflict(Action::Replay, "Alt+A", Lang::Ja).unwrap();
+    }
+
+    #[test]
+    fn changes_identify_the_other_action_even_with_reordered_modifiers() {
+        let keys = HotkeyRegistry::default();
+        *keys.clip_shortcut.lock().unwrap() = Some("Ctrl+Alt+D".into());
+        *keys.replay_shortcut.lock().unwrap() = Some("Alt+R".into());
+        assert!(keys.check_conflict(Action::Capture, "Alt+Ctrl+D", Lang::En)
+            .unwrap_err().contains("recording"));
+        assert!(keys.check_conflict(Action::Clip, "Alt+R", Lang::Ja)
+            .unwrap_err().contains("リプレイの保存"));
+        keys.check_conflict(Action::Clip, "Ctrl+Alt+D", Lang::En).unwrap();
+        keys.check_conflict(Action::Replay, "Alt+R", Lang::Ja).unwrap();
     }
 }
