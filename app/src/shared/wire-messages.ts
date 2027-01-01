@@ -15,9 +15,10 @@ export type AppToExtensionMessage =
   /**
    * 撮る直前。プレーヤーの部品を隠させる。
    * holdMs: 隠したままにする上限（録画では録画の長さぶん伸ばす）。省くと拡張の既定。
-   * video: 録画のとき true。カーソルを消し、コマ通知を始める。
+   * video: 録画のとき true。コマ通知を始める。
+   * keepCursor: WGC は録画からカーソルを除くため true。省略する旧版では録画中だけ拡張が隠す。
    */
-  | { type: 'pre-capture'; holdMs?: number; video?: boolean }
+  | { type: 'pre-capture'; holdMs?: number; video?: boolean; keepCursor?: boolean }
   /** 撮り終えた。immediate はサービスごとの復帰待ちを踏まずにすぐ戻す（録画だけ。スクショでは付けない） */
   | { type: 'post-capture'; immediate?: boolean }
   /** 録画の「準備中」を出す。文言は ja.ts が原本で、拡張は文言を持たない */

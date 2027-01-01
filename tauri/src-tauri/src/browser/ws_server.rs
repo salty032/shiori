@@ -130,6 +130,8 @@ pub enum AppToExtensionMessage {
         hold_ms: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         video: Option<bool>,
+        #[serde(rename = "keepCursor", skip_serializing_if = "Option::is_none")]
+        keep_cursor: Option<bool>,
     },
     #[serde(rename = "post-capture")]
     PostCapture {

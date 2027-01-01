@@ -185,11 +185,7 @@ function hideNetflixPauseAd() {
   document.head.appendChild(styleEl)
 }
 
-// 録画中にマウスカーソルが動画へ写り込むのを防ぐ。hidePlayerUI から video:true の
-// pre-capture のときだけ呼ばれる（スクショは desktopCapturer のサムネイル取得で
-// そもそもカーソルが写らないため、消す必要も効果もない）。
-//
-// 画面キャプチャ側では消せない。カーソルはキャプチャ経路がフレームへ合成するもので、
+// 旧Electron版の録画だけで使う。Tauri版はWGCで除外し、ページのカーソルには触れない。
 // getDisplayMedia の cursor:'never' 制約は Chromium が未実装のため黙って無視される
 // （crbug 41456762）。スクショが desktopCapturer のサムネイル取得でカーソル抜きなのに
 // 動画だけ写るのはこのため。
@@ -219,7 +215,7 @@ function reportPlayerUiMissing(host) {
   try { port.postMessage({ type: 'player-ui-missing', host }) } catch {}
 }
 
-function hidePlayerUI(holdMs, isVideo) {
+function hidePlayerUI(holdMs, shouldHideCursor) {
   restorePlayerUI()
   hideStepReadout()   // コマ送りの読み取り表示は撮影範囲に入る。合図が来たら即消す
   // 失敗・早期 return・post-capture 未達のいずれでも UI が固着しないよう、実際に隠す前に
@@ -234,7 +230,7 @@ function hidePlayerUI(holdMs, isVideo) {
     setFrameReporting('recording', false)
     hideArmingOverlay()
   }, holdMs || HIDDEN_UI_WATCHDOG_MS)
-  if (isVideo) hideCursor()
+  if (shouldHideCursor) hideCursor()
   const host = location.hostname.replace(/^www\./, '')
   startSuppressCaptureKey(host)
   const entry = SERVICE_PLAYER_UI[host]

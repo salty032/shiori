@@ -247,7 +247,8 @@ function normalizePortMessage(msg) {
     return {
       type: 'pre-capture',
       holdMs: Number.isFinite(holdMs) && holdMs > 0 ? Math.min(holdMs, MAX_UI_HOLD_MS) : undefined,
-      video: msg.video === true
+      video: msg.video === true,
+      keepCursor: msg.keepCursor === true
     }
   }
   if (msg.type === 'clip-arming') return { type: 'clip-arming', label: stepLabel(msg.label) }
@@ -364,7 +365,7 @@ function connectPort() {
       stepLabels = safeMsg.stepLabels
     } else if (safeMsg.type === 'pre-capture') {
       clearShioriNotice()
-      hidePlayerUI(safeMsg.holdMs, safeMsg.video)
+      hidePlayerUI(safeMsg.holdMs, safeMsg.video && !safeMsg.keepCursor)
       cleanVideoFrame()
       // 動画クリップ録画のときだけコマ通知を出す（スクショは1枚なので不要）
       if (safeMsg.video && !document.hidden) setFrameReporting('recording', true)

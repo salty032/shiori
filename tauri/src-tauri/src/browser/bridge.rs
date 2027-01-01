@@ -622,6 +622,7 @@ impl ExtensionBridge {
             self.hub.broadcast(&AppToExtensionMessage::PreCapture {
                 hold_ms: None,
                 video: None,
+                keep_cursor: None,
             });
         }
         self.hub.broadcast(&AppToExtensionMessage::RequestTimecode {

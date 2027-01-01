@@ -81,7 +81,7 @@ const TO_EXTENSION: { [K in AppToExtensionMessage['type']]: Required<Extract<App
   connected: { type: 'connected' },
   'reload-extension': { type: 'reload-extension' },
   'replay-frames': { type: 'replay-frames', active: true },
-  'pre-capture': { type: 'pre-capture', holdMs: 40_000, video: true },
+  'pre-capture': { type: 'pre-capture', holdMs: 40_000, video: true, keepCursor: true },
   'post-capture': { type: 'post-capture', immediate: true },
   'clip-arming': { type: 'clip-arming', label: '録画の準備中' },
   'clip-armed': { type: 'clip-armed', requestId: 'armed-1' },
@@ -367,6 +367,32 @@ it('別ウィンドウへフォーカスが移っても post-capture は録画�
 })
 
 describe('アプリ → 拡張：送った項目が 1 つも欠けずにページまで届く', () => {
+  it.each([
+    ['WGC録画', { video: true, keepCursor: true }, false, true],
+    ['旧版の録画', { video: true }, true, true],
+    ['静止画', {}, false, false],
+  ] as const)('%sのカーソルとコマ通知を別々に制御する', (_, fields, hideCursor, report) => {
+    const actions: unknown[] = []
+    const dispatch = new Function('normalizePortMessage', 'actions', `
+      let port, pingInterval, listener
+      const retired = false, PING_INTERVAL_MS = 1, document = { hidden: false }
+      const chrome = { runtime: { connect: () => ({
+        onMessage: { addListener(cb) { listener = cb } },
+        onDisconnect: { addListener() {} }
+      }) } }
+      function setInterval() {}
+      function clearShioriNotice() {}
+      function cleanVideoFrame() {}
+      function hidePlayerUI(ms, hide) { actions.push([ms, hide]) }
+      function setFrameReporting(kind, active) { actions.push([kind, active]) }
+      ${extractFunction(contentJs, 'connectPort')}
+      connectPort()
+      return listener
+    `)(contentNormalize, actions)
+    dispatch(background.normalizeServerMessage(JSON.stringify({ type: 'pre-capture', holdMs: 40000, ...fields })))
+    expect(actions).toEqual(report ? [[40000, hideCursor], ['recording', true]] : [[40000, hideCursor]])
+  })
+
   for (const sample of Object.values(TO_EXTENSION)) {
     it(`${sample.type}: background.js の検査を通り抜ける`, () => {
       expect(background.normalizeServerMessage(JSON.stringify(sample))).toEqual(sample)

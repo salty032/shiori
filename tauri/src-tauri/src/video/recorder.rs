@@ -48,6 +48,15 @@ const AUDIO_WARN_MAX_POLLS: usize = 100; // 5s (> WASAPI 2s activation timeout)
 const RECHECK_YIELD_MS: u64 = 2000;
 const MAX_SOURCE_FRAMES: usize = 8000;
 
+fn recording_pre_capture(max_seconds: u64) -> AppToExtensionMessage {
+    AppToExtensionMessage::PreCapture {
+        hold_ms: Some((max_seconds + UI_HOLD_MARGIN_SEC) * 1000),
+        video: Some(true),
+        // WGC excludes the pointer from the recording. Leave the page cursor alone.
+        keep_cursor: Some(true),
+    }
+}
+
 fn recording_cleanup(video: &Path, pcm: PathBuf) -> super::TempFileGuard {
     super::TempFileGuard::new([video.to_owned(), pcm, video.with_extension("hold.mkv")])
 }
@@ -553,10 +562,7 @@ impl VideoRecorder {
         });
 
         cleanup.ui_hidden = true;
-        bridge.hub().broadcast(&AppToExtensionMessage::PreCapture {
-            hold_ms: Some((max_seconds + UI_HOLD_MARGIN_SEC) * 1000),
-            video: Some(true),
-        });
+        bridge.hub().broadcast(&recording_pre_capture(max_seconds));
         bridge.hub().broadcast(&AppToExtensionMessage::ClipArming {
             label: match lang {
                 Lang::Ja => "録画の準備中".to_string(),
@@ -1536,6 +1542,16 @@ pub fn resolve_video_output_size(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wgc_keeps_the_page_cursor_while_requesting_frames() {
+        assert_eq!(
+            serde_json::to_value(recording_pre_capture(30)).unwrap(),
+            serde_json::json!({
+                "type": "pre-capture", "video": true, "holdMs": 40000, "keepCursor": true
+            })
+        );
+    }
 
     #[tokio::test]
     async fn restores_controls_before_encoder_finishes_without_discarding_the_tail() {

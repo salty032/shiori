@@ -242,10 +242,12 @@ function normalizeServerMessage(data) {
   if (msg.type === 'connected') return { type: 'connected' }
   // holdMs: プレーヤー UI を隠したままにする上限（録画では録画の長さぶん伸ばす）。
   // 省略時は content.js 側の既定にフォールバックする。
-  // video: true のときだけ content.js は OS カーソルを消す（スクショはカーソルが
-  // そもそもキャプチャに写らないため消す必要が無い）。
+  // 録画のコマ通知と、旧版で必要なカーソル非表示を区別する。
   if (msg.type === 'pre-capture') {
-    return { type: 'pre-capture', holdMs: clampHoldMs(msg.holdMs), video: msg.video === true }
+    return {
+      type: 'pre-capture', holdMs: clampHoldMs(msg.holdMs),
+      video: msg.video === true, keepCursor: msg.keepCursor === true
+    }
   }
   // 録画の「準備中」表示の出し／消し。記録が始まる前だけ出るので録画には写らない
   // （app 側 recording.ts の waitForSteadyFrames）。**pre-capture と同じくアクティブタブへ送る**
