@@ -11,11 +11,13 @@ OutFile "..\target\scan-test.exe"
 !define SHIORI_MACHINE_V2_KEY "Software\Shiori-scan-test-all\v2"
 !define SHIORI_MACHINE_UNINST_KEY "Software\Shiori-scan-test-all\uninstall"
 !define SHIORI_DEFAULT_LEGACY_DIR "$PLUGINSDIR\empty"
+!define SHIORI_RUN_KEY "Software\Shiori-scan-test\Run"
 !define SHIORI_ELEVATE_VERB "open" ; no permission prompt in the test
 !include LogicLib.nsh
 !include Win\COM.nsh
 !include "hooks.nsh"
 Var CmdLineInstallDir
+Var UpdateMode
 !insertmacro NSIS_HOOK_PREFINISHPAGE
 
 Function keepFolder
@@ -179,6 +181,32 @@ Section
   !insertmacro readLink "$PLUGINSDIR\other.lnk"
   StrCmp $8 "$EXEPATH" +3
   SetErrorLevel 61
+  Quit
+  ; Coexisting installs can have both old and new Run value names.
+  StrCpy $INSTDIR "$PLUGINSDIR\旧版 テスト"
+  WriteRegStr HKCU "${SHIORI_RUN_KEY}" "Shiori" '"$INSTDIR\other\Shiori.exe" --hidden'
+  WriteRegStr HKCU "${SHIORI_RUN_KEY}" "com.shiori.app" '"$INSTDIR\Shiori.exe" --hidden'
+  WriteRegStr HKCU "${SHIORI_RUN_KEY}" "electron.app.Shiori" '"$INSTDIR\Shiori.exe"'
+  StrCpy $UpdateMode 1
+  !insertmacro shioriRemoveLoginEntries
+  ReadRegStr $0 HKCU "${SHIORI_RUN_KEY}" "com.shiori.app"
+  StrCmp $0 '"$INSTDIR\Shiori.exe" --hidden' +3
+  SetErrorLevel 70
+  Quit
+  StrCpy $UpdateMode 0
+  !insertmacro shioriRemoveLoginEntries
+  ReadRegStr $0 HKCU "${SHIORI_RUN_KEY}" "Shiori"
+  ReadRegStr $1 HKCU "${SHIORI_RUN_KEY}" "com.shiori.app"
+  ReadRegStr $2 HKCU "${SHIORI_RUN_KEY}" "electron.app.Shiori"
+  StrCmp "$0$1$2" '"$INSTDIR\other\Shiori.exe" --hidden' +3
+  SetErrorLevel 71
+  Quit
+  WriteRegStr HKCU "${SHIORI_RUN_KEY}" "Shiori" '"$INSTDIR\shiori.exe" --hidden'
+  !insertmacro shioriRemoveLoginEntries
+  ReadRegStr $0 HKCU "${SHIORI_RUN_KEY}" "Shiori"
+  DeleteRegKey HKCU "${SHIORI_LEGACY_INSTALL_KEY}"
+  StrCmp $0 "" +3
+  SetErrorLevel 72
   Quit
   SetErrorLevel 0
 SectionEnd

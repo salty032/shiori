@@ -340,6 +340,29 @@ FunctionEnd
 LangString SHIORI_REMOVE_FAILED 1033 "Shiori could not finish removing data. Check folder access and try again."
 LangString SHIORI_REMOVE_FAILED 1041 "データを削除できませんでした。フォルダーへのアクセスを確認してください。"
 
+; Keep these names in sync with system/startup.rs. The same name may
+; belong to a different installation. Never touch StartupApproved.
+!define /ifndef SHIORI_RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
+!macro shioriRemoveLoginEntry name
+  ClearErrors
+  ReadRegStr $R8 HKCU "${SHIORI_RUN_KEY}" "${name}"
+  ${If} $R8 == '"$INSTDIR\shiori.exe" --hidden'
+  ${OrIf} $R8 == '"$INSTDIR\shiori.exe"'
+  ${OrIf} $R8 == "$INSTDIR\shiori.exe --hidden"
+  ${OrIf} $R8 == "$INSTDIR\shiori.exe"
+    DeleteRegValue HKCU "${SHIORI_RUN_KEY}" "${name}"
+  ${EndIf}
+  ClearErrors
+!macroend
+
+!macro shioriRemoveLoginEntries
+  ${If} $UpdateMode <> 1
+    !insertmacro shioriRemoveLoginEntry "Shiori"
+    !insertmacro shioriRemoveLoginEntry "com.shiori.app"
+    !insertmacro shioriRemoveLoginEntry "electron.app.Shiori"
+  ${EndIf}
+!macroend
+
 Var shioriRemoveLibrary
 !macro NSIS_HOOK_PREUNINSTALL
   StrCpy $shioriRemoveLibrary $DeleteAppDataCheckboxState

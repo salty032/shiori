@@ -606,8 +606,7 @@ shioriOwnProfile:
   ExecShellWait "runas" "$EXEPATH" "/S /SHIORI-MACHINE _?=$INSTDIR"
   IfErrors shioriUninstallFailed
   IfFileExists "$INSTDIR\uninstall.exe" shioriUninstallFailed
-  StrCmp $UpdateMode 1 shioriRemoved
-  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"
+  !insertmacro shioriRemoveLoginEntries
   Goto shioriRemoved
 shioriUninstallFailed:
   SetErrorLevel 1
@@ -692,13 +691,7 @@ shioriRemoveProgram:
     Goto shioriRemoved
   ${EndIf}
 
-  ; Removes the Autostart entry for ${PRODUCTNAME} from the HKCU Run key if it exists.
-  ; This ensures the program does not launch automatically after uninstallation if it exists.
-  ; If it doesn't exist, it does nothing.
-  ; We do this when not updating (to preserve the registry value on updates)
-  ${If} $UpdateMode <> 1
-    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"
-  ${EndIf}
+  !insertmacro shioriRemoveLoginEntries
 
   ; Shiori handles selected data in NSIS_HOOK_PREUNINSTALL only.
 
