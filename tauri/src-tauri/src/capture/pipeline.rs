@@ -883,8 +883,8 @@ fn save_rgb_as_png(
     let file = std::fs::File::create_new(path)
         .map_err(|e| format!("Failed to create PNG {}: {e}", path.display()))?;
     let mut writer = BufWriter::with_capacity(256 * 1024, file);
-    // Fast lossless RGB8 PNG encoding (25% less data than RGBA8 + ~5x faster than Default+Adaptive)
-    let enc = PngEncoder::new_with_quality(&mut writer, CompressionType::Fast, PngFilter::Sub);
+    // Paeth also uses the previous row to reduce the size of lossless captures.
+    let enc = PngEncoder::new_with_quality(&mut writer, CompressionType::Fast, PngFilter::Paeth);
     enc.write_image(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgb8)
         .map_err(|e| format!("Failed to encode PNG {}: {e}", path.display()))?;
     writer.flush().and_then(|_| writer.get_ref().sync_all()).map_err(|e| e.to_string())
@@ -893,6 +893,17 @@ fn save_rgb_as_png(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_capture_preserves_every_rgb_pixel() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("still.png");
+        let img = ImageBuffer::from_fn(257, 33, |x, y| {
+            Rgb([x as u8, (y * 7) as u8, (x ^ y) as u8])
+        });
+        save_rgb_as_png(&img, &path).unwrap();
+        assert_eq!(image::open(path).unwrap().as_rgb8(), Some(&img));
+    }
 
     #[test]
     fn a_short_recording_cannot_lend_its_cached_title_to_a_new_still() {
