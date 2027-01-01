@@ -95,6 +95,13 @@ pub struct FrameCounts {
     pub anime_missing: i32,
 }
 
+impl FrameCounts {
+    // An unconfirmed table stores zero to suppress counts, not to certify a clean recording.
+    pub(super) fn confirmed_misses(&self, rows: &[StoredFrame]) -> Option<i32> {
+        (!rows.is_empty() && !rows.iter().any(|row| row.unconfirmed)).then_some(self.uncaptured)
+    }
+}
+
 /// Preserve the seven legacy columns. Optional trailing columns record seek, uncertainty and pause.
 pub fn encode_frames(frames: &[StoredFrame]) -> String {
     let rows: Vec<Value> = frames
@@ -1425,12 +1432,16 @@ mod tests {
         assert!(!trimmed.is_empty() && build_clip_frames(&pts[..4], Some(&trimmed)).unconfirmed);
         let counts = count_frame_table(&marked);
         assert_eq!((counts.source_frames, counts.uncaptured, counts.misaligned), (6, 0, 0));
+        assert_eq!(counts.confirmed_misses(&marked), None);
+        assert_eq!(count_frame_table(&[]).confirmed_misses(&[]), None);
 
         let plain: Vec<_> = (0..6).map(|k| row(k, false)).collect();
         assert_eq!(decode_frames(&encode_frames(&plain)).unwrap(), plain);
         assert!(!build_clip_frames(&pts, Some(&plain)).unconfirmed);
         let counts = count_frame_table(&plain);
         assert_eq!((counts.uncaptured, counts.misaligned), (1, 1));
+        assert_eq!(counts.confirmed_misses(&plain), Some(1));
+        assert_eq!(count_frame_table(&plain[..2]).confirmed_misses(&plain[..2]), Some(0));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Shared policy once either capture backend has selected its interval.
 use super::{
-    frames::{count_frame_table, fit_source_period_ms, match_frames, SourceFrame, StoredFrame},
+    frames::{fit_source_period_ms, match_frames, SourceFrame, StoredFrame},
     jobs::ClipJob,
     pause::PauseHistory,
     recorder::verify_clip_frames,
@@ -214,16 +214,12 @@ impl Completion {
             }
         }
 
-        let initial_missed = count_frame_table(&clip.table).uncaptured;
         let notify = notify_clip || matches!(&kind,Kind::Manual(notes) if !notes.is_empty());
         let duration = format_clip_duration(clip.duration_sec);
         let checking = notify.then(|| kind.notice(lang, &duration, Status::Checking));
         let done = move |bridge: &ExtensionBridge, verified: Option<i32>| {
             if notify {
-                let status = Status::Done {
-                    missed: verified.unwrap_or(initial_missed),
-                    confirmed: verified.is_some(),
-                };
+                let status = Status::Done(verified);
                 bridge.send_browser_notice("success", kind.notice(lang, &duration, status));
             }
         };
@@ -260,7 +256,7 @@ fn format_clip_duration(seconds: f64) -> String {
 
 enum Status {
     Checking,
-    Done { missed: i32, confirmed: bool },
+    Done(Option<i32>),
 }
 
 impl Kind {
@@ -274,25 +270,16 @@ impl Kind {
         let detail = match (lang, status) {
             (Lang::Ja, Status::Checking) => "・撮り逃し 確認中".to_string(),
             (Lang::En, Status::Checking) => ", missed frames: checking".to_string(),
-            (Lang::Ja, Status::Done { missed, .. }) if missed > 0 => {
+            (Lang::Ja, Status::Done(None)) => "・精度保証外".to_string(),
+            (Lang::En, Status::Done(None)) => ", accuracy not guaranteed".to_string(),
+            (Lang::Ja, Status::Done(Some(0))) => "・撮り逃し なし".to_string(),
+            (Lang::En, Status::Done(Some(0))) => ", missed frames: none".to_string(),
+            (Lang::Ja, Status::Done(Some(missed))) => {
                 format!("・撮り逃し {missed}コマ")
             }
-            (Lang::En, Status::Done { missed, .. }) if missed > 0 => {
+            (Lang::En, Status::Done(Some(missed))) => {
                 format!(", missed frames: {missed}")
             }
-            (
-                Lang::Ja,
-                Status::Done {
-                    confirmed: true, ..
-                },
-            ) => "・撮り逃し なし".to_string(),
-            (
-                Lang::En,
-                Status::Done {
-                    confirmed: true, ..
-                },
-            ) => ", missed frames: none".to_string(),
-            _ => String::new(),
         };
         match lang {
             Lang::Ja => format!("{label}（{duration}{notes}{detail}）"),
@@ -462,18 +449,14 @@ mod tests {
     #[test]
     fn both_modes_distinguish_unverified_from_zero_misses() {
         for kind in [Kind::Manual(String::new()), Kind::Replay] {
-            let message = |confirmed| {
-                kind.notice(
-                    Lang::Ja,
-                    "0:10",
-                    Status::Done {
-                        missed: 0,
-                        confirmed,
-                    },
-                )
-            };
-            assert!(!message(false).contains("撮り逃し なし"));
-            assert!(message(true).contains("撮り逃し なし"));
+            for (misses, ja, en) in [
+                (None, "精度保証外", "accuracy not guaranteed"),
+                (Some(0), "撮り逃し なし", "missed frames: none"),
+                (Some(3), "撮り逃し 3コマ", "missed frames: 3"),
+            ] {
+                assert!(kind.notice(Lang::Ja, "0:10", Status::Done(misses)).ends_with(&format!("（0:10・{ja}）")));
+                assert!(kind.notice(Lang::En, "0:10", Status::Done(misses)).ends_with(&format!(" (0:10, {en})")));
+            }
         }
     }
 }

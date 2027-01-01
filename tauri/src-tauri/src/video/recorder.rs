@@ -1254,7 +1254,7 @@ pub fn verify_clip_frames(
                         db.invalidate_clip_frames_cache(image_id);
                         let _ = app.emit("shiori://frames-verified", event);
                     }
-                    return Some(counts.uncaptured);
+                    return counts.confirmed_misses(&marked);
                 }
                 frames = marked;
                 let counts = count_frame_table(&frames);
@@ -1319,7 +1319,7 @@ pub fn verify_clip_frames(
             db.invalidate_clip_frames_cache(image_id);
             let _ = app.emit("shiori://frames-verified", event);
         }
-        return Some(0);
+        return counts.confirmed_misses(&with_gaps);
     }
 
     let (verified, ambiguous) = verify_frame_table(&with_gaps, &decoded.signatures);
@@ -1340,7 +1340,7 @@ pub fn verify_clip_frames(
         db.invalidate_clip_frames_cache(image_id);
         let _ = app.emit("shiori://frames-verified", event);
     }
-    Some(final_counts.uncaptured)
+    final_counts.confirmed_misses(&verified)
 }
 
 /// Startup background recovery for clips previously marked unusable or misaligned.
