@@ -185,6 +185,11 @@ export function formatTime(sec: number | null): string {
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`
 }
 
+// 総時間だけを秒単位に丸める。再生位置はその秒に到達するまで繰り上げない。
+export function formatDuration(sec: number | null): string {
+  return formatTime(sec == null ? null : Math.round(sec))
+}
+
 // 容量の表示は main の確認ダイアログと共有する（shared/format.ts）。
 export { formatBytes } from '../../shared/format'
 

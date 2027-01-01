@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useRef } from 'react'
 import type { ImageRow, ImageTagSource } from '../types'
-import { siteName, formatTime, formatFps, thumbSrc, normalizeTag, tagSuggestions, fetchBulkTagFrequency, addTagToImages, removeTagFromImages } from '../utils'
+import { siteName, formatTime, formatDuration, formatFps, thumbSrc, normalizeTag, tagSuggestions, fetchBulkTagFrequency, addTagToImages, removeTagFromImages } from '../utils'
 import { color, control, font, radius, s as commonStyles, space, weight } from '../styles'
 import TagEditor from './TagEditor'
 import type { ShowToast } from '../hooks/useToast'
@@ -351,7 +351,7 @@ export default function DetailPanel({ selectedIds, single, taggerDoneKey, allTag
         <>
           <div style={s.panelContent}>
           {single.media_type === 'video' ? (
-            <VideoPlayer id={single.id} wrapperStyle={s.videoWrap} videoStyle={s.videoEl} pauseWhen={viewerOpen || overlayOpen} />
+            <VideoPlayer id={single.id} duration={single.duration} wrapperStyle={s.videoWrap} videoStyle={s.videoEl} pauseWhen={viewerOpen || overlayOpen} />
           ) : (
             <img src={fullImageSrc ?? thumbSrc(single)} style={s.img} alt="" />
           )}
@@ -429,7 +429,7 @@ export default function DetailPanel({ selectedIds, single, taggerDoneKey, allTag
                 {single.media_type === 'video' && (
                   <div style={{ ...s.metaRow, gridColumn: 2, gridRow: 1 }}>
                     <span style={{ ...s.label, ...s.metaLabel }}>{t('detail.duration')}</span>
-                    <span style={s.value}>{single.duration != null ? formatTime(single.duration) : '—'}</span>
+                    <span style={s.value}>{formatDuration(single.duration)}</span>
                   </div>
                 )}
                 {/* コマ精度の注記。**fps を下へ降ろしてもこれは上に残す**——「何コマ嘘がある」は

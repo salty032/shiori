@@ -410,7 +410,7 @@ export default function Viewer({ images, index, setIndex, total, onToggleDetailP
         }}
         onPointerDown={img.media_type === 'video' ? startPanDrag : undefined}>
         {img.media_type === 'video' ? (
-          <VideoPlayer ref={videoPlayerRef} id={img.id} wrapperStyle={s.viewerMediaFrame}
+          <VideoPlayer ref={videoPlayerRef} id={img.id} duration={img.duration} wrapperStyle={s.viewerMediaFrame}
             videoStyle={{
               ...s.viewerImg,
               transform: zoom > 1 ? `scale(${zoom}) translate(${pan.x / zoom}px, ${pan.y / zoom}px)` : undefined,

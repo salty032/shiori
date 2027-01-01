@@ -122,12 +122,13 @@ impl SavedClip {
         lang: Lang,
         db: &ShioriDb,
         ff: &Path,
-        pending: Pending,
+        mut pending: Pending,
         journal: std::io::Result<PathBuf>,
         pictures: Pictures,
         table: Option<Vec<StoredFrame>>,
         thumb_ext: &str,
     ) -> Result<Self, String> {
+        pending.read_file_duration(ff);
         let thumb = thumb_path_for(&db.paths, &pending.file, thumb_ext);
         let thumb_path = extract_video_thumb(ff, &pending.file, &thumb)
             .is_ok()
@@ -250,7 +251,7 @@ impl Completion {
 }
 
 fn format_clip_duration(seconds: f64) -> String {
-    let s = seconds.floor().max(0.0) as u64;
+    let s = seconds.round().max(0.0) as u64;
     format!("{}:{:02}", s / 60, s % 60)
 }
 
@@ -345,12 +346,15 @@ mod tests {
     #[test]
     fn saved_clip_notice_uses_whole_seconds_like_the_library() {
         for (seconds, expected) in [
-            (0.999, "0:00"),
+            (0.499, "0:00"),
+            (0.999, "0:01"),
             (1.0, "0:01"),
-            (9.5, "0:09"),
-            (9.999, "0:09"),
+            (9.499, "0:09"),
+            (9.5, "0:10"),
+            (9.999, "0:10"),
             (10.0, "0:10"),
-            (29.999, "0:29"),
+            (29.94, "0:30"),
+            (59.5, "1:00"),
             (30.0, "0:30"),
         ] {
             assert_eq!(format_clip_duration(seconds), expected, "{seconds}");

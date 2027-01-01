@@ -1,12 +1,12 @@
 import { useState, useEffect, useRef, memo } from 'react'
 import type { ImageRow } from '../types'
-import { splitHighlight, formatTime } from '../utils'
+import { splitHighlight, formatDuration } from '../utils'
 import { ThumbImage } from './ThumbImage'
 import { s, badgeInset } from '../styles'
 
 function thumbDurationLabel(img: ImageRow): string | null {
   if (img.media_type !== 'video' || img.duration == null || !Number.isFinite(img.duration)) return null
-  return formatTime(img.duration)
+  return formatDuration(img.duration)
 }
 
 type Props = {

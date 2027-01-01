@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { revealSoftly, siteName, formatTime, formatBytes, buildTimeline, computeGridLayout, thumbSrc, splitHighlight } from './utils'
+import { revealSoftly, siteName, formatTime, formatDuration, formatBytes, buildTimeline, computeGridLayout, thumbSrc, splitHighlight } from './utils'
 import { parseSearchQuery, buildImageQuery } from './stores/imageQuery'
 import type { ImageRow } from './types'
 
@@ -58,6 +58,17 @@ describe('siteName', () => {
   it('不正 URL → null', () => expect(siteName('not-a-url')).toBeNull())
   it('dアニメストア', () => expect(siteName('https://animestore.docomo.ne.jp/animestore/sc_d_pc?partId=xxx')).toBe('dアニメストア'))
   it('Prime Video (amazon.co.jp)', () => expect(siteName('https://www.amazon.co.jp/video/xxx')).toBe('Prime Video'))
+})
+
+describe('formatDuration', () => {
+  it('rounds totals without advancing playback positions', () => {
+    expect(formatDuration(29.94)).toBe('0:30')
+    expect(formatTime(29.94)).toBe('0:29')
+    expect(formatDuration(9.499)).toBe('0:09')
+    expect(formatDuration(9.5)).toBe('0:10')
+    expect(formatDuration(59.5)).toBe('1:00')
+    expect(formatDuration(null)).toBe('—')
+  })
 })
 
 describe('formatTime', () => {

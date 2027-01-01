@@ -27,6 +27,16 @@ pub(crate) struct Pending {
 }
 
 impl Pending {
+    /// The capture span excludes the final picture's display time. Keep it only
+    /// as a fallback if the completed recording cannot be probed.
+    pub(crate) fn read_file_duration(&mut self, ffmpeg: &Path) {
+        if self.duration.is_some() {
+            if let Some(seconds) = crate::video::ffmpeg::get_video_duration(ffmpeg, &self.file) {
+                self.duration = Some(seconds);
+            }
+        }
+    }
+
     fn insert(&self, db: &ShioriDb, thumb: Option<&str>) -> Result<i64, String> {
         db.insert_media_with_edits(
             &self.file.to_string_lossy(),
@@ -256,7 +266,7 @@ pub(crate) fn publish_clip(
 
 fn retry(db: &ShioriDb, settings: &Settings, path: &Path, ffmpeg: &Path) -> Result<bool, String> {
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
-    let pending: Pending = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let mut pending: Pending = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     if let Some(parts) = &pending.recording {
         if !pending.file.try_exists().map_err(|e| e.to_string())? {
             let parent = pending.file.parent().ok_or("missing parent")?;
@@ -289,6 +299,7 @@ fn retry(db: &ShioriDb, settings: &Settings, path: &Path, ffmpeg: &Path) -> Resu
     // A process may have exited after the commit but before removing the journal.
     let exists = db.has_media_path(&pending.file.to_string_lossy())?;
     if !exists {
+        pending.read_file_duration(ffmpeg);
         pending.insert(db, None)?;
     }
     fs::remove_file(path).map_err(|e| e.to_string())?;
@@ -546,6 +557,7 @@ mod tests {
             .status()
             .unwrap()
             .success());
+        p.duration = Some(0.42); // Journal predates final muxing.
         p.recording.as_mut().unwrap().audio = Some((48000, 2));
         p.journal(&db).unwrap();
         let settings = Settings::default();
@@ -556,6 +568,9 @@ mod tests {
         assert!(pcm.exists() && raw.exists() && !p.file.exists());
         assert_eq!(recover_with(&db, &settings, &ff), (1, 0));
         assert!(!pcm.exists() && !raw.exists());
+        let id = db.list_image_paths().unwrap()[0].0;
+        let saved = db.get_image(id).unwrap().unwrap().duration.unwrap().0;
+        assert!((saved - 1.0).abs() < 0.05, "{saved}");
         assert_eq!(get_video_packet_pts(&ff, &p.file).unwrap().len(), 24);
         assert!(ffmpeg_command(&ff)
             .args(["-loglevel", "error", "-i"])

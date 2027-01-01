@@ -1,5 +1,5 @@
 import { useState, useEffect, useLayoutEffect, useRef, useImperativeHandle, forwardRef, memo } from 'react'
-import { mediaUrl } from '../utils'
+import { formatDuration, mediaUrl } from '../utils'
 import { usesFallbackPicture } from './frameReadout'
 import { clipCaution, ClipStatusPanel, frameReadoutStyle } from './clipCaution'
 import { usePreviewVolume } from './previewVolume'
@@ -65,6 +65,7 @@ let lastLoop = false
 
 type Props = {
   id: number
+  duration?: number | null
   wrapperStyle?: React.CSSProperties
   videoStyle?: React.CSSProperties
   /** 映像を枠の中で切り取る（ビューアで拡大している間）。操作バーは枠の下端に重なるので、
@@ -102,7 +103,7 @@ type Props = {
   onFrameIndex?: (idx: number, gap: number) => void
 }
 
-const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ id, wrapperStyle, videoStyle, clipMedia, autoPlay, pauseWhen, onVideoClick, fps, clipFps, showToast, showRateLoop, preloadFrameTable, clipSource, onFramesReady, onFrameIndex }, ref) {
+const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ id, duration, wrapperStyle, videoStyle, clipMedia, autoPlay, pauseWhen, onVideoClick, fps, clipFps, showToast, showRateLoop, preloadFrameTable, clipSource, onFramesReady, onFrameIndex }, ref) {
   const videoRef = useRef<HTMLVideoElement>(null)
   // コマ再生・手動コマ送りキャッシュで、先に作った絵を映像の真上に重ねる先。
   const frameOverlayRef = useRef<HTMLCanvasElement>(null)
@@ -448,6 +449,12 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
   }
 
   const [vcDuration, setVcDuration] = useState(0)
+  // Only the label shares the library total. Seeking always uses the media element.
+  const totalLabel = formatDuration(duration ?? (Number.isFinite(vcDuration) ? vcDuration : 0))
+  function timeLabel(t: number): string {
+    const atEnd = vcDuration > 0 && t === vcDuration
+    return `${atEnd ? totalLabel : fmtDur(t)} / ${totalLabel}`
+  }
   const previewVolume = usePreviewVolume(videoRef, id)
   const [vcLoop, setVcLoop] = useState(lastLoop)
   // 再生の速さ。null は等速、数値はコマ再生で 1 コマを何秒見せるか。
@@ -564,7 +571,7 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
     if (seekThumbRef.current) seekThumbRef.current.style.left = thumbLeft(ratio)
     // 秒が変わったときだけ書く。毎フレーム textContent に代入すると、変化していなくても
     // ラベルの再レイアウトが走る（滑らかにするため下の効果で毎描画呼ぶようになった）。
-    const label = `${fmtDur(t)} / ${fmtDur(vcDuration)}`
+    const label = timeLabel(t)
     if (vcTimeLabelRef.current && vcTimeLabelRef.current.textContent !== label) vcTimeLabelRef.current.textContent = label
   }
 
@@ -785,7 +792,7 @@ const VideoPlayer = forwardRef<VideoPlayerHandle, Props>(function VideoPlayer({ 
             <div ref={seekFillRef} style={{ ...vcSeekFillStyle, width: fillWidth(seekRatio(vcTimeRef.current)) }} />
             <div ref={seekThumbRef} style={{ ...vcSeekThumbStyle, left: thumbLeft(seekRatio(vcTimeRef.current)) }} />
           </div>
-          <span ref={vcTimeLabelRef} style={vcTimeLabelStyle}>{fmtDur(vcTimeRef.current)} / {fmtDur(vcDuration)}</span>
+          <span ref={vcTimeLabelRef} style={vcTimeLabelStyle}>{timeLabel(vcTimeRef.current)}</span>
           {showRateLoop && <SpeedControl speed={speed} onPick={pickSpeed} />}
           {showRateLoop && <LoopButton loop={vcLoop} onToggle={() => { const next = !vcLoop; lastLoop = next; setVcLoop(next) }} />}
           {showRateLoop && window.api.saveClipStill && (
