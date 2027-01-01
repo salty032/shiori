@@ -2,7 +2,7 @@
 use super::{
     maintenance::plain,
     paths::{is_supported_media_ext, normalized_path_key},
-    updater::verify_file_sha256,
+    updater::{file_sha256, verify_file_sha256},
 };
 use rusqlite::{Connection, OpenFlags};
 use std::{
@@ -68,24 +68,19 @@ impl Plan {
             }
             let conn =
                 Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(err)?;
-            let stamp = conn.prepare("SELECT managed_sha256 FROM images").is_ok();
-            let sql = if stamp {
-                "SELECT filepath,thumb_path,managed_sha256 FROM images"
-            } else {
-                "SELECT filepath,thumb_path,NULL FROM images"
-            };
-            let mut stmt = conn.prepare(sql).map_err(err)?;
+            let mut stmt = conn
+                .prepare("SELECT filepath,thumb_path FROM images")
+                .map_err(err)?;
             let rows = stmt
                 .query_map([], |row| {
                     Ok((
                         PathBuf::from(row.get::<_, String>(0)?),
                         row.get::<_, Option<String>>(1)?,
-                        row.get::<_, Option<String>>(2)?,
                     ))
                 })
                 .map_err(err)?;
             for row in rows {
-                let (path, thumb, digest) = row.map_err(err)?;
+                let (path, thumb) = row.map_err(err)?;
                 if let Some(p) = thumb.map(PathBuf::from) {
                     if p.parent() == Some(root.join("thumbnails").as_path())
                         && p.file_stem()
@@ -98,20 +93,18 @@ impl Plan {
                 let owned = roots.iter().filter(|r| r.is_absolute()).any(|r| {
                     normalized_path_key(&path).starts_with(&(normalized_path_key(r) + "\\"))
                 });
-                if !owned
-                    || !capture(&path)
-                    || plain(&path) != Ok(true)
-                    || !digest
-                        .as_ref()
-                        .is_some_and(|d| verify_file_sha256(&path, d))
-                {
+                if !owned || !capture(&path) || plain(&path) != Ok(true) || !path.is_file() {
                     self.kept += 1;
                     continue;
                 }
-                self.files.insert(
-                    path.clone(),
-                    (fs::metadata(path).map_err(err)?.len(), digest),
-                );
+                // Include edits made before confirmation. Take a fresh snapshot
+                // so changes after confirmation still prevent removal.
+                let Some(digest) = file_sha256(&path) else {
+                    self.kept += 1;
+                    continue;
+                };
+                let len = fs::metadata(&path).map_err(err)?.len();
+                self.files.insert(path, (len, Some(digest)));
             }
         }
         for name in [
@@ -287,6 +280,27 @@ fn remove_profile(
     plan.apply(&root.join("Shiori.db"))
 }
 
+fn removal_message(plan: &Plan, ja: bool) -> String {
+    let media = plan
+        .files
+        .values()
+        .filter(|(_, hash)| hash.is_some())
+        .count();
+    let bytes: u64 = plan
+        .files
+        .values()
+        .map(|v| v.0)
+        .chain(plan.cache.values().copied())
+        .sum();
+    let size = bytes as f64 / 1048576.;
+    let kept = plan.kept;
+    if ja {
+        format!("画像・動画 {media} 件と、メモ、設定、バックアップなどを完全に削除します（合計約 {size:.1} MiB）。\n旧版で撮影したものや、同じ場所に上書き保存したものも含みます。\n確認できない素材 {kept} 件は削除対象外です。\n\n元に戻せません。削除しますか？")
+    } else {
+        format!("Permanently delete {media} images and videos, plus notes, settings and backups (about {size:.1} MiB total)?\nThis includes captures from earlier versions and files overwritten in place.\nUnverified media excluded: {kept}.\n\nThis cannot be undone.")
+    }
+}
+
 pub(super) fn run(full: bool, ja: bool, phase: Phase<'_>) -> Result<()> {
     let folder = |name| {
         std::env::var_os(name)
@@ -296,14 +310,7 @@ pub(super) fn run(full: bool, ja: bool, phase: Phase<'_>) -> Result<()> {
     let root = folder("APPDATA")?.join("Shiori");
     let plan = Plan::collect(&root, &folder("LOCALAPPDATA")?, full)?;
     remove_profile(plan, &root, full, phase, |plan| {
-        let bytes = plan.files.values().map(|v| v.0).chain(plan.cache.values().copied()).sum::<u64>();
-        let size = bytes as f64 / 1048576.;
-        let kept = plan.kept;
-        let body = if ja {
-            format!("画像・動画、メモ、設定、バックアップなど約 {size:.1} MiB を完全に削除します。元に戻せません。\n確認できない素材 {kept} 件は削除対象外です。\n削除しますか？")
-        } else {
-            format!("Permanently delete captures, notes, settings and backups ({size:.1} MiB)? This cannot be undone.\nUnverified media excluded: {kept}.")
-        };
+        let body = removal_message(plan, ja);
         super::busy::show_confirm_dialog_default_no("Shiori", &body)
     })
 }
@@ -323,8 +330,15 @@ mod tests {
         let free = cache.join("data_1");
         fs::write(&locked, b"open").unwrap();
         fs::write(&free, b"free").unwrap();
-        let _lock = fs::OpenOptions::new().read(true).share_mode(1).open(&locked).unwrap();
-        Plan::collect(root, root, false).unwrap().apply(&root.join("Shiori.db")).unwrap();
+        let _lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&locked)
+            .unwrap();
+        Plan::collect(root, root, false)
+            .unwrap()
+            .apply(&root.join("Shiori.db"))
+            .unwrap();
         assert!(locked.exists());
         assert!(!free.exists());
     }
@@ -364,7 +378,7 @@ mod tests {
     }
 
     #[test]
-    fn full_removal_preserves_original_exports_replacements_and_unsigned_media() {
+    fn full_removal_includes_edited_and_migrated_media_but_only_at_registered_paths() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("Shiori");
         let previous = tmp.path().join("old");
@@ -414,11 +428,69 @@ mod tests {
             .unwrap();
         assert!(!log.exists() && db.exists() && paths.iter().all(|p| p.exists()));
         let plan = Plan::collect(&root, tmp.path(), true).unwrap();
-        assert_eq!(plan.kept, 3);
+        assert_eq!(plan.kept, 1);
+        assert!(removal_message(&plan, true).contains("画像・動画 4 件"));
+        assert!(removal_message(&plan, false).contains("4 images and videos"));
         plan.apply(&db).unwrap();
-        assert!(!db.exists() && !paths[0].exists() && !paths[1].exists());
-        assert!(original.exists() && paths[2..].iter().all(|p| p.exists()));
+        assert!(!db.exists() && paths[..4].iter().all(|p| !p.exists()));
+        assert!(original.exists() && paths[4].exists());
     }
+    #[test]
+    fn legacy_library_removes_only_managed_media_and_respects_cancellation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let db = root.join("Shiori.db");
+        let current = root.join("動画");
+        let other = root.join("動画-copy");
+        fs::create_dir(&current).unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::write(
+            root.join("settings.json"),
+            serde_json::json!({"captureRoot": current}).to_string(),
+        )
+        .unwrap();
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE images(filepath TEXT, thumb_path TEXT)")
+            .unwrap();
+        let clip = current.join(super::super::paths::capture_file_name(1234, ".mp4"));
+        let moved = current.join(super::super::paths::capture_file_name(1235, ".png"));
+        let unrelated = current.join("original.png");
+        let outside = other.join(super::super::paths::capture_file_name(1236, ".png"));
+        for p in [&clip, &moved, &unrelated, &outside] {
+            fs::write(p, b"test").unwrap();
+            conn.execute("INSERT INTO images VALUES (?,NULL)", [p.to_str().unwrap()])
+                .unwrap();
+        }
+        drop(conn);
+        let copy = other.join(clip.file_name().unwrap());
+        let destination = other.join(moved.file_name().unwrap());
+        fs::copy(&clip, &copy).unwrap();
+        fs::rename(&moved, &destination).unwrap();
+        let unregistered = current.join(super::super::paths::capture_file_name(1237, ".png"));
+        fs::copy(&clip, &unregistered).unwrap();
+        let collect = || Plan::collect(root, root, true).unwrap();
+        let plan = collect();
+        assert_eq!(plan.kept, 3);
+        assert!(removal_message(&plan, true).contains("画像・動画 1 件"));
+        assert_eq!(
+            remove_profile(plan, root, true, Phase::Local, |_| false).unwrap_err(),
+            "cancelled"
+        );
+        assert!(clip.exists() && db.exists());
+        let receipt = root.join("approval");
+        remove_profile(collect(), root, true, Phase::Prepare(&receipt), |_| true).unwrap();
+        fs::write(&clip, b"edit").unwrap();
+        assert!(
+            remove_profile(collect(), root, true, Phase::Apply(&receipt), |_| panic!()).is_err()
+        );
+        assert!(clip.exists() && db.exists());
+        remove_profile(collect(), root, true, Phase::Local, |_| true).unwrap();
+        assert!(!clip.exists() && !db.exists());
+        for p in [&copy, &destination, &unrelated, &outside, &unregistered] {
+            assert_eq!(fs::read(p).unwrap(), b"test");
+        }
+    }
+
     #[test]
     fn changed_after_confirmation_keeps_library() {
         let tmp = tempfile::tempdir().unwrap();
