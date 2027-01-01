@@ -20,6 +20,7 @@ fn err(e: impl std::fmt::Display) -> String {
 struct Plan {
     files: BTreeMap<PathBuf, (u64, Option<String>)>,
     kept: usize,
+    cache: BTreeMap<PathBuf, u64>,
 }
 
 fn capture(path: &Path) -> bool {
@@ -175,11 +176,22 @@ impl Plan {
                     continue;
                 }
                 let d = profile.join(dir);
-                if !plain(&d)? {
+                // Cache can be locked by a lingering WebView. Local Storage
+                // contains user state and must still report failures.
+                if !plain(&d).or_else(|e| if storage { Err(e) } else { Ok(false) })? {
                     continue;
                 }
-                for e in fs::read_dir(d).map_err(err)? {
-                    let p = e.map_err(err)?.path();
+                let entries = match fs::read_dir(d) {
+                    Ok(entries) => entries,
+                    Err(_) if !storage => continue,
+                    Err(e) => return Err(err(e)),
+                };
+                for entry in entries {
+                    let p = match entry {
+                        Ok(e) => e.path(),
+                        Err(_) if !storage => continue,
+                        Err(e) => return Err(err(e)),
+                    };
                     let name = p.file_name().unwrap().to_string_lossy();
                     let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
                     let managed = if storage {
@@ -197,8 +209,14 @@ impl Plan {
                                     && numeric(n)
                             })
                     };
-                    if managed {
+                    if managed && storage {
                         plan.add(p)?;
+                    } else if managed && plain(&p) == Ok(true) {
+                        if let Ok(meta) = fs::metadata(&p) {
+                            if meta.is_file() && !plan.files.contains_key(&p) {
+                                plan.cache.insert(p, meta.len());
+                            }
+                        }
                     }
                 }
             }
@@ -206,6 +224,11 @@ impl Plan {
         Ok(plan)
     }
     fn apply(self, db: &Path) -> Result<()> {
+        for (path, len) in self.cache {
+            if plain(&path) == Ok(true) && fs::metadata(&path).is_ok_and(|m| m.len() == len) {
+                let _ = fs::remove_file(path);
+            }
+        }
         let mut files: Vec<_> = self.files.into_iter().collect();
         files.sort_by_key(|(p, (_, hash))| (hash.is_none(), p == db));
         for (p, (len, hash)) in files {
@@ -273,7 +296,7 @@ pub(super) fn run(full: bool, ja: bool, phase: Phase<'_>) -> Result<()> {
     let root = folder("APPDATA")?.join("Shiori");
     let plan = Plan::collect(&root, &folder("LOCALAPPDATA")?, full)?;
     remove_profile(plan, &root, full, phase, |plan| {
-        let bytes = plan.files.values().map(|v| v.0).sum::<u64>();
+        let bytes = plan.files.values().map(|v| v.0).chain(plan.cache.values().copied()).sum::<u64>();
         let size = bytes as f64 / 1048576.;
         let kept = plan.kept;
         let body = if ja {
@@ -288,6 +311,24 @@ pub(super) fn run(full: bool, ja: bool, phase: Phase<'_>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(windows)]
+    fn locked_cache_does_not_block_uninstall() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let cache = root.join("GPUCache");
+        fs::create_dir(&cache).unwrap();
+        let locked = cache.join("data_0");
+        let free = cache.join("data_1");
+        fs::write(&locked, b"open").unwrap();
+        fs::write(&free, b"free").unwrap();
+        let _lock = fs::OpenOptions::new().read(true).share_mode(1).open(&locked).unwrap();
+        Plan::collect(root, root, false).unwrap().apply(&root.join("Shiori.db")).unwrap();
+        assert!(locked.exists());
+        assert!(!free.exists());
+    }
+
     #[test]
     fn shared_removal_waits_for_machine_success_and_checks_approved_inventory() {
         let tmp = tempfile::tempdir().unwrap();
