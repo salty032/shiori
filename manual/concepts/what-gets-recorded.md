@@ -25,9 +25,9 @@ At that moment the extension hides the player's controls, so only the picture is
 The title, playback position, URL, site and capture time are recorded with the image and shown in the details panel.
 If auto tagging is set up, tags are added a moment later ([Tags and auto tagging](../using/tags.md)).
 
-By default, Shiori caps captures at 1080p or the stream’s height, whichever is lower.
-If you watch a 1080p stream on a 4K screen, Shiori does not save the upscaled pixels and make the file bigger for nothing.
-You can change this in Settings → Data → Saved resolution ([Settings](../using/settings.md)).
+The default limit is 1080p. When Shiori detects the stream’s height, it uses the lower of the two limits.
+If the on-screen image is smaller, Shiori does not enlarge it.
+You can change the limit in Settings → Data → Capture resolution limit ([Settings](../using/settings.md)).
 
 ## What a recording keeps
 

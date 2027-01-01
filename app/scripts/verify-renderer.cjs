@@ -118,6 +118,9 @@ async function run() {
   await until(`Boolean(document.querySelector('[data-modal]'))`)
   await click('データ')
   await until(`document.body.textContent.includes('ライブラリをエクスポート...')`)
+  await until(`document.body.textContent.includes('保存解像度の上限') &&
+    ['1080pまで', '720pまで'].every(label =>
+      [...document.querySelectorAll('[data-modal] button')].some(b => b.textContent.trim() === label))`)
   await evaluate(`void (window.api.shareExport = () => new Promise(resolve => { window.finishSmokeExport = resolve }))`)
   await click('ライブラリをエクスポート...')
   await until(`document.body.textContent.includes('エクスポート中...')`)
