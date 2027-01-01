@@ -6,8 +6,6 @@ LangString SHIORI_UNSAFE_UPDATE 1041 "以前のインストール先の安全確
 
 LangString SHIORI_BUSY 1033 "Shiori files are in use. Quit Shiori from the system tray, then run the same installer again."
 LangString SHIORI_BUSY 1041 "Shiori のファイルが使用中です。タスクトレイから Shiori を終了し、同じインストーラーをもう一度実行してください。"
-LangString SHIORI_SHARED 1033 "This installation is shared by all users. Automatic migration is unavailable. Keep using your existing version. Do not uninstall it, as that may delete personal files."
-LangString SHIORI_SHARED 1041 "すべてのユーザー用の Shiori はこの方法では更新できません。今の版を引き続きお使いください。旧版のアンインストールは個人のファイルも削除するおそれがあります。"
 LangString SHIORI_UNKNOWN 1033 "The old installation does not match a supported release. Keep using your existing version. Do not uninstall it, as that may delete personal files."
 LangString SHIORI_UNKNOWN 1041 "旧版のファイルが移行対象の配布物と一致しません。今の版を引き続きお使いください。旧版のアンインストールは個人のファイルも削除するおそれがあります。"
 
@@ -20,8 +18,13 @@ LangString SHIORI_UNKNOWN 1041 "旧版のファイルが移行対象の配布物
 !define /ifndef SHIORI_LEGACY_MACHINE_ROOT HKLM
 !define /ifndef SHIORI_LEGACY_MACHINE_KEY "${SHIORI_LEGACY_INSTALL_KEY}"
 !define /ifndef SHIORI_ELEVATE_VERB "runas"
-!define SHIORI_RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
+!define /ifndef SHIORI_DEFAULT_LEGACY_DIR "$LOCALAPPDATA\Programs\Shiori"
 
+!define /ifndef SHIORI_USER_V2_KEY "Software\shiori\Shiori"
+!define /ifndef SHIORI_MACHINE_V2_KEY "${SHIORI_USER_V2_KEY}"
+!define /ifndef SHIORI_MACHINE_UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Shiori"
+Var shioriMachineDir
+Var shioriWorker
 Var shioriLegacyDir
 Var shioriLegacyAllUsers
 Var shioriReuseFolder
@@ -40,10 +43,17 @@ Function shioriResolveLegacyDir
   ; Ignore stale InstallLocation entries.
   IfFileExists "$shioriLegacyDir\Uninstall Shiori.exe" doneLegacyResolve
 checkFallbackDir:
-  IfFileExists "$LOCALAPPDATA\Programs\Shiori\Uninstall Shiori.exe" 0 checkAllUsersDir
-  StrCpy $shioriLegacyDir "$LOCALAPPDATA\Programs\Shiori"
+  IfFileExists "${SHIORI_DEFAULT_LEGACY_DIR}\Uninstall Shiori.exe" 0 checkAllUsersDir
+  StrCpy $shioriLegacyDir "${SHIORI_DEFAULT_LEGACY_DIR}"
   Goto doneLegacyResolve
 checkAllUsersDir:
+  Call shioriResolveMachineLegacy
+doneLegacyResolve:
+FunctionEnd
+
+Function shioriResolveMachineLegacy
+  StrCpy $shioriLegacyDir ""
+  StrCpy $shioriLegacyAllUsers "0"
   ; The old 64-bit installer wrote to the 64-bit registry view.
   SetRegView 64
   ReadRegStr $shioriLegacyDir ${SHIORI_LEGACY_MACHINE_ROOT} "${SHIORI_LEGACY_MACHINE_KEY}" "InstallLocation"
@@ -52,11 +62,93 @@ checkAllUsersDir:
   StrCmp $shioriLegacyDir "" clearLegacyDir
   IfFileExists "$shioriLegacyDir\Uninstall Shiori.exe" 0 clearLegacyDir
   StrCpy $shioriLegacyAllUsers "1"
-  Goto doneLegacyResolve
+  Goto machineDone
 clearLegacyDir:
   StrCpy $shioriLegacyDir ""
-doneLegacyResolve:
+machineDone:
 FunctionEnd
+
+; Only a verified HKLM location can enter the shared worker. No path or
+; user profile is forwarded across UAC (the approving account may differ).
+Function shioriChooseScope
+  StrCpy $shioriMachineDir ""
+  StrCpy $shioriWorker "0"
+  ${GetParameters} $R8
+  ClearErrors
+  ${GetOptions} $R8 "/SHIORI-MACHINE" $R7
+  IfErrors primary
+  StrCpy $shioriWorker "1"
+  IfSilent 0 badScope
+  UserInfo::GetAccountType
+  Pop $R8
+  StrCmp $R8 "Admin" primary badScope
+badScope:
+  SetErrorLevel 1
+  Quit
+primary:
+  Call shioriSelectScope
+FunctionEnd
+
+Function shioriSelectScope
+  StrCpy $shioriMachineDir ""
+  StrCmp $shioriWorker "1" machineOnly
+  ; An existing private installation takes precedence over a shared one.
+  ReadRegStr $R8 HKCU "${SHIORI_USER_V2_KEY}" ""
+  StrCmp $R8 "" +2
+  IfFileExists "$R8\uninstall.exe" private
+  Call shioriResolveLegacyDir
+  StrCmp $shioriLegacyAllUsers "1" machineOnly
+  StrCmp $shioriLegacyDir "" machineOnly private
+machineOnly:
+  Call shioriResolveMachineLegacy
+  StrCpy $shioriMachineDir $shioriLegacyDir
+  StrCmp $shioriMachineDir "" 0 shared
+  ReadRegStr $R8 ${SHIORI_LEGACY_MACHINE_ROOT} "${SHIORI_MACHINE_V2_KEY}" ""
+  StrCmp $R8 "" private
+  IfFileExists "$R8\uninstall.exe" 0 private
+  ReadRegStr $R7 ${SHIORI_LEGACY_MACHINE_ROOT} "${SHIORI_MACHINE_UNINST_KEY}" "UninstallString"
+  StrCmp $R7 '$\"$R8\uninstall.exe$\"' 0 private
+  StrCpy $shioriMachineDir $R8
+shared:
+  StrCpy $INSTDIR $shioriMachineDir
+  SetShellVarContext all
+  ClearErrors
+  Return
+private:
+  StrCmp $shioriWorker "1" badScope
+  StrCpy $shioriLegacyDir ""
+  StrCpy $shioriLegacyAllUsers "0"
+  ClearErrors
+  Return
+badScope:
+  SetErrorLevel 1
+  Quit
+FunctionEnd
+
+!macro shioriDelegateInstall
+  StrCmp $shioriMachineDir "" shioriLocal
+  !insertmacro shioriCheckOS
+  StrCmp $shioriWorker "1" shioriLocal
+  ClearErrors
+  ExecShellWait "${SHIORI_ELEVATE_VERB}" "$EXEPATH" "/S /SHIORI-MACHINE /NS /UPDATE"
+  IfErrors shioriDelegateFailed
+  ; ExecShellWait doesn't return an exit code. Check the actual registration,
+  ; including removal of the old uninstaller, before reporting success.
+  IfFileExists "$INSTDIR\Uninstall Shiori.exe" shioriDelegateFailed
+  IfFileExists "$INSTDIR\uninstall.exe" 0 shioriDelegateFailed
+  IfFileExists "$INSTDIR\${MAINBINARYNAME}.exe" 0 shioriDelegateFailed
+  ReadRegStr $R8 ${SHIORI_LEGACY_MACHINE_ROOT} "${SHIORI_MACHINE_V2_KEY}" ""
+  StrCmp $R8 $INSTDIR 0 shioriDelegateFailed
+  ReadRegStr $R8 ${SHIORI_LEGACY_MACHINE_ROOT} "${SHIORI_MACHINE_UNINST_KEY}" "DisplayVersion"
+  StrCmp $R8 "${VERSION}" 0 shioriDelegateFailed
+  StrCpy $NoShortcutMode 1
+  Call shioriLegacyRelaunch
+  Goto shioriInstalled
+shioriDelegateFailed:
+  SetErrorLevel 1
+  Quit
+shioriLocal:
+!macroend
 
 !macro shioriCheckOS
   Push $R8
@@ -72,6 +164,7 @@ FunctionEnd
 !macro NSIS_HOOK_PREFINISHPAGE
 Function shioriPreReinstallCheck
   !insertmacro shioriCheckOS
+  StrCmp $shioriMachineDir "" 0 +2
   Call shioriSelectDefault
   Abort
 FunctionEnd
@@ -128,10 +221,12 @@ shioriFolderApplied:
 
 !macro NSIS_HOOK_PREINSTALL
   !insertmacro shioriCheckOS
+  StrCmp $shioriWorker "1" shioriResolved
   Call shioriResolveLegacyDir
+  StrCmp $shioriLegacyAllUsers "1" 0 shioriResolved
+  StrCpy $shioriLegacyDir ""
+shioriResolved:
   StrCmp $shioriLegacyDir "" shioriReady
-  ; A per-user setup must never remove an installation shared by other users.
-  StrCmp $shioriLegacyAllUsers "1" shioriShared
   !insertmacro shioriDecideFolder $CmdLineInstallDir
   !insertmacro shioriApplyFolder
   !insertmacro shioriHelper
@@ -165,9 +260,6 @@ shioriFolderApplied:
 shioriBusy:
   MessageBox MB_OK|MB_ICONSTOP|MB_TOPMOST "$(SHIORI_BUSY)"
   Goto shioriStop
-shioriShared:
-  MessageBox MB_OK|MB_ICONSTOP|MB_TOPMOST "$(SHIORI_SHARED)"
-  Goto shioriStop
 shioriUnsupported:
   MessageBox MB_OK|MB_ICONSTOP|MB_TOPMOST "$(SHIORI_UNKNOWN)"
   Goto shioriStop
@@ -191,16 +283,22 @@ shioriReady:
   !insertmacro shioriRetarget "$SMPROGRAMS\Shiori.lnk"
   !insertmacro shioriRetarget "$SMPROGRAMS\Shiori\Shiori.lnk"
 shioriRemoveLegacyRegistration:
-  ReadRegStr $R8 HKCU "${SHIORI_LEGACY_INSTALL_KEY}" "InstallLocation"
+  ReadRegStr $R8 SHCTX "${SHIORI_LEGACY_INSTALL_KEY}" "InstallLocation"
   StrCmp $R8 $shioriLegacyDir 0 shioriPostInstallStartupDone
-  DeleteRegKey HKCU "${SHIORI_LEGACY_INSTALL_KEY}"
-  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\fc11dcfd-5d64-5cbf-b27c-f2b7456b5e1f"
+  DeleteRegKey SHCTX "${SHIORI_LEGACY_INSTALL_KEY}"
+  DeleteRegKey SHCTX "Software\Microsoft\Windows\CurrentVersion\Uninstall\fc11dcfd-5d64-5cbf-b27c-f2b7456b5e1f"
   Goto shioriPostInstallStartupDone
 shioriFailedCleanup:
   MessageBox MB_OK|MB_ICONSTOP|MB_TOPMOST "$(SHIORI_UNSAFE_UPDATE)"
   SetErrorLevel 1
   Quit
 shioriPostInstallStartupDone:
+  StrCmp $shioriWorker "1" +2
+  Call shioriLegacyRelaunch
+!macroend
+
+!macro shioriRelaunchFunction
+Function shioriLegacyRelaunch
   ; 2. Compatibility with Electron v1.9.x electron-updater: when invoked silently with
   ;    `/S --updated --force-run`, relaunch the newly installed Tauri shiori.exe.
   Push $R0
@@ -213,6 +311,7 @@ shioriPostInstallStartupDone:
 shioriPostInstallRelaunchDone:
   Pop $R1
   Pop $R0
+FunctionEnd
 !macroend
 
 LangString SHIORI_REMOVE_FAILED 1033 "Shiori could not finish removing data. Check folder access and try again."

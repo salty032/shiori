@@ -36,6 +36,7 @@
     "windows": {
       "nsis": {
         "installMode": "currentUser",
+        "template": "nsis/installer.nsi",
         "languages": ["Japanese", "English"],
         "displayLanguageSelector": false,
         "customLanguageFiles": {

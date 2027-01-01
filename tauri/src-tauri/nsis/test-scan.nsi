@@ -7,6 +7,10 @@ OutFile "..\target\scan-test.exe"
 !define SHIORI_LEGACY_INSTALL_KEY "Software\Shiori-scan-test"
 !define SHIORI_LEGACY_MACHINE_ROOT HKCU
 !define SHIORI_LEGACY_MACHINE_KEY "Software\Shiori-scan-test-all"
+!define SHIORI_USER_V2_KEY "Software\Shiori-scan-test\v2"
+!define SHIORI_MACHINE_V2_KEY "Software\Shiori-scan-test-all\v2"
+!define SHIORI_MACHINE_UNINST_KEY "Software\Shiori-scan-test-all\uninstall"
+!define SHIORI_DEFAULT_LEGACY_DIR "$PLUGINSDIR\empty"
 !define SHIORI_ELEVATE_VERB "open" ; no permission prompt in the test
 !include "hooks.nsh"
 Var CmdLineInstallDir
@@ -30,6 +34,7 @@ FunctionEnd
 
 Section
   InitPluginsDir
+  SetRegView 64
   StrCpy $2 "$PLUGINSDIR\旧版 テスト success"
   CreateDirectory "$2"
   FileOpen $1 "$2\Uninstall Shiori.exe" w
@@ -71,13 +76,50 @@ Section
   ; An "all users" record is used only when there is no per-user one.
   WriteRegStr HKCU "${SHIORI_LEGACY_MACHINE_KEY}" "InstallLocation" "$2"
   Call shioriResolveLegacyDir
-  DeleteRegKey HKCU "${SHIORI_LEGACY_MACHINE_KEY}"
-  ; This PC may really have the old version in the default folder.
-  IfFileExists "$LOCALAPPDATA\Programs\Shiori\Uninstall Shiori.exe" allUsersChecked
   StrCmp "$shioriLegacyAllUsers$shioriLegacyDir" "1$2" +3
   SetErrorLevel 32
   Quit
-allUsersChecked:
+  ; New setup and the elevated child must agree, even when the administrator
+  ; has a separate private installation and /D points somewhere else.
+  Call shioriChooseScope
+  StrCmp "$shioriMachineDir|$INSTDIR" "$2|$2" +3
+  SetErrorLevel 50
+  Quit
+  StrCpy $5 "$PLUGINSDIR\private"
+  CreateDirectory "$5"
+  FileOpen $1 "$5\uninstall.exe" w
+  FileClose $1
+  WriteRegStr HKCU "${SHIORI_USER_V2_KEY}" "" "$5"
+  SetShellVarContext current
+  StrCpy $INSTDIR $5
+  Call shioriChooseScope
+  StrCmp "$shioriMachineDir|$INSTDIR" "|$5" +3
+  SetErrorLevel 51
+  Quit
+  StrCpy $shioriWorker "1"
+  Call shioriSelectScope
+  StrCmp "$shioriMachineDir|$INSTDIR" "$2|$2" +3
+  SetErrorLevel 52
+  Quit
+  DeleteRegKey HKCU "${SHIORI_LEGACY_INSTALL_KEY}"
+  DeleteRegKey HKCU "${SHIORI_LEGACY_MACHINE_KEY}"
+  FileOpen $1 "$2\uninstall.exe" w
+  FileClose $1
+  WriteRegStr HKCU "${SHIORI_MACHINE_V2_KEY}" "" "$2"
+  WriteRegStr HKCU "${SHIORI_MACHINE_UNINST_KEY}" "UninstallString" '$\"$2\uninstall.exe$\"'
+  StrCpy $INSTDIR $5
+  Call shioriChooseScope
+  StrCmp "$shioriMachineDir|$INSTDIR" "$2|$2" +3
+  SetErrorLevel 53
+  Quit
+  WriteRegStr HKCU "${SHIORI_MACHINE_UNINST_KEY}" "UninstallString" '$\"$5\uninstall.exe$\"'
+  SetShellVarContext current
+  StrCpy $INSTDIR $5
+  Call shioriChooseScope
+  DeleteRegKey HKCU "${SHIORI_LEGACY_MACHINE_KEY}"
+  StrCmp "$shioriMachineDir|$INSTDIR" "|$5" +3
+  SetErrorLevel 54
+  Quit
   StrCpy $shioriLegacyDir $2
   CreateDirectory "$PLUGINSDIR\default"
   !insertmacro testFolder "$PLUGINSDIR\default" "" 0 "$2" 40
