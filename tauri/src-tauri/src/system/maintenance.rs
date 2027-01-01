@@ -357,8 +357,18 @@ pub fn run() -> Result<()> {
         .parent()
         .unwrap()
         .to_owned();
-    if a.len() == 4 && a[1] == "uninstall" {
-        return super::uninstall::run(a[2] == "1", a[3] == "1041");
+    if a.len() == 4 {
+        use super::uninstall::Phase;
+        let receipt = root.join("profile-removal.sha256");
+        let phase = match a[1].to_str() {
+            Some("uninstall") => Some(Phase::Local),
+            Some("uninstall-prepare") => Some(Phase::Prepare(&receipt)),
+            Some("uninstall-apply") => Some(Phase::Apply(&receipt)),
+            _ => None,
+        };
+        if let Some(phase) = phase {
+            return super::uninstall::run(a[2] == "1", a[3] == "1041", phase);
+        }
     }
     if a.len() == 4 {
         let old = Path::new(&a[2]);

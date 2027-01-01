@@ -604,9 +604,14 @@ shioriOwnProfile:
   ; Use the running temporary copy with _?= so ExecShellWait waits for
   ; removal itself, not a bootstrap process spawning another temporary copy.
   ExecShellWait "runas" "$EXEPATH" "/S /SHIORI-MACHINE _?=$INSTDIR"
-  IfErrors shioriUninstallFailed
-  IfFileExists "$INSTDIR\uninstall.exe" shioriUninstallFailed
+  !insertmacro shioriRequireMachineRemoval HKLM "${UNINSTKEY}" "${MAINBINARYNAME}" shioriUninstallFailed
   !insertmacro shioriRemoveLoginEntries
+  ${If} $shioriProfilePending == 1
+    ClearErrors
+    ExecWait '"$PLUGINSDIR\shiori-maintenance.exe" uninstall-apply "$shioriRemoveLibrary" "$LANGUAGE"' $R8
+    IfErrors shioriRemoveFailed
+    StrCmp $R8 0 0 shioriRemoveFailed
+  ${EndIf}
   Goto shioriRemoved
 shioriUninstallFailed:
   SetErrorLevel 1
@@ -693,7 +698,7 @@ shioriRemoveProgram:
 
   !insertmacro shioriRemoveLoginEntries
 
-  ; Shiori handles selected data in NSIS_HOOK_PREUNINSTALL only.
+  ; Only the original process handles selected data.
 
   !ifmacrodef NSIS_HOOK_POSTUNINSTALL
     !insertmacro NSIS_HOOK_POSTUNINSTALL

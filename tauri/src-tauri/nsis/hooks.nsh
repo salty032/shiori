@@ -364,7 +364,21 @@ LangString SHIORI_REMOVE_FAILED 1041 "データを削除できませんでした
 !macroend
 
 Var shioriRemoveLibrary
+Var shioriProfilePending
+
+; Check the result of ExecShellWait immediately, before touching the caller's profile.
+!macro shioriRequireMachineRemoval root key binary failure
+  IfErrors ${failure}
+  IfFileExists "$INSTDIR\uninstall.exe" ${failure}
+  IfFileExists "$INSTDIR\${binary}.exe" ${failure}
+  ReadRegStr $R8 ${root} "${key}" "UninstallString"
+  StrCmp $R8 "" +2
+  Goto ${failure}
+  ClearErrors
+!macroend
+
 !macro NSIS_HOOK_PREUNINSTALL
+  StrCpy $shioriProfilePending 0
   StrCpy $shioriRemoveLibrary $DeleteAppDataCheckboxState
   ; Never let the default template delete whole directories.
   StrCpy $DeleteAppDataCheckboxState 0
@@ -381,7 +395,12 @@ Var shioriRemoveLibrary
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
   !insertmacro shioriHelper
   ClearErrors
-  ExecWait '"$PLUGINSDIR\shiori-maintenance.exe" uninstall "$shioriRemoveLibrary" "$LANGUAGE"' $R8
+  ${If} $shioriMachineDir == ""
+    ExecWait '"$PLUGINSDIR\shiori-maintenance.exe" uninstall "$shioriRemoveLibrary" "$LANGUAGE"' $R8
+  ${Else}
+    StrCpy $shioriProfilePending 1
+    ExecWait '"$PLUGINSDIR\shiori-maintenance.exe" uninstall-prepare "$shioriRemoveLibrary" "$LANGUAGE"' $R8
+  ${EndIf}
   IfErrors shioriRemoveFailed
   StrCmp $R8 0 shioriKeepData
   StrCmp $R8 2 shioriCancelRemove

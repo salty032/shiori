@@ -223,7 +223,48 @@ impl Plan {
     }
 }
 
-pub(super) fn run(full: bool, ja: bool) -> Result<()> {
+pub(super) enum Phase<'a> {
+    Local,
+    Prepare(&'a Path),
+    Apply(&'a Path),
+}
+
+// Both phases run as the original user. Nothing in the temporary receipt
+// can supply paths to delete. Rebuild the inventory after elevation.
+fn remove_profile(
+    plan: Plan,
+    root: &Path,
+    full: bool,
+    phase: Phase<'_>,
+    confirm: impl FnOnce(&Plan) -> bool,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    let fingerprint = || {
+        let bytes = serde_json::to_vec(&(root, full, plan.kept, &plan.files)).map_err(err)?;
+        Ok::<_, String>(Sha256::digest(bytes))
+    };
+    if let Phase::Apply(path) = phase {
+        let approved = fs::read(path).map_err(err)?;
+        fs::remove_file(path).map_err(err)?;
+        if approved != fingerprint()?[..] {
+            return Err("profile changed during uninstall".into());
+        }
+    } else {
+        if full && !confirm(&plan) {
+            return Err("cancelled".into());
+        }
+        if let Phase::Prepare(path) = phase {
+            return fs::File::create_new(path)
+                .map_err(err)?
+                .write_all(&fingerprint()?)
+                .map_err(err);
+        }
+    }
+    plan.apply(&root.join("Shiori.db"))
+}
+
+pub(super) fn run(full: bool, ja: bool, phase: Phase<'_>) -> Result<()> {
     let folder = |name| {
         std::env::var_os(name)
             .map(PathBuf::from)
@@ -231,7 +272,7 @@ pub(super) fn run(full: bool, ja: bool) -> Result<()> {
     };
     let root = folder("APPDATA")?.join("Shiori");
     let plan = Plan::collect(&root, &folder("LOCALAPPDATA")?, full)?;
-    if full {
+    remove_profile(plan, &root, full, phase, |plan| {
         let bytes = plan.files.values().map(|v| v.0).sum::<u64>();
         let size = bytes as f64 / 1048576.;
         let kept = plan.kept;
@@ -240,16 +281,47 @@ pub(super) fn run(full: bool, ja: bool) -> Result<()> {
         } else {
             format!("Permanently delete captures, notes, settings and backups ({size:.1} MiB)? This cannot be undone.\nUnverified media excluded: {kept}.")
         };
-        if !super::busy::show_confirm_dialog_default_no("Shiori", &body) {
-            return Err("cancelled".into());
-        }
-    }
-    plan.apply(&root.join("Shiori.db"))
+        super::busy::show_confirm_dialog_default_no("Shiori", &body)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_removal_waits_for_machine_success_and_checks_approved_inventory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let receipt = root.join("approval");
+        let db = root.join("Shiori.db");
+        let image = root.join("capture.png");
+        fs::write(&db, b"notes").unwrap();
+        fs::write(&image, b"image").unwrap();
+        let plan = || {
+            let mut p = Plan::default();
+            p.add(db.clone()).unwrap();
+            p.add(image.clone()).unwrap();
+            p
+        };
+        let prepare = |yes| remove_profile(plan(), root, true, Phase::Prepare(&receipt), |_| yes);
+        let apply = |p| remove_profile(p, root, true, Phase::Apply(&receipt), |_| panic!());
+        assert_eq!(prepare(false).unwrap_err(), "cancelled");
+        assert!(!receipt.exists());
+        assert!(apply(plan()).is_err());
+        prepare(true).unwrap();
+        // Cancelling UAC ends the uninstaller without applying the plan.
+        assert_eq!(fs::read(&db).unwrap(), b"notes");
+        assert_eq!(fs::read(&image).unwrap(), b"image");
+        let mut changed = plan();
+        changed.files.remove(&image);
+        assert!(apply(changed).is_err());
+        assert!(apply(plan()).is_err());
+        assert!(db.exists() && image.exists());
+        prepare(true).unwrap();
+        apply(plan()).unwrap();
+        assert!(!db.exists() && !image.exists() && !receipt.exists());
+    }
+
     #[test]
     fn full_removal_preserves_original_exports_replacements_and_unsigned_media() {
         let tmp = tempfile::tempdir().unwrap();

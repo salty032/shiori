@@ -208,5 +208,35 @@ Section
   StrCmp $0 "" +3
   SetErrorLevel 72
   Quit
+  ; Simulate a refused prompt and incomplete shared uninstall in the fixture only.
+  StrCpy $INSTDIR "$PLUGINSDIR\shared-removal"
+  CreateDirectory "$INSTDIR"
+  DeleteRegKey HKCU "${SHIORI_MACHINE_UNINST_KEY}"
+  SetErrors
+  !insertmacro shioriRequireMachineRemoval HKCU "${SHIORI_MACHINE_UNINST_KEY}" Shiori refused
+  SetErrorLevel 80
+  Quit
+refused:
+  FileOpen $0 "$INSTDIR\Shiori.exe" w
+  FileClose $0
+  ClearErrors
+  !insertmacro shioriRequireMachineRemoval HKCU "${SHIORI_MACHINE_UNINST_KEY}" Shiori stillInstalled
+  SetErrorLevel 81
+  Quit
+stillInstalled:
+  Delete "$INSTDIR\Shiori.exe"
+  WriteRegStr HKCU "${SHIORI_MACHINE_UNINST_KEY}" "UninstallString" "test"
+  ClearErrors
+  !insertmacro shioriRequireMachineRemoval HKCU "${SHIORI_MACHINE_UNINST_KEY}" Shiori stillRegistered
+  SetErrorLevel 82
+  Quit
+stillRegistered:
+  DeleteRegKey HKCU "${SHIORI_LEGACY_MACHINE_KEY}"
+  ClearErrors
+  !insertmacro shioriRequireMachineRemoval HKCU "${SHIORI_MACHINE_UNINST_KEY}" Shiori unexpectedFailure
   SetErrorLevel 0
+  Goto doneRemoval
+unexpectedFailure:
+  SetErrorLevel 83
+doneRemoval:
 SectionEnd
