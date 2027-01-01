@@ -31,7 +31,7 @@ Double-click it to open it large in the viewer. Press `Esc` to close.
 
 Once recording stops, you can press `Alt+S` to take a screenshot while the clip is saving. Wait for the save to finish before starting another recording or saving a replay.
 
-A new clip appears in the library, with a notice such as "Recording saved (…, missed frames: none)".
+A new clip appears in the library. A notice confirms the save and shows the clip length, for example, "Recording saved (0:10)".
 Missed frames are explained shortly.
 
 > If nothing happens when you press `Alt+D`, a recording or overlay app such as the NVIDIA App may be using the same key.

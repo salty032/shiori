@@ -37,8 +37,9 @@ Once out of step, it stays out of step from that point to the end. Because you c
 ## Where the marks appear
 
 Besides next to the frame number at the bottom left of the viewer, "{count} frames missed" or "unreliable" also appears in the details panel.
-The notice right after recording shows it too, such as "Recording saved (…, missed frames: none)" or "missed frames: 3".
-Right after recording it says "missed frames: checking", and changes to a number once checking is done.
+Shiori first confirms that the recording or replay was saved.
+A follow-up notice appears only if Shiori detects missed frames, frame misalignment, or many missing frames.
+If accuracy is not guaranteed, you still get the save confirmation. Check the viewer for the accuracy status.
 
 The notice right after recording may add "possible gap at the start".
 That means Shiori could not wait long enough for the picture to settle when the recording started.

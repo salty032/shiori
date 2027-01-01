@@ -1,6 +1,6 @@
 //! Shared policy once either capture backend has selected its interval.
 use super::{
-    frames::{fit_source_period_ms, match_frames, SourceFrame, StoredFrame},
+    frames::{fit_source_period_ms, match_frames, FrameCounts, SourceFrame, StoredFrame},
     jobs::ClipJob,
     pause::PauseHistory,
     recorder::verify_clip_frames,
@@ -105,6 +105,7 @@ pub(super) struct SavedClip {
     pub pictures: Pictures,
     table: Vec<StoredFrame>,
     duration_sec: f64,
+    fps: Option<f64>,
 }
 
 pub(super) struct Pictures {
@@ -145,6 +146,7 @@ impl SavedClip {
             pictures,
             table: table.unwrap_or_default(),
             duration_sec: pending.duration.unwrap_or_default(),
+            fps: pending.fps,
         })
     }
 }
@@ -217,24 +219,16 @@ impl Completion {
 
         let notify = notify_clip || matches!(&kind,Kind::Manual(notes) if !notes.is_empty());
         let duration = format_clip_duration(clip.duration_sec);
-        let checking = notify.then(|| kind.notice(lang, &duration, Status::Checking));
-        let done = move |bridge: &ExtensionBridge, verified: Option<i32>| {
-            if notify {
-                let status = Status::Done(verified);
-                bridge.send_browser_notice("success", kind.notice(lang, &duration, status));
-            }
-        };
-        if clip.table.is_empty() || clip.pictures.source.is_empty() {
-            done(&bridge, None);
-            return;
+        if notify {
+            bridge.send_browser_notice("success", kind.notice(lang, &duration, ""));
         }
-        if let Some(message) = checking {
-            bridge.send_browser_notice_pending("success", message, true);
+        if clip.table.is_empty() || clip.pictures.source.is_empty() {
+            return;
         }
         tauri::async_runtime::spawn_blocking(move || {
             let _job = job;
             let _verification = clip.verification;
-            let missed = verify_clip_frames(
+            let counts = verify_clip_frames(
                 &app,
                 &db,
                 &ffmpeg_path,
@@ -245,7 +239,11 @@ impl Completion {
                 Some(&clip.pictures.signatures),
                 &clip.pictures.source,
             );
-            done(&bridge, missed);
+            if notify {
+                if let Some(detail) = frame_warning(lang, clip.fps, counts) {
+                    bridge.send_browser_notice("success", kind.notice(lang, &duration, &detail));
+                }
+            }
         });
     }
 }
@@ -255,32 +253,43 @@ fn format_clip_duration(seconds: f64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-enum Status {
-    Checking,
-    Done(Option<i32>),
+// Match shared/frame-severity.ts. Unknown fps is eligible, unverified counts are not.
+fn frame_warning(lang: Lang, fps: Option<f64>, counts: Option<FrameCounts>) -> Option<String> {
+    let counts = counts?;
+    if fps.is_some_and(|f| f.is_finite() && f > 30.5) {
+        return None;
+    }
+    let mut detail = String::new();
+    if counts.uncaptured > 0 {
+        let n = counts.uncaptured;
+        detail.push_str(&match lang {
+            Lang::Ja => format!("・撮り逃し {n}コマ"),
+            Lang::En => format!(", missed frames: {n}"),
+        });
+    }
+    if counts.misaligned > 0 {
+        detail.push_str(match lang {
+            Lang::Ja => "・コマのずれあり",
+            Lang::En => ", frame misalignment",
+        });
+    }
+    let missing = f64::from(counts.anime_missing);
+    if missing > 0.0 && missing / (f64::from(counts.source_frames) + missing) > 0.05 {
+        detail.push_str(match lang {
+            Lang::Ja => "・コマの抜け多数",
+            Lang::En => ", many missing frames",
+        });
+    }
+    (!detail.is_empty()).then_some(detail)
 }
 
 impl Kind {
-    fn notice(&self, lang: Lang, duration: &str, status: Status) -> String {
+    fn notice(&self, lang: Lang, duration: &str, detail: &str) -> String {
         let (label, notes) = match (self, lang) {
             (Kind::Manual(notes), Lang::Ja) => ("録画を保存しました", notes.as_str()),
             (Kind::Manual(notes), Lang::En) => ("Recording saved", notes.as_str()),
             (Kind::Replay, Lang::Ja) => ("リプレイを保存しました", ""),
             (Kind::Replay, Lang::En) => ("Replay saved", ""),
-        };
-        let detail = match (lang, status) {
-            (Lang::Ja, Status::Checking) => "・撮り逃し 確認中".to_string(),
-            (Lang::En, Status::Checking) => ", missed frames: checking".to_string(),
-            (Lang::Ja, Status::Done(None)) => "・精度保証外".to_string(),
-            (Lang::En, Status::Done(None)) => ", accuracy not guaranteed".to_string(),
-            (Lang::Ja, Status::Done(Some(0))) => "・撮り逃し なし".to_string(),
-            (Lang::En, Status::Done(Some(0))) => ", missed frames: none".to_string(),
-            (Lang::Ja, Status::Done(Some(missed))) => {
-                format!("・撮り逃し {missed}コマ")
-            }
-            (Lang::En, Status::Done(Some(missed))) => {
-                format!(", missed frames: {missed}")
-            }
         };
         match lang {
             Lang::Ja => format!("{label}（{duration}{notes}{detail}）"),
@@ -451,16 +460,31 @@ mod tests {
     }
 
     #[test]
-    fn both_modes_distinguish_unverified_from_zero_misses() {
-        for kind in [Kind::Manual(String::new()), Kind::Replay] {
-            for (misses, ja, en) in [
-                (None, "精度保証外", "accuracy not guaranteed"),
-                (Some(0), "撮り逃し なし", "missed frames: none"),
-                (Some(3), "撮り逃し 3コマ", "missed frames: 3"),
-            ] {
-                assert!(kind.notice(Lang::Ja, "0:10", Status::Done(misses)).ends_with(&format!("（0:10・{ja}）")));
-                assert!(kind.notice(Lang::En, "0:10", Status::Done(misses)).ends_with(&format!(" (0:10, {en})")));
-            }
+    fn both_modes_only_add_confirmed_problems() {
+        let clean = FrameCounts { source_frames: 95, ..Default::default() };
+        let missed = FrameCounts { uncaptured: 3, ..clean };
+        for lang in [Lang::Ja, Lang::En] {
+            assert!(frame_warning(lang, Some(24.), None).is_none());
+            assert!(frame_warning(lang, Some(24.), Some(clean)).is_none());
+            assert!(frame_warning(lang, Some(59.94), Some(missed)).is_none());
+            let gaps = FrameCounts { anime_missing: 5, unreported: 10, ..clean };
+            assert!(frame_warning(lang, Some(30.), Some(gaps)).is_none());
+            let severe = FrameCounts { anime_missing: 6, ..gaps };
+            assert!(frame_warning(lang, Some(30.), Some(severe)).is_some());
+            let shifted = FrameCounts { misaligned: 1, ..clean };
+            assert!(frame_warning(lang, None, Some(shifted)).is_some());
+            assert!(frame_warning(lang, Some(60.), Some(shifted)).is_none());
+        }
+        for (kind, ja, en) in [
+            (Kind::Manual(String::new()), "録画を保存しました", "Recording saved"),
+            (Kind::Replay, "リプレイを保存しました", "Replay saved"),
+        ] {
+            assert_eq!(kind.notice(Lang::Ja, "0:10", ""), format!("{ja}（0:10）"));
+            assert_eq!(kind.notice(Lang::En, "0:10", ""), format!("{en} (0:10)"));
+            let detail = frame_warning(Lang::Ja, Some(30.5), Some(missed)).unwrap();
+            assert_eq!(kind.notice(Lang::Ja, "0:10", &detail), format!("{ja}（0:10・撮り逃し 3コマ）"));
+            let detail = frame_warning(Lang::En, Some(24.), Some(missed)).unwrap();
+            assert_eq!(kind.notice(Lang::En, "0:10", &detail), format!("{en} (0:10, missed frames: 3)"));
         }
     }
 }

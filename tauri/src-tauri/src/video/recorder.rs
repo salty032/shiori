@@ -25,7 +25,7 @@ use crate::video::ffmpeg::{
 use crate::video::frames::{
     apply_anime_gap_estimates, check_table_against_file, count_frame_table,
     find_frame_divergence, is_steady_sequence,
-    verify_frame_table, SourceFrame, StoredFrame,
+    verify_frame_table, FrameCounts, SourceFrame, StoredFrame,
 };
 use crate::video::rematch::{is_unconfirmed, rematch_from_pictures, RematchRefinement};
 use crate::win32::wasapi::{start_wasapi_loopback, WasapiHandle};
@@ -1075,7 +1075,7 @@ pub fn verify_clip_frames(
     drawn_at: Option<&[f64]>,
     in_flight_signatures: Option<&[Vec<u8>]>,
     source_frames: &[SourceFrame],
-) -> Option<i32> {
+) -> Option<FrameCounts> {
     let t_start = std::time::Instant::now();
     let (decoded, fast_mode) = match in_flight_signatures.filter(|s| !s.is_empty()) {
         Some(sigs) => match get_video_packet_pts(ffmpeg, video_path) {
@@ -1260,7 +1260,7 @@ pub fn verify_clip_frames(
                         db.invalidate_clip_frames_cache(image_id);
                         let _ = app.emit("shiori://frames-verified", event);
                     }
-                    return counts.confirmed_misses(&marked);
+                    return counts.confirmed(&marked);
                 }
                 frames = marked;
                 let counts = count_frame_table(&frames);
@@ -1325,7 +1325,7 @@ pub fn verify_clip_frames(
             db.invalidate_clip_frames_cache(image_id);
             let _ = app.emit("shiori://frames-verified", event);
         }
-        return counts.confirmed_misses(&with_gaps);
+        return counts.confirmed(&with_gaps);
     }
 
     let (verified, ambiguous) = verify_frame_table(&with_gaps, &decoded.signatures);
@@ -1346,7 +1346,7 @@ pub fn verify_clip_frames(
         db.invalidate_clip_frames_cache(image_id);
         let _ = app.emit("shiori://frames-verified", event);
     }
-    final_counts.confirmed_misses(&verified)
+    final_counts.confirmed(&verified)
 }
 
 /// Startup background recovery for clips previously marked unusable or misaligned.
