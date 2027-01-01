@@ -254,7 +254,7 @@ impl Completion {
 }
 
 fn format_clip_duration(seconds: f64) -> String {
-    let s = seconds.round().max(0.0) as u64;
+    let s = seconds.floor().max(0.0) as u64;
     format!("{}:{:02}", s / 60, s % 60)
 }
 
@@ -355,6 +355,21 @@ pub(super) fn report_audio(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn saved_clip_notice_uses_whole_seconds_like_the_library() {
+        for (seconds, expected) in [
+            (0.999, "0:00"),
+            (1.0, "0:01"),
+            (9.5, "0:09"),
+            (9.999, "0:09"),
+            (10.0, "0:10"),
+            (29.999, "0:29"),
+            (30.0, "0:30"),
+        ] {
+            assert_eq!(format_clip_duration(seconds), expected, "{seconds}");
+        }
+    }
+
     #[test]
     fn audio_warning_distinguishes_partial_audio_from_video_only() {
         use AudioWarning::*;
